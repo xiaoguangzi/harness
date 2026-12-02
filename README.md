@@ -25,10 +25,12 @@ harness -- -v is broken: fix it         # after `--` everything is the prompt (a
 harness --continue                      # resume the latest conversation here (see below)
 harness --web                           # web UI at http://localhost:8787 (see below)
 harness --sandbox                       # run the model's commands in an OS sandbox (see below)
+harness --chrome                        # let the model use your own Chrome through an extension (see below)
 harness --permission-mode default       # ask before tool calls that change things (see below)
 harness --plugin-dir ./my-plugin        # load a plugin from a directory for this run (see below)
 harness provider add relay              # add an LLM gateway, asking for its URL, key and models (see below)
 harness plugin install fmt@team         # install a plugin (see below; harness plugin help)
+harness chrome install                  # set up the browser extension the chrome_* tools use (see below)
 harness --check-plugins                 # report what each enabled plugin loads, and what not
 harness --output-format json "..."      # one-shot, printing a JSON result for scripts (see below)
 harness --bare "..."                    # start without plugins, hooks, MCP servers, skills or AGENTS.md
@@ -81,6 +83,7 @@ All configuration lives in one file, `~/.harness/settings.json` (or `--settings 
 | `advisor_model` | the [advisor](#advisor) the main model consults |
 | `git_status` | `false` leaves out the [git snapshot](#project-notes) a conversation starts with |
 | `code_mode` | `false` takes away the `code` tool: [code mode](#code-mode) |
+| `chrome` | `true` gives the model the `chrome_*` tools: [Chrome](#chrome) |
 | `mcpServers` | [MCP servers](#mcp-servers) |
 | `sandbox` | the [sandbox](#sandbox) |
 | `permissions` | which tool calls ask first, or are refused: [permissions](#permissions) |
@@ -348,6 +351,42 @@ One `read` returns at most 2000 lines and about 256 kB, and says at which line t
 - It changes no file, but a URL can carry data out, so it is not a read-only tool: in `default` mode it asks, read-only subagents do not get it, and plan mode asks for it too (it is research) rather than refuse it. Rules name domains, as in Claude Code: `WebFetch(domain:docs.rs)`, `WebFetch(domain:*.github.com)`; allowing it for the session suggests the page's domain.
 - With the [sandbox](#sandbox) on and `network` off, it refuses to fetch, as commands could not either.
 
+## Chrome
+
+`harness --chrome` (or `"chrome": true` in the settings; `--no-chrome` leaves them out for one run) gives the model the `chrome_*` tools, which work in your own Chrome through an extension, the way Claude in Chrome does. A browser started for automation (a debugging port, Puppeteer, `chrome-devtools-mcp`) has a new profile without your sign-ins, automation flags and `navigator.webdriver`, and many sites turn it away or keep asking it to prove it is human; since Chrome 136 a debugging port cannot be opened on your default profile at all. Through the extension the model uses the browser you already run: your profile, sign-ins, fingerprint and network.
+
+```sh
+harness chrome install      # write the extension, register this harness as its native host
+harness chrome status       # what is installed, and whether a browser is connected
+harness chrome uninstall
+```
+
+`install` writes the extension to `~/harness-extension` and registers the native messaging host with the Chromium browsers it finds (Chrome and its Beta, Dev and Canary channels, Chromium, Edge, Brave, Vivaldi, Arc; macOS and Linux). Then, once per browser: open `chrome://extensions`, turn on "Developer mode", click "Load unpacked" and choose that directory. The extension connects by itself from then on, whenever the browser runs. Run `install` again after moving the `harness` binary, and after an upgrade when `status` says the extension is not this harness's version (then click the extension's reload button).
+
+| Tool | |
+|---|---|
+| `chrome_tabs` | the tabs the tools reach, with their ids |
+| `chrome_navigate` | open a URL in a tab or a new one (behind the tab you are looking at) and wait for it to load; `back`, `forward`, `reload` |
+| `chrome_close_tab` | close one of those tabs |
+| `chrome_read_page` | the page as a list of elements with refs (`link "Sign in" [ref_a7] href="/login"`): what can be acted on, everything, or the visible text alone; `query` filters (`a\|b` for either), `ref` reads a subtree. What only a click handler makes active (a custom dropdown's options) is marked `clickable`; text drawn with the page's own font from private-use code points (prices some sites scramble) gets a note |
+| `chrome_screenshot` | what the tab shows, or a region of the last screenshot enlarged (the answer gives the formula back to the whole screenshot's coordinates) |
+| `chrome_computer` | mouse and keyboard, by ref or by screenshot coordinates: clicks, hover, drag, `type`, `key` (`ctrl+a`, `Down Down Enter`), `scroll`, `scroll_to`, `wait` |
+| `chrome_form_input` | set a field's value by ref: text, a checkbox, a select's option |
+| `chrome_javascript` | run JavaScript in the page and get its value; top-level `await` works and a promise it ends with is awaited, a rejection being an error |
+| `chrome_console` | what the page logged, and its uncaught exceptions |
+
+- **Only the "harness" tab group.** The tools reach the tabs in a tab group named `harness` and no others: `chrome_navigate` makes the group with the first tab it opens, and you can drag a tab into it to hand that page over, or out of it to take it back. Only `http` and `https` pages are opened; browser pages (`chrome://…`) and the Web Store stay closed to extensions.
+- **How it is wired.** The extension asks Chrome for the native messaging host `com.harness_agent.chrome`, and Chrome starts the `harness` binary for it. That host listens on a Unix socket in `~/.harness/chrome/run/` and passes requests from harness processes to the extension and the answers back, so several conversations and `harness` processes share one browser. A process must first give the token the host wrote next to its socket (both readable by you only), and the [sandbox](#sandbox) hides that directory from the model's commands: they reach the browser only through the tools, with their permission checks. With several browsers or profiles running the extension, the one started last is used.
+- **What attaches the debugger.** Reading a page and filling in fields run in the extension's isolated world and need none. Mouse and key events (real ones: `isTrusted`, as a site expects), screenshots, `chrome_javascript` and `chrome_console` go through `chrome.debugger`, attached to that tab when first needed and let go after it was left alone for a minute. Attaching turns on focus emulation, so a tab behind another takes input and draws as if it were in front: the model works in its tabs while you stay on yours. While it is attached Chrome shows its "harness started debugging this browser" bar; "Cancel" there detaches, and the next call that needs the debugger is refused once, telling the model you stopped it. The `Runtime` domain, whose side effects scripts have been able to notice, is on only for the moment `chrome_console` reads the log. Nothing is added to the page's DOM or its own scripts, and the extension exposes no files to pages, so a site cannot probe for it.
+- **It is your browser, not an invisible one.** What this takes away is what marks an automated browser. A site that scores behaviour (how fast and how regularly things are clicked) can still challenge you, and whatever the model does there, it does as you: the system prompt tells it to ask before anything that cannot be undone on your behalf.
+- **[Permissions](#permissions).** `chrome_tabs`, `chrome_read_page`, `chrome_screenshot` and `chrome_console` only look, so they run without asking and read-only subagents get them; the others change things: they ask in `default` mode and are refused in plan mode. Rules name the tools as they are (`chrome_navigate`, `chrome_computer`). With the sandbox on and `network` off, the tools refuse to run, as `web_fetch` does.
+- Calls from one response run one after another in the order given, so a click, some typing and a screenshot can be sent together.
+- A screenshot is scaled to at most 1568 pixels on its longer side and about 1.15 megapixels (JPEG), what the model sees without it being scaled again; coordinates the model gives are converted back. A tab its window does not show is captured where it is: focus emulation keeps it drawing, and a page that stopped drawing is nudged with a tiny screencast; only where that fails is it brought to the front for the capture, and the tab you had in front put back.
+- A page longer than 50,000 bytes comes back as its start and end with the whole in a file, as [large outputs](#large-outputs) do, so the model can `grep` it for an element.
+- A dialog the page opens (`alert`, `confirm`, `prompt`, leaving a page with unsaved changes) is accepted while the debugger is attached, and the next result says so; otherwise it waits for you in the tab, and the call times out saying a dialog may be open.
+- Not there: reading frames from another site (same-site frames and open shadow trees are read), file uploads, the network log (`performance.getEntriesByType("resource")` through `chrome_javascript` gives most of it), recording, and Windows.
+- `cargo test chrome::live -- --ignored` works a page of its own through the tools in whatever browser is connected.
+
 ## Code mode
 
 The model has a `code` tool too, unless the settings say `"code_mode": false`: it writes JavaScript that calls its other tools as async functions, so a chain or fan-out of calls takes one round trip, and only what the script prints and its last value come back to the model rather than every tool result. As in Claude Code's REPL, the scripts share one context, so what one keeps in a variable the next can use without reading a file or running a command again.
@@ -440,7 +479,7 @@ By default the harness runs every tool call without asking, as before; the OS [s
 
 `harness --sandbox` (or `HARNESS_SANDBOX=1`, or `"enabled": true` in the settings' `sandbox` section) runs the model's `bash` commands and `grep` / `glob` searches in an OS sandbox: Seatbelt (`sandbox-exec`, built in) on macOS, [bubblewrap](https://github.com/containers/bubblewrap) on Linux (`apt install bubblewrap` / `dnf install bubblewrap`; it needs unprivileged user namespaces, which some containers lack). `--no-sandbox` or `HARNESS_SANDBOX=0` turns it off for one run. If the sandbox cannot start, the harness exits rather than run without it.
 
-- **Reads**: everything except `deny_read`.
+- **Reads**: everything except `deny_read` and `~/.harness/chrome/run`, the sockets through which the [Chrome](#chrome) tools reach your browser.
 - **Writes**: only the working directory, the temp directories (`/tmp`, `/var/tmp`, `$TMPDIR`, and on macOS the per-user temp and cache directories) and `allow_write`. In the working directory, `.harness/`, `.claude/`, `.mcp.json` and, in a git repository, `.git/hooks/`, `.git/config`, `.git/config.worktree` and `.git/commondir` (which names the repository whose config git reads) stay read-only, because they make code run outside the sandbox later (MCP servers, hooks, `core.fsmonitor`); so do `commondir` and `config.worktree` in each linked worktree's `.git/worktrees/<id>/`. `.git` and those worktree directories cannot be renamed or removed (so `git worktree remove` runs outside the sandbox). On Linux, where bwrap mounts a stand-in over a protected path that does not exist yet, the stand-in for a missing `.git/commondir` is a file holding `.` (git then reads `.git` as before; an empty one would stop it), made by the harness while sandboxed commands run and removed after: meanwhile `git rev-parse --git-common-dir` prints an absolute path, and a harness that is killed leaves the file until its next sandboxed command.
 - **Network**: loopback only (local servers and tests work; DNS and outbound connections fail), unless `"network": true`.
 - Commands run in a new session without a terminal. On Linux they also get their own PID namespace, so background jobs end with the command; on macOS, setuid programs (`sudo`, `ps`) cannot run.
@@ -727,9 +766,9 @@ A plugin's language servers (Claude Code's `.lsp.json` format) give the model an
 
 ## Layout
 
-- `src/main.rs` — startup: settings, `harness plugin`, `harness provider` and `--check-plugins`, the sandbox, then what `setup.rs` builds; then the CLI or web frontend
+- `src/main.rs` — startup: settings, `harness plugin`, `harness provider`, `harness chrome` and `--check-plugins`, the sandbox, then what `setup.rs` builds; then the CLI or web frontend
 - `src/setup.rs` — what a conversation is built from: the plugins with their skills, agents, hooks, MCP and language servers (rebuilt by `/reload-plugins`), the user's MCP servers, the tool set and system prompt; `--check-plugins`; background auto-updates
-- `src/util.rs` — small shared helpers: where `~/.harness` is, `${VAR}` expansion, JSON merging, shortening text and durations, `--bare`, the working-directory lock
+- `src/util.rs` — small shared helpers: where `~/.harness` is, `${VAR}` expansion, JSON merging, shortening text and durations, random tokens, `--bare`, the working-directory lock
 - `src/settings.rs` — the settings file: its location, `--settings`, parsing into each section, editing it in place
 - `src/cli/` — terminal frontend: startup and the REPL loop (`mod.rs`), one-shot mode (`one_shot.rs`), the built-in commands and what a typed line means (`parse.rs`), running a turn with the input box under it (`turn.rs`), picking, resuming (showing their end again) and saving conversations (`sessions.rs`), what commands print line by line (`print.rs`), `--output-format json` / `stream-json` (`json.rs`), `!command`, `/btw`, `/copy` and `/export` (`actions.rs`), asking about tool calls (`approve.rs`), model question panels (`question.rs`), the status line (`status_line.rs`), `/rewind` (`rewind.rs`), the keyboard panels slash commands open (`dialog.rs`), what each bare command shows in one and running commands beside a turn (`commands.rs`), the `/model` panel for models and effort (`model.rs`), the shared stdout handle that keeps the spinner and input box drawn under the output (`output.rs`), showing a turn as it runs (`terminal.rs`), how tool calls and their results are shown (`calls.rs`), retained tool results (`tool_output.rs`), the searchable expanded conversation (`transcript.rs`), the input box while a turn runs: its text, rendering and queued messages (`input.rs`), the keys read during a turn: Esc and editing the input box (`keys.rs`), a file change as a numbered diff under its call (`diff.rs`), streaming Markdown rendering (`markdown.rs`), display-width helpers (`text.rs`), the named colors and styles it paints with (`style.rs`), the menu under the prompt: commands, project file search (`menu.rs`), shared viewport and native scrollback (`screen.rs`), prompt input, menu keys, completion, history, multi-line input, Ctrl+V and Esc Esc (`repl.rs`), reading an image or copied files from the clipboard (`clipboard.rs`)
 - `src/web/` — web frontend (`--web`): axum server and JSON/SSE API (`mod.rs`), background tasks and their event logs (`tasks.rs`), the single-page UI (`index.html`, embedded in the binary)
@@ -765,6 +804,13 @@ A plugin's language servers (Claude Code's `.lsp.json` format) give the model an
   - `plugins/` — plugins: the settings' marketplaces, `marketplace.json` and `plugin.json`, each plugin's skills, commands, agents, hooks, MCP and language servers, its `userConfig` answers, and what of it is not used (`mod.rs`)
     - `fetch.rs` — marketplaces and plugins fetched from git or npm under `~/.harness/plugins`, kept by version; updating them, and deleting versions no running process uses
     - `manage.rs` — `harness plugin` and `/plugins …`: installing, enabling, configuring and removing plugins and marketplaces by editing the settings (and the secrets file)
+- `src/chrome/` — the user's own Chrome through an extension: `--chrome`, where its files are, the message framing (`mod.rs`)
+  - `tools.rs` — the `chrome_*` tools: their schemas, input checks, and the extension's answers as tool output
+  - `client.rs` — the harness's end: finding a browser's host, the token, requests and their answers
+  - `host.rs` — the native messaging host Chrome starts: stdio to the extension, a Unix socket to harness processes
+  - `install.rs` — `harness chrome`: writing the extension, registering the host with the browsers found, status
+  - `extension/` — the extension, embedded in the binary: the service worker with the tab group, the debugger, input and screenshots (`background.js`), the script that reads pages and fills in fields (`page.js`), `manifest.json`
+  - `live_test.rs`, `fixture.html` — the tools against a real browser (an ignored test)
 - `src/tools/` — `Tool` trait, registry, and `FileTracker` (shared read/edit/write state)
   - `bash.rs` — run a command via `bash -c` (timeout, large output saved through `spill.rs`); refuses commands that change files themselves (inline Python/Node/Perl scripts that write files, `sed -i`, heredocs or `echo` into a file), which go through `edit` / `write`
   - `code/` — the `code` tool (code mode): the tool and its callable set, timeouts, results with the calls' images (`mod.rs`); the persistent QuickJS context on its own thread, with `tools`, `print` and `ALL_TOOLS` (`engine.rs`)

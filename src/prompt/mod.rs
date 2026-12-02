@@ -118,6 +118,16 @@ const GUIDANCE: &[(&str, &str)] = &[
     ("stop_agent", "stop a subagent whose work is no longer needed."),
 ];
 
+/// How to use the `chrome_*` tools, which come together.
+const CHROME: &str = "- `chrome_*`: use the user's own Chrome through the harness extension: their profile and sign-ins, so \
+    pages that turn away an automated browser work, and what you do there is done as them. Use these for pages that \
+    need a real browser or the user's session (a web app to try out, a site behind a login); `web_fetch` is \
+    lighter for a public page to read. The tools reach only the tabs in the \"harness\" tab group: `chrome_tabs` \
+    lists them and `chrome_navigate` opens pages there. Find elements with `chrome_read_page` and act on their \
+    refs; read text with it or with `chrome_javascript` (a page's own requests give its data plain), and take a \
+    `chrome_screenshot` when the layout or what is drawn matters. Before anything that cannot be undone on the \
+    user's behalf (sending, buying, deleting, changing an account), ask.";
+
 /// Claude Code tools the harness has no counterpart of.
 const MISSING: &str = "`WebSearch`, `TodoWrite`, `NotebookEdit`";
 
@@ -191,12 +201,16 @@ fn tools_section(tools: &ToolRegistry) -> String {
         .filter(|(name, _)| tools.get(name).is_some())
         .map(|(name, text)| format!("- `{name}`: {text}"))
         .collect();
+    if tools.names().any(crate::chrome::tools::is_tool) {
+        lines.push(CHROME.to_string());
+    }
     let mut servers = BTreeSet::new();
     for name in tools.names() {
         match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
             Some((server, _)) => {
                 servers.insert(server);
             }
+            None if crate::chrome::tools::is_tool(name) => {}
             None if !GUIDANCE.iter().any(|(known, _)| *known == name) => {
                 lines.push(format!("- `{name}`: see its description."));
             }
@@ -440,6 +454,12 @@ mod tests {
         assert!(section.contains("- `custom`: see its description."), "{section}");
         assert!(section.contains("MCP servers (`fs`, `github`)"), "{section}");
         assert_eq!(section.lines().count(), 3, "{section}");
+
+        // The Chrome tools come as one line, however many they are.
+        crate::chrome::tools::register(&mut tools);
+        let section = tools_section(&tools);
+        assert!(section.contains("- `chrome_*`: ") && !section.contains("`chrome_tabs`: see"), "{section}");
+        assert_eq!(section.lines().count(), 4, "{section}");
     }
 
     struct Named(&'static str);

@@ -26,10 +26,12 @@ harness -- -v is broken: fix it         # `--` 之后的全部内容都是提示
 harness --continue                      # 继续当前目录最近的会话（见下文）
 harness --web                           # Web UI，地址 http://localhost:8787（见下文）
 harness --sandbox                       # 在操作系统沙箱中运行模型的命令（见下文）
+harness --chrome                        # 让模型通过扩展使用你自己的 Chrome（见下文）
 harness --permission-mode default       # 运行会改动东西的工具调用前先询问（见下文）
 harness --plugin-dir ./my-plugin        # 本次运行额外加载某个目录中的插件（见下文）
 harness provider add relay              # 添加 LLM 网关，会询问 URL、密钥和模型（见下文）
 harness plugin install fmt@team         # 安装插件（见下文；harness plugin help）
+harness chrome install                  # 安装 chrome_* 工具所用的浏览器扩展（见下文）
 harness --check-plugins                 # 报告每个已启用插件加载了什么、没加载什么
 harness --output-format json "..."      # 一次性模式，输出供脚本使用的 JSON 结果（见下文）
 harness --bare "..."                    # 不加载插件、hooks、MCP 服务器、技能和 AGENTS.md 启动
@@ -82,6 +84,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `advisor_model` | 主模型咨询的[顾问](#顾问advisor) |
 | `git_status` | 设为 `false` 时，会话开头不带 [git 快照](#项目说明) |
 | `code_mode` | 设为 `false` 时没有 `code` 工具：[Code mode](#code-mode) |
+| `chrome` | 设为 `true` 时模型获得 `chrome_*` 工具：[Chrome](#chrome) |
 | `mcpServers` | [MCP 服务器](#mcp-服务器) |
 | `sandbox` | [沙箱](#沙箱) |
 | `permissions` | 哪些工具调用先询问或被拒绝：[权限](#权限) |
@@ -349,6 +352,42 @@ Host *
 - 它不修改文件，但网址可能把数据带出去，所以不算只读工具：`default` 模式下会询问，只读子代理拿不到它，plan 模式下也是询问（它属于调研），而不是拒绝。规则按域名写，与 Claude Code 一致：`WebFetch(domain:docs.rs)`、`WebFetch(domain:*.github.com)`；在本会话中允许时，建议的规则是该网页的域名。
 - 开启[沙箱](#沙箱)且 `network` 关闭时，它不会获取网页，与命令一样。
 
+## Chrome
+
+`harness --chrome`（或配置中的 `"chrome": true`；`--no-chrome` 表示本次运行不带）让模型获得 `chrome_*` 工具，通过一个扩展在你自己的 Chrome 里操作，做法与 Claude in Chrome 相同。为自动化而启动的浏览器（调试端口、Puppeteer、`chrome-devtools-mcp`）用的是没有你登录状态的新 profile，带着自动化参数和 `navigator.webdriver`，很多网站会把它拦下，或反复要求验证是不是真人；从 Chrome 136 起，默认 profile 上根本无法打开调试端口。通过扩展，模型用的是你正在用的浏览器：你的 profile、登录状态、指纹和网络。
+
+```sh
+harness chrome install      # 写出扩展，并把这个 harness 注册为它的 native host
+harness chrome status       # 安装了什么，是否有浏览器连着
+harness chrome uninstall
+```
+
+`install` 把扩展写到 `~/harness-extension`，并向找到的 Chromium 系浏览器注册 native messaging host（Chrome 及其 Beta、Dev、Canary 通道、Chromium、Edge、Brave、Vivaldi、Arc；macOS 和 Linux）。之后每个浏览器做一次：打开 `chrome://extensions`，开启“开发者模式”，点“加载已解压的扩展程序”并选择该目录。此后只要浏览器在运行，扩展就会自己连上。移动了 `harness` 二进制之后要重新执行 `install`；升级后如果 `status` 说扩展不是这个 harness 的版本，也要重新执行（然后点扩展卡片上的重新加载按钮）。
+
+| 工具 | 说明 |
+|---|---|
+| `chrome_tabs` | 工具能操作的标签页及其 id |
+| `chrome_navigate` | 在某个标签页或新标签页（开在你正看着的标签页后面）中打开网址并等待加载完成；`back`、`forward`、`reload` |
+| `chrome_close_tab` | 关闭其中一个标签页 |
+| `chrome_read_page` | 把页面读成带 ref 的元素列表（`link "Sign in" [ref_a7] href="/login"`）：可操作的元素、全部内容，或只要可见文本；`query` 过滤（`a\|b` 表示任一），`ref` 只读某个子树。只靠点击事件才可操作的元素（自定义下拉框的选项）标为 `clickable`；用页面自带字体画出的私用区字符（有些网站故意打乱的价格）会附一条提示 |
+| `chrome_screenshot` | 标签页当前显示的内容，或上一张截图中某个区域的放大图（结果里给出换算回整张截图坐标的公式） |
+| `chrome_computer` | 鼠标和键盘，按 ref 或截图坐标：点击、悬停、拖拽、`type`、`key`（`ctrl+a`、`Down Down Enter`）、`scroll`、`scroll_to`、`wait` |
+| `chrome_form_input` | 按 ref 设置表单项的值：文本、复选框、下拉框的选项 |
+| `chrome_javascript` | 在页面中运行 JavaScript 并取回结果；顶层 `await` 可用，脚本最后得到的 Promise 也会等待，被拒绝时作为错误返回 |
+| `chrome_console` | 页面打印的日志和未捕获的异常 |
+
+- **只限 “harness” 标签组。** 工具只能操作名为 `harness` 的标签组里的标签页，别的碰不到：`chrome_navigate` 打开第一个标签页时会建立这个组；你可以把一个标签页拖进去交给模型，也可以拖出来收回。只打开 `http` 和 `https` 页面；浏览器自身的页面（`chrome://…`）和应用商店对扩展是关闭的。
+- **连接方式。** 扩展向 Chrome 请求名为 `com.harness_agent.chrome` 的 native messaging host，Chrome 便为它启动 `harness` 二进制。这个 host 在 `~/.harness/chrome/run/` 下监听一个 Unix socket，把各个 harness 进程的请求转给扩展，再把回答送回，所以多个会话、多个 `harness` 进程共用一个浏览器。进程必须先出示 host 写在 socket 旁边的 token（两者都只有你能读），而[沙箱](#沙箱)对模型的命令隐藏这个目录：命令只能通过这些工具（及其权限检查）碰到浏览器。有多个浏览器或 profile 都在运行扩展时，用最后启动的那个。
+- **什么会挂上调试器。** 读取页面和填写表单在扩展的隔离环境（isolated world）里运行，不需要调试器。鼠标和键盘事件（真实事件，`isTrusted` 为真，正是网站期望的）、截图、`chrome_javascript` 和 `chrome_console` 通过 `chrome.debugger` 进行，第一次需要时挂到该标签页上，闲置一分钟后放开。挂上时会打开焦点模拟，让后台标签页像在前台一样接收输入、绘制画面：模型在它的标签页里干活，你留在你自己的标签页。挂着的时候 Chrome 会显示“harness 已开始调试此浏览器”的提示条；点其中的“取消”会断开，下一次需要调试器的调用会被拒绝一次，并告诉模型是你叫停的。`Runtime` 域（页面脚本曾能察觉它的副作用）只在 `chrome_console` 读取日志的那一刻打开。页面的 DOM 和它自己的脚本里不会被加进任何东西，扩展也不向页面暴露任何文件，所以网站无从探测它。
+- **这是你的浏览器，不是隐身的浏览器。** 去掉的是“自动化浏览器”的那些标记。按行为打分（点击有多快、多规律）的网站仍可能弹出验证；模型在那里做的任何事都是以你的身份做的：系统提示词要求它在替你做无法撤销的事情之前先问。
+- **[权限](#权限)。** `chrome_tabs`、`chrome_read_page`、`chrome_screenshot` 和 `chrome_console` 只是查看，所以不询问就运行，只读子代理也能用；其余的会改动东西：`default` 模式下会询问，plan 模式下被拒绝。规则直接写工具名（`chrome_navigate`、`chrome_computer`）。开启沙箱且 `network` 关闭时，这些工具拒绝运行，与 `web_fetch` 一样。
+- 同一次回复中的调用按给出的顺序一个接一个执行，所以一次点击、一段输入和一张截图可以一起发出。
+- 截图会缩到长边不超过 1568 像素、约 115 万像素（JPEG），也就是模型不必再缩放就能看到的大小；模型给出的坐标会换算回去。窗口没在显示的标签页就在原地截图：焦点模拟让它保持绘制，停止绘制的页面用一个很小的 screencast 推一把；只有这样仍不行时才把它切到前面截图，截完再切回你原来的标签页。
+- 超过 50,000 字节的页面与[大输出](#大输出)一样，只返回开头和结尾，全文放在文件里，模型可以用 `grep` 在其中找元素。
+- 调试器挂着时，页面弹出的对话框（`alert`、`confirm`、`prompt`、离开有未保存修改的页面）会被自动确认，下一个结果会说明；否则它留在标签页里等你处理，调用会超时并提示可能有对话框开着。
+- 尚未支持：读取其他站点的 iframe（同站 iframe 和开放的 shadow tree 可以读）、上传文件、网络请求记录（通过 `chrome_javascript` 执行 `performance.getEntriesByType("resource")` 可以拿到大部分）、录屏，以及 Windows。
+- `cargo test chrome::live -- --ignored` 会在当前连着的浏览器里，用这些工具操作一个它自带的页面。
+
 ## Code mode
 
 除非配置中写了 `"code_mode": false`，模型还有一个 `code` 工具：它写一段 JavaScript，把其他工具当作 async 函数调用，一连串或一大批调用只要一个来回，并且回到模型的只有脚本打印的内容和最后一个表达式的值，而不是每个工具的结果。与 Claude Code 的 REPL 一样，各次脚本共用一个上下文：一次存进变量的结果，下一次可以直接用，不必再读文件或再跑命令。
@@ -441,7 +480,7 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 
 `harness --sandbox`（或 `HARNESS_SANDBOX=1`，或在配置的 `sandbox` 部分写 `"enabled": true`）让模型的 `bash` 命令和 `grep` / `glob` 搜索在操作系统沙箱里运行：macOS 用系统自带的 Seatbelt（`sandbox-exec`），Linux 用 [bubblewrap](https://github.com/containers/bubblewrap)（`apt install bubblewrap` / `dnf install bubblewrap`；它需要非特权用户命名空间，有些容器里没有）。`--no-sandbox` 或 `HARNESS_SANDBOX=0` 可以单次关闭。沙箱无法启动时，harness 直接退出，不会在没有沙箱的情况下运行。
 
-- **读**：除 `deny_read` 以外都可读。
+- **读**：除 `deny_read` 和 `~/.harness/chrome/run`（[Chrome](#chrome) 工具连接浏览器所用的 socket）以外都可读。
 - **写**：只能写工作目录、临时目录（`/tmp`、`/var/tmp`、`$TMPDIR`，macOS 上还有每用户的临时和缓存目录）以及 `allow_write`。工作目录中的 `.harness/`、`.claude/`、`.mcp.json`，以及 git 仓库中的 `.git/hooks/`、`.git/config`、`.git/config.worktree` 和 `.git/commondir`（它指明 git 读取哪个仓库的配置）保持只读，因为它们会让代码之后在沙箱外运行（MCP 服务器、hooks、`core.fsmonitor`）；每个关联 worktree 的 `.git/worktrees/<id>/` 中的 `commondir` 和 `config.worktree` 同样只读。`.git` 和这些 worktree 目录不能被重命名或删除（因此 `git worktree remove` 要在沙箱外运行）。Linux 上 bwrap 会在尚不存在的受保护路径处挂载占位；缺失的 `.git/commondir` 的占位是内容为 `.` 的文件（git 照旧读取 `.git`；空文件会让 git 无法运行），由 harness 在沙箱命令运行期间创建、结束后删除：这期间 `git rev-parse --git-common-dir` 会输出绝对路径，harness 被杀掉时这个文件会留到它下一次运行沙箱命令。
 - **网络**：只允许回环地址（本地服务和测试可用，DNS 和外连会失败），除非设置 `"network": true`。
 - 命令在没有终端的新会话中运行。Linux 上还有独立的 PID 命名空间，后台任务随命令一起结束；macOS 上无法运行 setuid 程序（`sudo`、`ps`）。
@@ -728,9 +767,9 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
 
 ## 目录结构
 
-- `src/main.rs` — 启动：配置、`harness plugin`、`harness provider` 和 `--check-plugins`、沙箱，然后是 `setup.rs` 构建的内容；最后进入 CLI 或 web 前端
+- `src/main.rs` — 启动：配置、`harness plugin`、`harness provider`、`harness chrome` 和 `--check-plugins`、沙箱，然后是 `setup.rs` 构建的内容；最后进入 CLI 或 web 前端
 - `src/setup.rs` — 会话由什么构成：插件及其技能、代理、hook、MCP 与语言服务器（由 `/reload-plugins` 重建）、用户的 MCP 服务器、工具集和系统提示词；`--check-plugins`；后台自动更新
-- `src/util.rs` — 共享的小工具：`~/.harness` 的位置、`${VAR}` 展开、JSON 合并、截短文本与时长、`--bare`、工作目录锁
+- `src/util.rs` — 共享的小工具：`~/.harness` 的位置、`${VAR}` 展开、JSON 合并、截短文本与时长、随机 token、`--bare`、工作目录锁
 - `src/settings.rs` — 配置文件：位置、`--settings`、解析为各个部分、原地修改
 - `src/cli/` — 终端前端：启动与 REPL 主循环（`mod.rs`）、一次性模式（`one_shot.rs`）、内置命令及输入行的解析（`parse.rs`）、运行一轮并在其下保留输入框（`turn.rs`）、选择、恢复（并重新显示其结尾）和保存会话（`sessions.rs`）、命令逐行打印的内容（`print.rs`）、`--output-format json` / `stream-json`（`json.rs`）、`!命令`、`/btw`、`/copy` 和 `/export`（`actions.rs`）、询问工具调用（`approve.rs`）、模型提问面板（`question.rs`）、状态栏（`status_line.rs`）、`/rewind`（`rewind.rs`）、斜杠命令打开的键盘面板（`dialog.rs`）、各个无参数命令在面板中显示的内容及在一轮运行期间执行命令（`commands.rs`）、设置模型和 effort 的 `/model` 面板（`model.rs`）、共享的标准输出句柄，让旋转指示器和输入框始终画在输出下方（`output.rs`）、实时显示一轮的进度（`terminal.rs`）、工具调用及其结果的显示方式（`calls.rs`）、保留工具返回结果（`tool_output.rs`）、可搜索的展开会话视图（`transcript.rs`）、一轮运行期间的输入框：其文本、渲染和排队的消息（`input.rs`）、一轮运行期间读取的按键：Esc 和编辑输入框（`keys.rs`）、在调用下方以带行号的 diff 显示文件改动（`diff.rs`）、流式 Markdown 渲染（`markdown.rs`）、显示宽度辅助（`text.rs`）、着色用的具名颜色与样式（`style.rs`）、提示符下方的菜单：命令、项目文件搜索（`menu.rs`）、共享屏幕布局与原生滚动历史（`screen.rs`）、提示符输入、菜单按键、补全、历史、多行输入、Ctrl+V 粘贴和 Esc Esc（`repl.rs`）、从剪贴板读取图片或复制的文件（`clipboard.rs`）
 - `src/web/` — web 前端（`--web`）：axum 服务器与 JSON/SSE API（`mod.rs`）、后台任务及其事件日志（`tasks.rs`）、单页 UI（`index.html`，内嵌于二进制）
@@ -766,6 +805,13 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
   - `plugins/` — 插件：配置中的插件市场、`marketplace.json` 与 `plugin.json`、每个插件的技能、命令、代理、hook、MCP 与语言服务器、`userConfig` 的答案，以及未被使用的部分 (`mod.rs`)
     - `fetch.rs` — 从 git 或 npm 拉取到 `~/.harness/plugins` 的市场和插件，按版本存放；更新它们，并删除没有运行中进程使用的旧版本
     - `manage.rs` — `harness plugin` 与 `/plugins …`：通过修改配置（及敏感设置文件）安装、启用、配置和移除插件与市场
+- `src/chrome/` — 通过扩展使用用户自己的 Chrome：`--chrome`、相关文件的位置、消息的帧格式（`mod.rs`）
+  - `tools.rs` — `chrome_*` 工具：schema、输入检查，以及把扩展的回答转成工具输出
+  - `client.rs` — harness 这一端：找到浏览器的 host、token、请求及其回答
+  - `host.rs` — Chrome 启动的 native messaging host：对扩展走 stdio，对 harness 进程走 Unix socket
+  - `install.rs` — `harness chrome`：写出扩展、向找到的浏览器注册 host、查看状态
+  - `extension/` — 内嵌在二进制里的扩展：负责标签组、调试器、输入和截图的 service worker（`background.js`），读取页面和填写表单的脚本（`page.js`），`manifest.json`
+  - `live_test.rs`、`fixture.html` — 在真实浏览器上测试这些工具（默认忽略的测试）
 - `src/tools/` — `Tool` trait、注册表和 `FileTracker`（共享的读/改/写状态）
   - `bash.rs` — 通过 `bash -c` 运行命令（超时、大输出经 `spill.rs` 保存）；拒绝自行修改文件的命令（写文件的内联 Python/Node/Perl 脚本、`sed -i`、写入文件的 heredoc 或 `echo`），这些修改应走 `edit` / `write`
   - `code/` — `code` 工具（code mode）：工具本身与可调用的工具、超时、带上调用所返回图片的结果（`mod.rs`）；单独线程上持久的 QuickJS 上下文，带 `tools`、`print` 和 `ALL_TOOLS`（`engine.rs`）

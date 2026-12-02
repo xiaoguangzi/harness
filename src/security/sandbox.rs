@@ -224,6 +224,11 @@ impl Sandbox {
         for path in &config.deny_read {
             add(&expand_path(path, home, &cwd), Access::Hidden);
         }
+        // The sockets and tokens of the Chrome bridge: commands reach the
+        // browser only through the `chrome_*` tools and their permissions.
+        if let Some(run) = home.map(|home| home.join(".harness/chrome/run")) {
+            add(&run, Access::Hidden);
+        }
 
         let mut unique: Vec<Rule> = Vec::new();
         for rule in rules {
@@ -732,6 +737,9 @@ mod tests {
             assert!(err.contains("read-only"), "{path}: {err}");
         }
         assert!(s.check_write(Path::new("/etc/hosts")).unwrap_err().contains("outside"));
+        // The Chrome bridge's sockets and tokens are not for commands.
+        assert!(s.check_read(Path::new("/no-such-home/u/.harness/chrome/run/7.token")).is_err());
+        assert_eq!(s.check_read(Path::new("/no-such-home/u/.harness/settings.json")), Ok(()));
         assert!(s.check_write(&cwd.join("missing/../.mcp.json")).unwrap_err().contains("read-only"));
         assert!(s.check_write(Path::new("/tmp/../etc/escape")).is_err());
         assert!(s.rules.contains(&Rule { path: cwd.join(".git"), access: Access::Pinned }));

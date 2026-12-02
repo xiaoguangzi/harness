@@ -24,6 +24,23 @@ pub fn harness_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| Path::new(&home).join(".harness"))
 }
 
+/// 32 random hex digits: a secret for something local to check (the web
+/// UI's token, the Chrome bridge's).
+pub fn random_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_err() {
+        // No /dev/urandom: fall back to the randomly keyed std hasher.
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Held by tests that change the process-wide working directory, and by
 /// tests whose child processes would inherit it.
 #[cfg(test)]

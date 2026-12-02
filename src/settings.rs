@@ -50,6 +50,9 @@ pub struct Settings {
     /// Give the model the `code` tool, JavaScript that calls its other
     /// tools. Default: on.
     pub code_mode: Option<bool>,
+    /// Give the model the `chrome_*` tools, which use the user's own
+    /// browser through the harness extension. Default: off.
+    pub chrome: Option<bool>,
     /// Start a conversation with a snapshot of the git repository. Default: on.
     pub git_status: Option<bool>,
     #[serde(default)]

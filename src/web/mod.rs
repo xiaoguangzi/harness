@@ -116,7 +116,7 @@ pub async fn serve(addr: &str, setup: Setup) -> Result<()> {
         .next()
         .ok_or_else(|| anyhow!("{addr} resolves to no address"))?;
     let loopback = addr.ip().is_loopback();
-    let token = std::env::var("HARNESS_WEB_TOKEN").ok().filter(|t| !t.is_empty()).unwrap_or_else(random_token);
+    let token = std::env::var("HARNESS_WEB_TOKEN").ok().filter(|t| !t.is_empty()).unwrap_or_else(crate::util::random_token);
 
     let live = build_live(&setup.tools, &setup.agent_defs, &setup.reporter, &setup.forks, setup.providers);
     if let Err(e) = &live.model {
@@ -204,21 +204,6 @@ fn task_tools(live: &Live, def: Option<&AgentDef>, files: &FileTracker) -> ToolR
     };
     tools.track_files(files);
     tools
-}
-
-fn random_token() -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 16];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_err() {
-        // No /dev/urandom: fall back to the randomly keyed std hasher.
-        use std::hash::{BuildHasher, Hasher};
-        for chunk in bytes.chunks_mut(8) {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-            chunk.copy_from_slice(&h.finish().to_le_bytes());
-        }
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ---------------------------------------------------------------------------

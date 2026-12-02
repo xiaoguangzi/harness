@@ -1,4 +1,5 @@
 mod agent;
+mod chrome;
 mod cli;
 mod extensions;
 mod llm;
@@ -30,6 +31,7 @@ const USAGE: &str = "\
 Usage: harness [OPTIONS] [PROMPT...]
        harness plugin <command>   Install and manage plugins (harness plugin help)
        harness provider <command> Add LLM gateways and models (harness provider help)
+       harness chrome <command>   Set up the browser extension the chrome_* tools use (harness chrome help)
 
 With no PROMPT, starts the interactive REPL; with one, runs it and exits. After `--`,
 everything is the PROMPT, `-c` or `--sandbox` too; an unknown option is refused.
@@ -40,6 +42,8 @@ Options:
       --web[=ADDR]    Start the web UI instead (default 127.0.0.1:8787)
       --sandbox       Run the model's commands in an OS sandbox
       --no-sandbox    Turn the sandbox off even if configured
+      --chrome        Give the model the chrome_* tools, which use your own Chrome (see harness chrome help)
+      --no-chrome     Leave them out even if the settings turn them on
       --settings FILE Read settings from FILE instead
       --plugin-dir DIR Load the plugin in DIR as well (repeatable)
       --check-plugins Load the plugins, report what loaded and what not, and exit
@@ -56,6 +60,11 @@ Settings: ~/.harness/settings.json (or $HARNESS_SETTINGS)
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Chrome started this process for the extension: nothing but its
+    // messages may go to stdout.
+    if chrome::host_launch(&args) {
+        return Ok(chrome::run_host().await);
+    }
     // What follows `--` is the prompt, whatever it looks like: no option
     // reads it.
     let (args, prompt) = match args.iter().position(|a| a == "--") {
@@ -81,6 +90,7 @@ async fn main() -> Result<ExitCode> {
     let managed = match args.first().map(String::as_str) {
         Some("plugin" | "plugins") => Some(tokio::task::block_in_place(|| plugins::manage::run(&whole(), ask))),
         Some("provider" | "providers") => Some(llm::manage::run(&whole(), ask)),
+        Some("chrome") => Some(chrome::manage(&whole()).await),
         _ => None,
     };
     if let Some(lines) = managed {
@@ -115,6 +125,11 @@ async fn main() -> Result<ExitCode> {
     tools::bash::hide_env(settings.credential_vars());
     tools::snapshot::start(settings.shell.snapshot.unwrap_or(true));
     tools::code::set_enabled(settings.code_mode.unwrap_or(true));
+    let (chrome_flag, args) = chrome::parse_flag(args);
+    chrome::set_enabled(chrome_flag.or(settings.chrome).unwrap_or(false));
+    if chrome::enabled() && !chrome::dir().is_some_and(|dir| dir.join("extension/manifest.json").exists()) {
+        warn("the chrome_* tools are on, but their browser extension is not set up: run `harness chrome install`");
+    }
     prompt::set_git_status(settings.git_status.unwrap_or(true));
     cli::status_line::set(settings.status_line.take());
     let (advisor_flag, args) = llm::advisor::parse_flag(args)?;

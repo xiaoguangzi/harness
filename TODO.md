@@ -129,6 +129,27 @@ MCP servers with keys the harness does not know.
 - [ ] 12 of the 262 plugins with `url` / `git-subdir` sources were installed; npm sources only in the unit test.
 - [ ] `/reload-plugins`, `plugin update`, `autoUpdate` and `plugin configure` with a real plugin.
 
+## Chrome
+
+Added 2026-12-02. `cargo test chrome::live -- --ignored` passes against a headless Chrome for Testing 145 with the
+extension loaded (tab group, reading, form input, trusted clicks and keys, drag, scroll, frames, shadow trees,
+screenshots, console, dialogs, stale refs).
+
+- [ ] **Not run in a windowed Chrome with a real profile yet**: the "started debugging" bar and its "Cancel", the
+  minute's idle detach, screenshots on a high-density display (the scaling is computed, not seen), a minimized or
+  hidden window, and the browsers other than Chrome that `install` registers with. (read)
+- [ ] The sandbox's built-in rule hiding `~/.harness/chrome/run` was not run under Seatbelt or bwrap, only through
+  `check_read`. Whether Seatbelt's `file-read*` denial also stops a `connect` to the socket is not known; the token
+  beside it, which it does hide, is what keeps commands out. (read)
+- [ ] Frames from another site are not read or acted on by ref (coordinates still work); `chrome_read_page` would
+  need `allFrames` and a ref per frame. (read)
+- [ ] No file upload (`DOM.setFileInputFiles` needs the node behind a ref), no network log, no recording. (read)
+- [ ] With several browsers or profiles connected, the one started last is used; there is no way to choose. (read)
+- [ ] `chrome_navigate` has no rules by domain as `WebFetch(domain:…)` has, and is refused in plan mode rather
+  than asked for. (read)
+- [ ] Browser zoom other than 100% may shift screenshot coordinates against the input events'. (read)
+- [ ] macOS and Linux only: no Windows registry entries or named pipe. (read)
+
 ## Design review of 2026-11-16
 
 The whole design compared with mainstream harnesses (Claude Code, Codex CLI, Gemini CLI, OpenCode, Aider, Cline,

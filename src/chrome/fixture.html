@@ -1,0 +1,70 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Harness fixture</title>
+<style>
+  body { font: 16px sans-serif; margin: 20px; }
+  #pad { display: inline-block; padding: 8px 12px; background: #06c; color: white; cursor: pointer; }
+  #hidden { display: none; }
+  #spacer { height: 3000px; background: linear-gradient(#fff, #cde); }
+</style>
+</head>
+<body>
+<h1>Fixture page</h1>
+<p>Some text to read, with a <a href="/second">Second page</a> link.</p>
+<form id="form">
+  <label>Name <input id="name" name="name"></label>
+  <label for="color">Color</label>
+  <select id="color" name="color"><option value="r">Red</option><option value="g">Green</option></select>
+  <label><input type="checkbox" id="agree" name="agree"> Agree</label>
+  <input type="password" id="secret" value="hunter2" aria-label="Secret">
+  <button id="send">Send</button>
+</form>
+<div id="pad"><span>Pad</span></div>
+<ul id="menu" style="list-style: none; padding: 0"><li style="cursor: pointer">5-10 years</li><li style="cursor: pointer">10+ years</li></ul>
+<p id="salary">Salary &#xE031;&#xE032;-&#xE033;&#xE034;K</p>
+<button id="hidden">Never shown</button>
+<div id="note" contenteditable="true" aria-label="Note" style="border: 1px solid #999; width: 200px">old note</div>
+<p id="out">nothing yet</p>
+<div id="host"></div>
+<iframe src="/frame" width="300" height="60" style="margin-left: 40px"></iframe>
+<div id="spacer"></div>
+<button id="far">Far button</button>
+<script>
+  const out = document.getElementById("out");
+  const events = [];
+  const show = () => { out.textContent = events.join(" | "); };
+  document.getElementById("form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = e.target;
+    events.push(`submitted name=${f.name.value} color=${f.color.value} agree=${f.agree.checked}`);
+    show();
+  });
+  for (const id of ["pad", "far", "send"]) {
+    document.getElementById(id).addEventListener("click", (e) => {
+      events.push(`${id} clicked trusted=${e.isTrusted} shift=${e.shiftKey}`);
+      show();
+    });
+  }
+  for (const li of document.querySelectorAll("#menu li")) {
+    li.addEventListener("click", (e) => { events.push(`option ${li.textContent} trusted=${e.isTrusted}`); show(); });
+  }
+  document.getElementById("pad").addEventListener("mouseenter", () => { events.push("pad hovered"); show(); });
+  addEventListener("message", (e) => { events.push(String(e.data)); show(); });
+  window.drag = [];
+  for (const type of ["mousedown", "mouseup"]) {
+    document.addEventListener(type, (e) => { window.drag.push([type, Math.round(e.clientX), Math.round(e.clientY)]); });
+  }
+  document.getElementById("name").addEventListener("input", (e) => { window.lastInput = e.target.value; });
+  window.keys = [];
+  document.addEventListener("keydown", (e) => { window.keys.push((e.ctrlKey ? "ctrl+" : "") + (e.metaKey ? "meta+" : "") + (e.shiftKey ? "shift+" : "") + e.key); });
+  const shadow = document.getElementById("host").attachShadow({ mode: "open" });
+  shadow.innerHTML = '<button id="inner">Shadow button</button>';
+  shadow.getElementById("inner").addEventListener("click", () => { events.push("shadow clicked"); show(); });
+  console.log("fixture loaded", { answer: 42 }, [1, 2]);
+  console.error("an error from the fixture");
+  setTimeout(() => { throw new Error("thrown later"); }, 0);
+</script>
+</body>
+</html>
