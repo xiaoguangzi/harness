@@ -217,7 +217,9 @@ impl Caller<'_> {
             shown: self.shown.clone(),
         };
         let label = self.hooks.subagent_label();
-        let run = permissions::scope(self.permissions.clone(), label.clone(), self.tools.run(name, input.clone()));
+        let session = self.hooks.session_id();
+        let run = crate::chrome::scope(&session, self.tools.run(name, input.clone()));
+        let run = permissions::scope(self.permissions.clone(), label.clone(), run);
         let mut output = crate::tools::question::scope(self.permissions.asker(), label, NESTED.scope(nested, run)).await;
         let mut post = self.hooks.post_tool_use(name, id, &input, &output, self.model).await;
         if let Some(reason) = halted.lock().unwrap().take() {

@@ -127,7 +127,7 @@ async fn main() -> Result<ExitCode> {
     tools::code::set_enabled(settings.code_mode.unwrap_or(true));
     let (chrome_flag, args) = chrome::parse_flag(args);
     chrome::set_enabled(chrome_flag.or(settings.chrome).unwrap_or(false));
-    if chrome::enabled() && !chrome::dir().is_some_and(|dir| dir.join("extension/manifest.json").exists()) {
+    if chrome::enabled() && !chrome::installed() {
         warn("the chrome_* tools are on, but their browser extension is not set up: run `harness chrome install`");
     }
     prompt::set_git_status(settings.git_status.unwrap_or(true));

@@ -154,6 +154,7 @@ button.btn.small { padding: 1px 9px; font-size: 11.5px; border-radius: 7px; box-
 
 /* ---------- transcript ---------- */
 pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.6 var(--mono); }
+.browser-proof { display: block; max-width: min(100%, 960px); max-height: 70vh; object-fit: contain; margin-top: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--code); }
 .msg { margin: 0 0 18px; animation: fadeUp .18s ease; }
 .msg.user {
   margin-left: auto; max-width: 82%; width: fit-content;
@@ -1007,8 +1008,12 @@ function renderEvent(ev) {
         const p = i >= 0 ? pending.splice(i, 1)[0] : null;
         if (p?.card) { askResult(p.card, ev); break; }
         const out = h("pre", {}, ev.content || "(空)");
+        const images = Array.isArray(ev.images) ? ev.images : [];
+        const attachments = images.filter(image => image.type === "image" && image.source?.type === "base64" && typeof image.source.data === "string")
+          .map(image => h("img", { class: "browser-proof", alt: "浏览器操作截图", loading: "lazy",
+            src: `data:${image.source.media_type || "image/jpeg"};base64,${image.source.data}` }));
         if (p) {
-          p.body.append(out);
+          p.body.append(out, ...attachments);
           const b = p.el.querySelector(".badge");
           let label = ev.is_error ? "错误" : "完成";
           if (!ev.is_error && p.name === "bash" && p.input.run_in_background) label = "已转后台";

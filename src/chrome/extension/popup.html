@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>harness 浏览器共享</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; color: #201e1b; background: #faf9f6; }
+    @media (prefers-color-scheme: dark) { :root { color: #ece9e2; background: #1f1e1b; } }
+    * { box-sizing: border-box; }
+    body { width: 360px; margin: 0; padding: 16px; }
+    h1 { margin: 0; font-size: 16px; }
+    .head, .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .muted, .url { color: #77726a; font-size: 12px; }
+    .url { overflow-wrap: anywhere; margin-top: 3px; }
+    #sessions { display: grid; gap: 12px; margin-top: 14px; }
+    article { border: 1px solid #e9e6df; border-radius: 10px; padding: 11px; }
+    .row + .row { margin-top: 8px; }
+    .tabs { display: grid; gap: 8px; margin-top: 10px; }
+    .tab { border-top: 1px solid #e9e6df; padding-top: 8px; min-width: 0; }
+    .title { font-weight: 600; overflow-wrap: anywhere; }
+    button { border: 1px solid #dad6cc; border-radius: 7px; background: transparent; color: inherit; padding: 6px 9px; cursor: pointer; }
+    button.primary { color: #fff; border-color: #c2603f; background: #c2603f; }
+    button.danger { color: #b4322b; }
+    #status { min-height: 21px; margin-top: 12px; color: #a8670f; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="head"><h1>harness · 浏览器控制</h1><button id="refresh" aria-label="刷新状态">刷新</button></div>
+  <p class="muted">每个对话只能看到你明确共享的标签，以及它自己打开的页面。</p>
+  <div id="sessions" aria-live="polite"></div>
+  <div id="status" role="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

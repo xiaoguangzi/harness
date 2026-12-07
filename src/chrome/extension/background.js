@@ -1,19 +1,17 @@
-// The harness extension's service worker. It connects to the native host the
-// harness installed (`harness chrome install`), takes requests from harness
-// processes over it and answers each: `{id, method, params}` in,
-// `{id, result}` or `{id, error}` out.
+// The service worker bridges authenticated harness sessions to explicitly
+// shared pages and session-owned tabs. Each tool request carries a session id;
+// ownership is checked before the page is inspected or controlled.
 //
-// It reaches only the tabs in a tab group named "harness". Pages are read
-// and form fields filled from an isolated-world script (page.js); the
-// debugger is attached to a tab only for what needs it (trusted mouse and
-// key events, screenshots, running JavaScript, the console) and let go once
-// the tab has been left alone for a while.
+// DOM reading and filling run in the isolated world (page.js). Trusted input,
+// screenshots, JavaScript and the console use chrome.debugger when needed.
 
 const HOST = "com.harness_agent.chrome";
 // What the harness expects of the extension; `harness chrome install` writes
 // the files again when it changes.
-const PROTOCOL = 1;
+const PROTOCOL = 2;
 const GROUP = "harness";
+const VERSION = chrome.runtime.getManifest().version;
+const INSTANCE_KEY = "harness.instance";
 const DETACH_IDLE_MS = 60_000;
 // What a screenshot is scaled down to: larger ones the model's API would
 // scale down itself, and the coordinates would no longer match.
@@ -25,10 +23,27 @@ const MAX_CONSOLE = 500;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+importScripts("ownership.js");
+importScripts("driver.js");
+
 // ---------------------------------------------------------------------------
 // The native host
 
 let port = null;
+let instance = null;
+let anonymousTab = null;
+
+async function stableInstance() {
+  if (instance) return instance;
+  const saved = await chrome.storage.local.get(INSTANCE_KEY);
+  const present = saved[INSTANCE_KEY];
+  if (typeof present === "string" && /^[a-f0-9-]{36}$/i.test(present)) instance = present;
+  else {
+    instance = crypto.randomUUID();
+    await chrome.storage.local.set({ [INSTANCE_KEY]: instance });
+  }
+  return instance;
+}
 
 function connect() {
   if (port) return;
@@ -49,11 +64,16 @@ function connect() {
     // say): try again soon. One that never started waits for the alarm.
     if (Date.now() - since > 10_000) setTimeout(connect, 2000);
   });
-  const brand = (navigator.userAgentData?.brands || []).find((b) => !/not.?a.?brand|chromium/i.test(b.brand));
-  opened.postMessage({
-    type: "hello",
-    protocol: PROTOCOL,
-    browser: brand ? `${brand.brand} ${brand.version}` : "Chromium",
+  void stableInstance().then((id) => {
+    if (port !== opened) return;
+    const brand = (navigator.userAgentData?.brands || []).find((b) => !/not.?a.?brand|chromium/i.test(b.brand));
+    opened.postMessage({
+      type: "hello",
+      protocol: PROTOCOL,
+      browser: brand ? `${brand.brand} ${brand.version}` : "Chromium",
+      instance: id,
+      version: VERSION,
+    });
   });
 }
 
@@ -68,9 +88,13 @@ async function answer(to, message) {
   if (!message || typeof message.id !== "number") return;
   let reply;
   try {
+    if (!__harnessOwnership.validSession(message.session)) throw new Error("Missing or invalid conversation id.");
+    await __harnessOwnership.register(message.session);
     const handler = HANDLERS[message.method];
     if (!handler) throw new Error(`The extension does not know \`${message.method}\`: run \`harness chrome install\` and reload it.`);
-    reply = { id: message.id, result: await handler(message.params || {}) };
+    const result = await handler(message.params || {}, message.session);
+    if (to !== port) throw new Error("The harness extension connection changed; check whether the action took effect before retrying.");
+    reply = { id: message.id, result };
   } catch (e) {
     reply = { id: message.id, error: String((e && e.message) || e) };
   }
@@ -81,63 +105,61 @@ async function answer(to, message) {
   }
 }
 
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (sender.id !== chrome.runtime.id || typeof message?.type !== "string") return;
+  const run = async () => {
+    switch (message.type) {
+      case "harness.uiState": {
+        const state = await __harnessOwnership.state();
+        return { ...state, connected: Boolean(port) };
+      }
+      case "harness.shareActive": {
+        if (typeof message.session !== "string" || !(await __harnessOwnership.state()).sessions.some((entry) => entry.session === message.session)) {
+          throw new Error("Start or connect this conversation in harness with /chrome first.");
+        }
+        const tab = await __harnessOwnership.shareActive(message.session);
+        return { ...tab };
+      }
+      case "harness.release":
+        await __harnessOwnership.release(message.session, message.tab);
+        return true;
+      case "harness.pause": {
+        const ids = await __harnessOwnership.pause(message.session, true);
+        for (const tabId of ids) await detach(tabId);
+        return true;
+      }
+      case "harness.resume":
+        await __harnessOwnership.pause(message.session, false);
+        return true;
+      case "harness.reconnect":
+        port?.disconnect();
+        connect();
+        return true;
+      default:
+        throw new Error("Unknown harness extension request.");
+    }
+  };
+  void run().then((result) => reply({ ok: true, result }), (error) => reply({ ok: false, error: String(error?.message || error) }));
+  return true;
+});
+
 // ---------------------------------------------------------------------------
-// Tabs: only those in a tab group named "harness"
-
-async function groups() {
-  return chrome.tabGroups.query({ title: GROUP });
+// Session-owned tabs and pages the user explicitly shared through the popup.
+async function groupTabs(session) {
+  return __harnessOwnership.tabs(session);
 }
 
-async function groupTabs() {
-  const tabs = [];
-  for (const group of await groups()) tabs.push(...(await chrome.tabs.query({ groupId: group.id })));
-  return tabs;
-}
-
-async function ownTab(id) {
-  if (!Number.isInteger(id)) throw new Error("`tab` must be a tab id, as chrome_tabs lists them.");
-  let tab;
-  try {
-    tab = await chrome.tabs.get(id);
-  } catch (_) {
-    throw new Error(`There is no tab ${id} (any more); chrome_tabs lists the tabs.`);
-  }
-  if (tab.groupId === -1 || !(await groups()).some((g) => g.id === tab.groupId)) {
-    throw new Error(
-      `Tab ${id} is not in the "${GROUP}" tab group, the only tabs these tools reach. ` +
-        `Open the page with chrome_navigate, or ask the user to move the tab into that group.`,
-    );
-  }
-  return tab;
+async function ownTab(session, id) {
+  return __harnessOwnership.ownTab(session, id);
 }
 
 function tabLine(tab) {
   return `Tab ${tab.id}: ${tab.title || "(no title)"}\nURL: ${tab.url || tab.pendingUrl || ""}`;
 }
 
-/// Opens `url` in a new tab of the group, making the group if there is none.
-/// It opens behind the tab the user is looking at, which stays in front.
-async function newTab(url) {
-  const existing = await groups();
-  let windowId = existing[0]?.windowId;
-  if (windowId === undefined) {
-    const last = await chrome.windows.getLastFocused().catch(() => null);
-    if (last && last.type === "normal" && !last.incognito) windowId = last.id;
-  }
-  let tab;
-  if (windowId === undefined) {
-    const created = await chrome.windows.create({ url, focused: false });
-    tab = created.tabs[0];
-  } else {
-    tab = await chrome.tabs.create({ windowId, url, active: false });
-  }
-  if (existing.length) {
-    await chrome.tabs.group({ tabIds: tab.id, groupId: existing[0].id });
-  } else {
-    const groupId = await chrome.tabs.group({ tabIds: tab.id, createProperties: { windowId: tab.windowId } });
-    await chrome.tabGroups.update(groupId, { title: GROUP, color: "orange" });
-  }
-  return tab;
+/// Opens a blank tab in this session's private group without activating it.
+async function newTab(session) {
+  return __harnessOwnership.newTab(session);
 }
 
 function address(url) {
@@ -151,21 +173,63 @@ function address(url) {
   return `${local ? "http" : "https"}://${text}`;
 }
 
-/// Waits until the tab has loaded: it may take a moment to start loading.
-async function loaded(tabId) {
-  const start = Date.now();
+/// One watcher per tab so navigation events are observed before the command starts.
+const loadWatchers = new Map();
+
+function watchLoad(tabId, initialUrl, expectedNavigation) {
+  let timer;
+  let resolveComplete;
   let began = false;
-  for (;;) {
-    const tab = await chrome.tabs.get(tabId);
-    if (tab.status === "loading") began = true;
-    else if (began || Date.now() - start > 1000) return { tab, done: true };
-    if (Date.now() - start > LOAD_TIMEOUT_MS) return { tab, done: false };
-    await sleep(100);
-  }
+  let complete = false;
+  let finishedTab = null;
+  const completed = new Promise((resolve) => {
+    resolveComplete = resolve;
+  });
+  const watcher = {
+    loading() {
+      began = true;
+      complete = false;
+    },
+    completed(tab) {
+      const changed = tab.url && tab.url !== initialUrl;
+      if (!began && !expectedNavigation && !changed) return;
+      complete = true;
+      finishedTab = tab;
+      resolveComplete(tab);
+    },
+    async wait() {
+      try {
+        let tab = await chrome.tabs.get(tabId);
+        if (tab.status === "loading") began = true;
+        if (complete || (!expectedNavigation && tab.status !== "loading" && !began && tab.url === initialUrl)) return { tab: finishedTab || tab, done: !expectedNavigation || Boolean(tab.url && tab.url !== initialUrl) };
+        const update = await Promise.race([completed, new Promise((resolve) => { timer = setTimeout(() => resolve(null), LOAD_TIMEOUT_MS); })]);
+        if (update) tab = update;
+        else tab = await chrome.tabs.get(tabId);
+        return { tab, done: Boolean(update) };
+      } finally {
+        clearTimeout(timer);
+        if (loadWatchers.get(tabId) === watcher) loadWatchers.delete(tabId);
+      }
+    },
+  };
+  loadWatchers.set(tabId, watcher);
+  return watcher;
 }
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const watcher = loadWatchers.get(tabId);
+  if (changeInfo.status === "loading") watcher?.loading();
+  if (changeInfo.status === "complete") watcher?.completed(tab);
+});
 
 // ---------------------------------------------------------------------------
 // The page script
+
+const pageScripts = new Set();
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.status === "loading") pageScripts.delete(tabId);
+
+});
 
 function pageError(e) {
   const message = String((e && e.message) || e);
@@ -175,46 +239,33 @@ function pageError(e) {
   return message;
 }
 
-let documents = 0;
-
-/// Letters for the next document the page script goes into: a, b, …, z, ba, …
-function documentLetters() {
-  let n = documents++;
-  let letters = "";
-  do {
-    letters = String.fromCharCode(97 + (n % 26)) + letters;
-    n = Math.floor(n / 26);
-  } while (n > 0);
-  return letters;
-}
-
 /// Calls `name` of page.js in the tab's top frame, putting the script there first if it is not.
 async function inPage(tabId, name, ...args) {
-  const call = async () => {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (method, params) => (globalThis.__harness ? globalThis.__harness.call(method, params) : { missing: true }),
-      args: [name, args],
-    });
-    return results && results[0] ? results[0].result : null;
-  };
-  let reply;
+  if (openDialogs.has(tabId)) throw new Error(`A page dialog is open in tab ${tabId}. Dismiss it in Chrome before continuing.`);
+  const call = () => chrome.scripting.executeScript({
+    target: { tabId },
+    func: (method, params) => (globalThis.__harness ? globalThis.__harness.call(method, params) : { missing: true }),
+    args: [name, args],
+  });
   try {
-    reply = await call();
-    if (reply && reply.missing) {
-      const set = (letters) => {
-        globalThis.__harnessDocument = letters;
-      };
-      await chrome.scripting.executeScript({ target: { tabId }, func: set, args: [documentLetters()] });
-      await chrome.scripting.executeScript({ target: { tabId }, files: ["page.js"] });
-      reply = await call();
+    if (!pageScripts.has(tabId)) {
+      const results = await chrome.scripting.executeScript({ target: { tabId }, files: ["page.js"] });
+      if (results?.[0]?.result?.missing) throw new Error("The page gave no answer; it may still be loading.");
+      pageScripts.add(tabId);
+      return await inPage(tabId, name, ...args);
     }
+    const results = await call();
+    const reply = results && results[0] ? results[0].result : null;
+    if (reply && reply.missing) {
+      pageScripts.delete(tabId);
+      return await inPage(tabId, name, ...args);
+    }
+    if (!reply) throw new Error("The page gave no answer; it may still be loading.");
+    if (reply.error) throw new Error(reply.error);
+    return reply.value;
   } catch (e) {
     throw new Error(pageError(e));
   }
-  if (!reply || reply.missing) throw new Error("The page gave no answer; it may still be loading.");
-  if (reply.error) throw new Error(reply.error);
-  return reply.value;
 }
 
 // ---------------------------------------------------------------------------
@@ -230,6 +281,32 @@ const scales = new Map();
 const notes = new Map();
 /// tabId -> the console messages being collected.
 const collectors = new Map();
+const openDialogs = new Set();
+const commandWaiters = new Map();
+
+function withDialogGuard(tabId, promise) {
+  if (openDialogs.has(tabId)) return Promise.reject(new Error(`A page dialog is open in tab ${tabId}. Dismiss it in Chrome before continuing.`));
+  return new Promise((resolve, reject) => {
+    const waiters = commandWaiters.get(tabId) || new Set();
+    const refuse = () => reject(new Error(`A page dialog opened in tab ${tabId}; the browser action stopped without answering it. Dismiss it yourself in Chrome and retry only after checking the page.`));
+    waiters.add(refuse);
+    commandWaiters.set(tabId, waiters);
+    Promise.resolve(promise).then(resolve, reject).finally(() => {
+      waiters.delete(refuse);
+      if (waiters.size === 0) commandWaiters.delete(tabId);
+    });
+  });
+}
+
+function stopForDialog(tabId, details) {
+  openDialogs.add(tabId);
+  const said = JSON.stringify(details?.message || "");
+  const list = notes.get(tabId) || [];
+  list.push(`The page opened ${details?.type === "alert" ? "an alert" : `a ${details?.type || "JavaScript"} dialog`} saying ${said}. Dismiss it yourself in Chrome before continuing; harness will not answer it.`);
+  notes.set(tabId, list);
+  for (const refuse of commandWaiters.get(tabId) || []) refuse();
+  void detach(tabId);
+}
 
 async function attach(tabId) {
   let session = sessions.get(tabId);
@@ -274,8 +351,16 @@ function detachAll() {
 }
 
 async function cdp(tabId, method, params = {}) {
+  if (openDialogs.has(tabId)) throw new Error(`A page dialog is open in tab ${tabId}. Dismiss it in Chrome before continuing.`);
   await attach(tabId);
-  return chrome.debugger.sendCommand({ tabId }, method, params);
+  return withDialogGuard(tabId, chrome.debugger.sendCommand({ tabId }, method, params));
+}
+
+/// Sends ordered commands together, waiting only once for their replies.
+async function cdpBatch(tabId, commands) {
+  if (openDialogs.has(tabId)) throw new Error(`A page dialog is open in tab ${tabId}. Dismiss it in Chrome before continuing.`);
+  await attach(tabId);
+  return withDialogGuard(tabId, Promise.all(commands.map(([method, params]) => chrome.debugger.sendCommand({ tabId }, method, params))));
 }
 
 chrome.debugger.onDetach.addListener((source, reason) => {
@@ -283,14 +368,25 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   if (!session) return;
   clearTimeout(session.timer);
   sessions.delete(source.tabId);
-  if (reason === "canceled_by_user") cancelled.add(source.tabId);
+    if (reason === "canceled_by_user") {
+      cancelled.add(source.tabId);
+      void __harnessOwnership.sessionForTab(source.tabId).then((session) => session && __harnessOwnership.pause(session, true));
+    }
+
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   const session = sessions.get(tabId);
   if (session) clearTimeout(session.timer);
+  void __harnessOwnership.removeTab(tabId);
   for (const map of [sessions, scales, notes, collectors]) map.delete(tabId);
-  cancelled.delete(tabId);
+  loadWatchers.get(tabId)?.loading();
+  loadWatchers.delete(tabId);
+    pageScripts.delete(tabId);
+    cancelled.delete(tabId);
+    openDialogs.delete(tabId);
+    commandWaiters.delete(tabId);
+
 });
 
 function remoteValue(arg) {
@@ -307,12 +403,7 @@ function remoteValue(arg) {
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId;
   if (method === "Page.javascriptDialogOpening") {
-    const said = JSON.stringify(params.message || "");
-    const list = notes.get(tabId) || [];
-    list.push(`The page opened ${params.type === "alert" ? "an alert" : `a ${params.type} dialog`} saying ${said}; it was accepted.`);
-    notes.set(tabId, list);
-    const reply = { accept: true, promptText: params.defaultPrompt || "" };
-    chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", reply).catch(() => {});
+    stopForDialog(tabId, params);
     return;
   }
   const collected = collectors.get(tabId);
@@ -416,16 +507,16 @@ function base64(bytes) {
 /// only if no frame can be had is the tab brought to the front for the moment
 /// it takes, then the tab that was there put back.
 async function grab(tab) {
-  const shoot = () => cdp(tab.id, "Page.captureScreenshot", { format: "png" }).then((shot) => shot.data);
+  const shoot = () => cdp(tab.id, "Page.captureScreenshot", { format: "jpeg", quality: 90 }).then((shot) => shot.data);
   const window = await chrome.windows.get(tab.windowId).catch(() => null);
   if (tab.active && window?.state !== "minimized") return shoot();
-  const drawn = await Promise.race([shoot().catch(() => null), sleep(5000).then(() => null)]);
+  const drawn = await Promise.race([shoot().catch(() => null), sleep(1000).then(() => null)]);
   if (drawn) return drawn;
   // A screencast asks a page Chrome stopped drawing for frames, without showing
   // or activating it; at 16x16 it costs next to nothing.
   const nudging = await cdp(tab.id, "Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 16, maxHeight: 16 }).catch(() => false);
   if (nudging) {
-    const nudged = await Promise.race([shoot().catch(() => null), sleep(5000).then(() => null)]);
+    const nudged = await Promise.race([shoot().catch(() => null), sleep(1000).then(() => null)]);
     await cdp(tab.id, "Page.stopScreencast").catch(() => {});
     if (nudged) return nudged;
   }
@@ -467,8 +558,8 @@ async function capture(tab, region) {
     scales.set(tabId, scale);
   }
   const data = await grab(tab);
-  const png = await (await fetch(`data:image/png;base64,${data}`)).blob();
-  const bitmap = await createImageBitmap(png);
+  const source = await (await fetch(`data:image/jpeg;base64,${data}`)).blob();
+  const bitmap = await createImageBitmap(source);
   // Device pixels per CSS pixel, as captured.
   const density = bitmap.width / view.width;
   const width = Math.max(1, Math.round(crop.width * scale));
@@ -541,7 +632,7 @@ function modifierBits(text) {
   return bits;
 }
 
-async function press(tabId, key, modifiers = 0) {
+function keyEvents(key, modifiers = 0) {
   const bits = modifiers | (key.shift ? 8 : 0);
   // With Ctrl, Alt or Cmd held, a key types nothing.
   const text = bits & 7 ? undefined : key.text;
@@ -552,8 +643,11 @@ async function press(tabId, key, modifiers = 0) {
     const command = MAC_COMMANDS[String(key.key).toLowerCase()];
     if (command) down.commands = [command === "undo" && bits & 8 ? "redo" : command];
   }
-  await cdp(tabId, "Input.dispatchKeyEvent", down);
-  await cdp(tabId, "Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  return [["Input.dispatchKeyEvent", down], ["Input.dispatchKeyEvent", { ...event, type: "keyUp" }]];
+}
+
+async function press(tabId, key, modifiers = 0) {
+  await cdpBatch(tabId, keyEvents(key, modifiers));
 }
 
 /// Presses `chord` (`ctrl+a`, `Enter`, `shift+Tab`).
@@ -572,37 +666,39 @@ async function pressChord(tabId, chord) {
 }
 
 async function typeText(tabId, text) {
-  const insert = async (run) => {
-    if (run) await cdp(tabId, "Input.insertText", { text: run });
-  };
-  // Key by key, as pages that watch the keyboard expect; a long text goes
-  // in a line at a time, as pasting would.
-  const byKey = text.length <= 500;
+  // Plain text is one browser command; line breaks and tabs retain key events.
+  const commands = [];
   let run = "";
   for (const ch of text.replace(/\r\n?/g, "\n")) {
-    const key = ch === "\n" ? namedKey("enter") : ch === "\t" ? namedKey("tab") : byKey ? charKey(ch) : null;
+    const key = ch === "\n" ? namedKey("enter") : ch === "\t" ? namedKey("tab") : null;
     if (!key) {
       run += ch;
       continue;
     }
-    await insert(run);
+    if (run) commands.push(["Input.insertText", { text: run }]);
     run = "";
-    await press(tabId, key);
+    commands.push(...keyEvents(key));
   }
-  await insert(run);
+  if (run) commands.push(["Input.insertText", { text: run }]);
+  if (commands.length) await cdpBatch(tabId, commands);
+}
+
+function mouseCommand(type, x, y, more = {}) {
+  return ["Input.dispatchMouseEvent", { type, x, y, button: "none", ...more }];
 }
 
 async function mouse(tabId, type, x, y, more = {}) {
-  await cdp(tabId, "Input.dispatchMouseEvent", { type, x, y, button: "none", ...more });
+  await cdp(tabId, ...mouseCommand(type, x, y, more));
 }
 
 async function click(tabId, x, y, button, count, modifiers) {
-  await mouse(tabId, "mouseMoved", x, y, { modifiers });
+  const commands = [mouseCommand("mouseMoved", x, y, { modifiers })];
   const buttons = button === "right" ? 2 : 1;
   for (let n = 1; n <= count; n++) {
-    await mouse(tabId, "mousePressed", x, y, { button, buttons, clickCount: n, modifiers });
-    await mouse(tabId, "mouseReleased", x, y, { button, clickCount: n, modifiers });
+    commands.push(mouseCommand("mousePressed", x, y, { button, buttons, clickCount: n, modifiers }));
+    commands.push(mouseCommand("mouseReleased", x, y, { button, clickCount: n, modifiers }));
   }
+  await cdpBatch(tabId, commands);
 }
 
 /// Where a call points, in CSS pixels: `ref`'s middle, or `coordinate` as the last screenshot had it.
@@ -637,8 +733,9 @@ async function act(tab, params) {
   if (CLICKS[action]) {
     const [button, count, done] = CLICKS[action];
     const at = await target(tabId, params);
+    if (at.covered) throw new Error(`Refusing to click ${at.what}: ${at.covered} covers its center. Read the page again or use a screenshot to select the visible target.`);
     await click(tabId, at.x, at.y, button, count, modifierBits(params.modifiers));
-    return `${done} ${at.what}`;
+    return `${done} ${at.what}; action dispatched, verify the page for its result`;
   }
   switch (action) {
     case "hover": {
@@ -649,14 +746,16 @@ async function act(tab, params) {
     case "left_click_drag": {
       const from = await target(tabId, params, "start_coordinate");
       const to = await target(tabId, params);
-      await mouse(tabId, "mouseMoved", from.x, from.y);
-      await mouse(tabId, "mousePressed", from.x, from.y, { button: "left", buttons: 1, clickCount: 1 });
+      const commands = [
+        mouseCommand("mouseMoved", from.x, from.y),
+        mouseCommand("mousePressed", from.x, from.y, { button: "left", buttons: 1, clickCount: 1 }),
+      ];
       for (let step = 1; step <= 8; step++) {
         const part = step / 8;
-        await mouse(tabId, "mouseMoved", from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part, { button: "left", buttons: 1 });
-        await sleep(15);
+        commands.push(mouseCommand("mouseMoved", from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part, { button: "left", buttons: 1 }));
       }
-      await mouse(tabId, "mouseReleased", to.x, to.y, { button: "left", clickCount: 1 });
+      commands.push(mouseCommand("mouseReleased", to.x, to.y, { button: "left", clickCount: 1 }));
+      await cdpBatch(tabId, commands);
       return `Dragged from ${from.what} to ${to.what}`;
     }
     case "type": {
@@ -688,9 +787,9 @@ async function act(tab, params) {
       }
       const wheel = mouse(tabId, "mouseWheel", at.x, at.y, { deltaX: delta[0], deltaY: delta[1] }).then(() => true, () => false);
       // A wheel event goes unanswered in a tab Chrome is not drawing.
-      const turned = await Promise.race([wheel, sleep(2000).then(() => false)]);
+      const turned = await Promise.race([wheel, sleep(300).then(() => false)]);
       if (!turned) await inPage(tabId, "scrollBy", delta[0], delta[1]);
-      await sleep(150);
+      await sleep(50);
       return `Scrolled ${direction}. ${await inPage(tabId, "position")}`;
     }
     case "scroll_to": {
@@ -712,48 +811,59 @@ async function act(tab, params) {
 // What the harness asks for
 
 const HANDLERS = {
-  async tabs() {
-    const tabs = await groupTabs();
-    if (!tabs.length) {
-      return {
-        text:
-          `No tabs yet. chrome_navigate without \`tab\` opens a page in a new one; these tools reach only the tabs ` +
-          `in the "${GROUP}" tab group, which the user can also move a tab into.`,
-      };
-    }
-    const lines = tabs.map((t) => `- tab ${t.id}${t.active ? " (showing)" : ""}: ${t.title || "(no title)"}\n  ${t.url || t.pendingUrl || ""}`);
-    return { text: `Tabs in the "${GROUP}" tab group:\n${lines.join("\n")}` };
+  async tabs(_params, session) {
+    const tabs = await groupTabs(session);
+    const state = await __harnessOwnership.state();
+    const owned = new Set(state.sessions.find((entry) => entry.session === session)?.tabs.filter((t) => t.owned).map((t) => t.id) || []);
+    const listed = tabs.map((t) => ({ id: t.id, title: t.title || "(no title)", url: t.url || t.pendingUrl || "", active: Boolean(t.active), owned: owned.has(t.id) }));
+    const lines = listed.map((t) => `- tab ${t.id}${t.active ? " (showing)" : ""}: ${t.title}\n  ${t.url}`);
+    const text = lines.length
+      ? `Tabs available to this conversation:\n${lines.join("\n")}`
+      : "No tabs yet. Use the harness extension popup to share a tab, or chrome_navigate to open a private tab for this conversation.";
+    return { text, tabs: listed };
   },
 
-  async navigate({ tab, url }) {
+  async wait_for({ tab, ref, locator, text, state, timeout_ms }, session) {
+    const waiting = await ownTab(session, tab);
+    return { text: await chromePage.wait(waiting.id, { ref, locator, text, state, timeout_ms }) };
+  },
+
+  async navigate({ tab, url }, session) {
     const move = { back: "goBack", forward: "goForward", reload: "reload" }[String(url).trim().toLowerCase()];
     let opened;
+    let watcher;
     if (tab == null) {
       if (move) throw new Error(`\`${url}\` needs \`tab\`.`);
-      opened = await newTab(address(url));
+      opened = await newTab(session);
+      watcher = watchLoad(opened.id, opened.url, true);
+      await chrome.tabs.update(opened.id, { url: address(url) });
     } else {
-      opened = await ownTab(tab);
+      opened = await ownTab(session, tab);
+      watcher = watchLoad(opened.id, opened.url, true);
       if (move) await chrome.tabs[move](opened.id);
       else await chrome.tabs.update(opened.id, { url: address(url) });
     }
-    const { tab: now, done } = await loaded(opened.id);
+    const { tab: now, done } = await watcher.wait();
     scales.delete(now.id);
-    return { text: `${tabLine(now)}${done ? "" : `\nIt is still loading after ${LOAD_TIMEOUT_MS / 1000} s.`}${sideNotes(now.id)}` };
+    return {
+      text: `${tabLine(now)}${done ? "" : `\nIt is still loading after ${LOAD_TIMEOUT_MS / 1000} s.`}${sideNotes(now.id)}`,
+      loaded: done,
+      tab: { id: now.id, title: now.title || "(no title)", url: now.url || now.pendingUrl || "" },
+    };
   },
 
-  async close_tab({ tab }) {
-    const closing = await ownTab(tab);
-    await chrome.tabs.remove(closing.id);
-    return { text: `Closed tab ${closing.id}` };
+  async close_tab({ tab }, session) {
+    await __harnessOwnership.closeTab(session, tab);
+    return { text: `Closed tab ${tab}` };
   },
 
-  async read_page({ tab, format, ref, query }) {
-    const reading = await ownTab(tab);
-    return { text: await inPage(reading.id, "read", format || "interactive", ref || null, query || null) };
+  async read_page({ tab, format, ref, locator, query }, session) {
+    const reading = await ownTab(session, tab);
+    return { text: await chromePage.read(reading.id, { format: format || "interactive", ref, locator, query }) };
   },
 
-  async screenshot({ tab, region }) {
-    const shown = await ownTab(tab);
+  async screenshot({ tab, region }, session) {
+    const shown = await ownTab(session, tab);
     const image = await capture(shown, region);
     let text = `Tab ${shown.id}, ${image.width}x${image.height}. Coordinates for chrome_computer are pixels in this image.`;
     if (region) {
@@ -767,19 +877,36 @@ const HANDLERS = {
     return { text: text + sideNotes(shown.id), image: { media_type: "image/jpeg", data: image.data } };
   },
 
-  async computer(params) {
-    const tab = await ownTab(params.tab);
+  async computer(params, session) {
+    const tab = await ownTab(session, params.tab);
+    const action = params.action;
+    let point = null;
+    if (["left_click", "right_click", "double_click", "triple_click", "hover"].includes(action)) {
+      if (params.ref || params.locator) {
+        point = await chromePage.locate(tab.id, { ref: params.ref, locator: params.locator }, () => ownTab(session, tab.id));
+      } else if (params.coordinate) {
+        point = await target(tab.id, params);
+        await ownTab(session, tab.id);
+      } else {
+        throw new Error("Give `ref`, `locator` or `coordinate`.");
+      }
+      if (action !== "hover") await click(tab.id, point.x, point.y, action === "right_click" ? "right" : "left", action === "double_click" ? 2 : action === "triple_click" ? 3 : 1, modifierBits(params.modifiers));
+      else await mouse(tab.id, "mouseMoved", point.x, point.y);
+      return { text: `${action} dispatched for tab ${tab.id}${sideNotes(tab.id)}`, action, tabId: tab.id, dispatched: true, point: { x: point.x, y: point.y } };
+    }
     const text = await act(tab, params);
-    return { text: text + sideNotes(tab.id) };
+    await ownTab(session, tab.id);
+    return { text: text + sideNotes(tab.id), action, tabId: tab.id, dispatched: action !== "wait" };
   },
 
-  async form_input({ tab, ref, value }) {
-    const filling = await ownTab(tab);
-    return { text: `Set ${await inPage(filling.id, "setValue", ref, value)}` };
+  async form_input({ tab, ref, locator, value }, session) {
+    const filling = await ownTab(session, tab);
+    const text = await chromePage.fill(filling.id, { ref, locator, value }, () => ownTab(session, tab));
+    return { text: `Set ${text}`, tabId: tab, value: text };
   },
 
-  async javascript({ tab, code }) {
-    const running = await ownTab(tab);
+  async javascript({ tab, code }, session) {
+    const running = await ownTab(session, tab);
     const tabId = running.id;
     // The value stays in the page, as a handle, until it is known what it is.
     const objectGroup = "harness";
@@ -800,14 +927,18 @@ const HANDLERS = {
         if (settled.exceptionDetails) throw new Error(thrown(settled.exceptionDetails, "The promise was rejected"));
         result = settled.result || {};
       }
-      return { text: (await jsonOf(tabId, result)) + sideNotes(tabId) };
+      const value = await jsonOf(tabId, result);
+      await ownTab(session, tabId);
+      return { text: value + sideNotes(tabId), value, tabId };
     } finally {
-      await chrome.debugger.sendCommand({ tabId }, "Runtime.releaseObjectGroup", { objectGroup }).catch(() => {});
+      if (!openDialogs.has(tabId)) {
+        void chrome.debugger.sendCommand({ tabId }, "Runtime.releaseObjectGroup", { objectGroup }).catch(() => {});
+      }
     }
   },
 
-  async console({ tab, pattern, only_errors, limit, clear }) {
-    const watched = await ownTab(tab);
+  async console({ tab, pattern, only_errors, limit, clear }, session) {
+    const watched = await ownTab(session, tab);
     const tabId = watched.id;
     let matching = null;
     if (pattern) {
@@ -833,7 +964,9 @@ const HANDLERS = {
       if (clear) await cdp(tabId, "Runtime.discardConsoleEntries");
     } finally {
       collectors.delete(tabId);
-      await chrome.debugger.sendCommand({ tabId }, "Runtime.disable").catch(() => {});
+      if (!openDialogs.has(tabId)) {
+        void chrome.debugger.sendCommand({ tabId }, "Runtime.disable").catch(() => {});
+      }
     }
     if (matching) messages = messages.filter((m) => matching.test(m.text));
     const most = Number.isInteger(limit) && limit > 0 ? limit : 100;

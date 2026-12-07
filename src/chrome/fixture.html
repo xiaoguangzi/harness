@@ -8,6 +8,8 @@
   #pad { display: inline-block; padding: 8px 12px; background: #06c; color: white; cursor: pointer; }
   #hidden { display: none; }
   #spacer { height: 3000px; background: linear-gradient(#fff, #cde); }
+  #drawer, #blocker { position: fixed; z-index: 1; inset: 4rem auto auto 4rem; padding: 2rem; background: white; border: 1px solid; }
+  #blocker { inset: 0; z-index: 2; }
 </style>
 </head>
 <body>
@@ -23,18 +25,60 @@
 </form>
 <div id="pad"><span>Pad</span></div>
 <ul id="menu" style="list-style: none; padding: 0"><li style="cursor: pointer">5-10 years</li><li style="cursor: pointer">10+ years</li></ul>
-<p id="salary">Salary &#xE031;&#xE032;-&#xE033;&#xE034;K</p>
+<p>Icon font sample: &#xE031;&#xE032;&#xE033;&#xE034;</p>
 <button id="hidden">Never shown</button>
 <div id="note" contenteditable="true" aria-label="Note" style="border: 1px solid #999; width: 200px">old note</div>
 <p id="out">nothing yet</p>
 <div id="host"></div>
 <iframe src="/frame" width="300" height="60" style="margin-left: 40px"></iframe>
+<button id="open-draft">Open draft</button>
+<section id="drawer" aria-label="Local draft editor" hidden>
+  <button id="refresh-draft">Refresh draft</button>
+  <form id="draft-form">
+    <label>Draft title <input name="draft"></label>
+    <button>Save draft</button>
+  </form>
+  <div id="choices"><button>Pick item</button><button>Pick item</button></div>
+  <p id="receipt">Draft ready</p>
+</section>
+<button id="blocker" hidden>Loading cover</button>
 <div id="spacer"></div>
 <button id="far">Far button</button>
 <script>
   const out = document.getElementById("out");
   const events = [];
   const show = () => { out.textContent = events.join(" | "); };
+
+  // A client-side route and an async local save. Nothing on this page contacts an external service.
+  const drawer = document.getElementById("drawer");
+  const receipt = document.getElementById("receipt");
+  const openDraft = document.getElementById("open-draft");
+  const counts = window.draftCounts = { clicks: 0, submits: 0, cover: 0, picks: 0 };
+  openDraft.addEventListener("click", () => {
+    openDraft.hidden = true;
+    history.pushState({}, "", "/draft");
+    setTimeout(() => { drawer.hidden = false; }, 250);
+  });
+  document.getElementById("refresh-draft").addEventListener("click", () => {
+    const form = document.getElementById("draft-form");
+    // Same role and name, different DOM nodes. Old refs must not target the replacement.
+    form.replaceWith(form.cloneNode(true));
+    receipt.textContent = "Draft refreshed";
+  });
+  drawer.addEventListener("click", (e) => {
+    if (e.target.closest("#draft-form button")) counts.clicks++;
+    if (e.target.closest("#choices button")) counts.picks++;
+  });
+  drawer.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    counts.submits++;
+    const title = e.target.elements.draft.value;
+    receipt.textContent = "Saving draft";
+    const saved = await fetch("/fake-save", { method: "POST" });
+    receipt.textContent = saved.ok ? `Saved draft: ${title}` : "Save failed";
+  });
+  document.getElementById("blocker").addEventListener("click", () => { counts.cover++; });
+
   document.getElementById("form").addEventListener("submit", (e) => {
     e.preventDefault();
     const f = e.target;
