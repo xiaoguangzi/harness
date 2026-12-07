@@ -64,14 +64,17 @@ test("closing is limited to secondary tabs; shared pages and the group anchor st
   const { owner, tabs } = fixture();
   await owner.register("session-a");
   const claimed = await owner.shareActive("session-a");
-  const created = await owner.newTab("session-a");
-  tabs.get(created.id).url = "https://agent.test/";
-  tabs.get(created.id).title = "Agent page";
-  await owner.closeTab("session-a", created.id);
-  assert.equal(tabs.has(created.id), false);
-  const groupTab = await owner.newTab("session-a");
-  const anchor = groupTab.id;
-  await assert.rejects(owner.closeTab("session-a", anchor), /secondary tab/);
+  // The first private tab becomes the session's retained group anchor: navigated,
+  // but never closed by the conversation.
+  const anchor = await owner.newTab("session-a");
+  tabs.get(anchor.id).url = "https://agent.test/";
+  tabs.get(anchor.id).title = "Agent page";
+  await assert.rejects(owner.closeTab("session-a", anchor.id), /secondary tab/);
+  // A second one is a secondary tab the conversation may close.
+  const secondary = await owner.newTab("session-a");
+  tabs.get(secondary.id).url = "https://agent.test/";
+  await owner.closeTab("session-a", secondary.id);
+  assert.equal(tabs.has(secondary.id), false);
   await assert.rejects(owner.closeTab("session-a", claimed.id), /secondary tab/);
   await owner.release("session-a", claimed.id);
   await assert.rejects(owner.ownTab("session-a", claimed.id), /does not belong/);

@@ -261,7 +261,6 @@ fn tab_id(input: &mut Map<String, Value>) {
 
 const TAB: &str = "The tab's id, from chrome_tabs or chrome_navigate.";
 const REF: &str = "An element's ref from chrome_read_page, such as `ref_<document>12`.";
-const LOCATOR: &str = "An exact accessible element matcher: {role?, name?}; provide a role, name or both. Ambiguous matches are refused.";
 
 fn locator_schema() -> Value {
     json!({"type": "object", "properties": {
@@ -649,6 +648,13 @@ mod tests {
                 let mut input = Map::new();
                 for name in required.iter().copied().chain([property.as_str()]) {
                     input.insert(name.to_string(), sample(name));
+                }
+                // chrome_wait_for and chrome_form_input want exactly one target,
+                // so a property that is not itself one still needs one beside it.
+                if matches!(spec.name, "chrome_wait_for" | "chrome_form_input")
+                    && !input.contains_key("ref") && !input.contains_key("locator") && !input.contains_key("text") {
+                    let target = if spec.name == "chrome_form_input" { "ref" } else { "text" };
+                    input.insert(target.into(), sample(target));
                 }
                 if let Err(e) = (spec.check)(Value::Object(input)) {
                     panic!("{}: `{property}` is in the schema but refused: {e}", spec.name);
