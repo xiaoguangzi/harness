@@ -1,12 +1,12 @@
 {
   "manifest_version": 3,
   "name": "harness",
-  "version": "0.1.0",
-  "description": "Lets the harness coding agent on this machine read and drive the tabs in the \"harness\" tab group.",
+  "version": "0.2.0",
+  "description": "Lets harness use only the browser tabs that this conversation opened or the user explicitly shared.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvCVEZeGa22n1DzXYPVGA5qwEQ7rmMEcubJflWV0j5r0BACS19PgOdD0T81okwn4Ft3xuQUPP4trgDfOEV2GKZVKidjNyBDTx+NyTK3XEX/1+DPtaxIuuFPjNOqnROpsEPHZeVWBYORkykfUi95DiIDDZA5EecJkBhX9sbiJStl2AD6rsS1xnpwsD1pdP8LdlOfLWVdrVf4adXHexkMZ4ppDZrlX9VwakAQzMGkilw1n9Loxexgx2865QNPgcXmHvXdARp/VuwKibeOGvsNi0EJKhu9GpqLq/SUY7bIZntzLwkVFSm5WA2ZN9pJ7R1TpPNPqnyuvYDRyTO/G8hne8ywIDAQAB",
   "minimum_chrome_version": "116",
-  "permissions": ["nativeMessaging", "debugger", "scripting", "tabs", "tabGroups", "alarms"],
+  "permissions": ["nativeMessaging", "debugger", "scripting", "tabs", "tabGroups", "alarms", "storage"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
-  "action": { "default_title": "harness: reconnect to the native host" }
+  "action": { "default_title": "harness：管理共享标签页", "default_popup": "popup.html" }
 }

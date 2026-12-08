@@ -17,6 +17,8 @@
 //!   extension's origin ([`host_launch`]).
 //! - The host listens on a socket in [`run_dir`] and passes requests from
 //!   harness processes on to the extension, each answer back to who asked.
+//!   Each conversation pins a stable extension instance from its hello; each request
+//!   carries that conversation's session id outside the model-provided parameters.
 //!   A harness process must first give the token the host wrote next to
 //!   the socket; the sandbox hides that directory from the model's commands,
 //!   so only the tools, with their permission checks, reach the browser.
@@ -37,6 +39,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use host::run as run_host;
 pub use install::run as manage;
+pub(crate) use install::{conversation, installed};
+
+tokio::task_local! {
+    static SESSION: String;
+}
+
+/// Gives browser calls in `future` their conversation, including calls made by other tools.
+/// The id comes from Hooks (or an explicit test fixture), never from a tool argument.
+pub(crate) async fn scope<F: std::future::Future>(session: &str, future: F) -> F::Output {
+    SESSION.scope(session.to_owned(), future).await
+}
 
 /// The native messaging host's name, as the extension asks for it.
 pub const HOST_NAME: &str = "com.harness_agent.chrome";
@@ -46,7 +59,7 @@ pub const HOST_NAME: &str = "com.harness_agent.chrome";
 pub const EXTENSION_ID: &str = "dhdcglffdniiobfnmbbldblcfljkljpn";
 /// What the tools expect of the extension (`PROTOCOL` in `background.js`):
 /// raised when a change to one needs the other's.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 /// The largest message Chrome takes from a native host.
 const MAX_TO_BROWSER: usize = 1 << 20;
 /// The largest message read: Chrome sends a host at most 64 MiB.

@@ -76,8 +76,33 @@ struct ReadPage {
     format: Option<Format>,
     #[serde(rename = "ref")]
     reference: Option<String>,
+    locator: Option<Locator>,
     query: Option<String>,
 }
+
+/// An exact, accessible role/name pair. Omit either field when the other suffices.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Locator {
+    role: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WaitFor {
+    tab: i64,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    locator: Option<Locator>,
+    text: Option<String>,
+    state: Option<WaitState>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WaitState { Visible, Hidden }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +144,7 @@ struct Computer {
     coordinate: Option<[f64; 2]>,
     #[serde(rename = "ref")]
     reference: Option<String>,
+    locator: Option<Locator>,
     text: Option<String>,
     modifiers: Option<String>,
     start_coordinate: Option<[f64; 2]>,
@@ -132,7 +158,8 @@ struct Computer {
 struct FormInput {
     tab: i64,
     #[serde(rename = "ref")]
-    reference: String,
+    reference: Option<String>,
+    locator: Option<Locator>,
     value: Value,
 }
 
@@ -159,8 +186,66 @@ fn strict<T: DeserializeOwned + Serialize>(input: Value) -> Result<Value, String
     serde_json::to_value(typed).map_err(|e| format!("Invalid input: {e}"))
 }
 
+fn validate_locator(locator: &Locator) -> Result<(), String> {
+    if locator.role.as_deref().is_some_and(|s| s.trim().is_empty())
+        || locator.name.as_deref().is_some_and(|s| s.trim().is_empty())
+        || locator.role.is_none() && locator.name.is_none()
+    {
+        return Err("Invalid input: `locator` needs a non-empty `role`, `name`, or both".into());
+    }
+    Ok(())
+}
+
+fn read_page(input: Value) -> Result<Value, String> {
+    let checked = strict::<ReadPage>(input)?;
+    let params: ReadPage = serde_json::from_value(checked.clone()).map_err(|e| format!("Invalid input: {e}"))?;
+    if params.reference.is_some() && params.locator.is_some() {
+        return Err("Invalid input: give `ref` or `locator`, not both".into());
+    }
+    if let Some(locator) = &params.locator { validate_locator(locator)?; }
+    Ok(checked)
+}
+
+fn check_wait_for(input: Value) -> Result<Value, String> {
+    let checked = strict::<WaitFor>(input)?;
+    let params: WaitFor = serde_json::from_value(checked.clone()).map_err(|e| format!("Invalid input: {e}"))?;
+    let targets = usize::from(params.reference.is_some()) + usize::from(params.locator.is_some()) + usize::from(params.text.is_some());
+    if targets != 1 {
+        return Err("Invalid input: give exactly one of `ref`, `locator`, or `text`".into());
+    }
+    if let Some(locator) = &params.locator { validate_locator(locator)?; }
+    if params.text.as_deref().is_some_and(|text| text.is_empty()) {
+        return Err("Invalid input: `text` must not be empty".into());
+    }
+    if params.timeout_ms.is_some_and(|timeout| timeout > 30_000) {
+        return Err("Invalid input: `timeout_ms` must be at most 30000".into());
+    }
+    Ok(checked)
+}
+
+fn computer_input(input: Value) -> Result<Value, String> {
+    let checked = strict::<Computer>(input)?;
+    let params: Computer = serde_json::from_value(checked.clone()).map_err(|e| format!("Invalid input: {e}"))?;
+    if let Some(locator) = &params.locator { validate_locator(locator)?; }
+    let targets = usize::from(params.reference.is_some()) + usize::from(params.locator.is_some()) + usize::from(params.coordinate.is_some());
+    let action = checked["action"].as_str().unwrap_or_default();
+    match action {
+        "left_click" | "right_click" | "double_click" | "triple_click" | "hover" if targets != 1 => {
+            return Err("Invalid input: give exactly one of `ref`, `locator`, or `coordinate` for this action".into());
+        }
+        "type" if targets > 1 => return Err("Invalid input: give at most one of `ref`, `locator`, or `coordinate`".into()),
+        _ => {}
+    }
+    Ok(checked)
+}
+
 fn form_value(input: Value) -> Result<Value, String> {
     let checked = strict::<FormInput>(input)?;
+    let params: FormInput = serde_json::from_value(checked.clone()).map_err(|e| format!("Invalid input: {e}"))?;
+    if params.reference.is_some() == params.locator.is_some() {
+        return Err("Invalid input: give exactly one of `ref` or `locator`".into());
+    }
+    if let Some(locator) = &params.locator { validate_locator(locator)?; }
     let plain = |v: &Value| v.is_string() || v.is_boolean() || v.is_number();
     match &checked["value"] {
         v if plain(v) => Ok(checked),
@@ -175,7 +260,14 @@ fn tab_id(input: &mut Map<String, Value>) {
 }
 
 const TAB: &str = "The tab's id, from chrome_tabs or chrome_navigate.";
-const REF: &str = "An element's ref from chrome_read_page, such as `ref_a12`.";
+const REF: &str = "An element's ref from chrome_read_page, such as `ref_<document>12`.";
+
+fn locator_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "role": {"type": "string", "description": "The element's accessible role, such as button, link or textbox."},
+        "name": {"type": "string", "description": "Its exact accessible name."}
+    }, "additionalProperties": false})
+}
 
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
@@ -197,11 +289,9 @@ const SPECS: &[Spec] = &[
     Spec {
         name: "chrome_navigate",
         method: "navigate",
-        description: "Open a URL in the user's Chrome and wait for the page to load: in `tab`, or in a new tab of the \
-            \"harness\" tab group without one, opened behind the tab the user is looking at (the tools work in a tab \
-            its window does not show). `back`, `forward` and `reload` as the URL move within the tab's history. \
-            Returns the tab's id, title and final URL. The page is the user's own session: signed in where they are, \
-            so what is done there is done as them.",
+        description: "Open an http(s) URL in a tab this conversation owns, or open a new private tab without `tab`. \
+            New tabs open behind the one the user is looking at. `back`, `forward` and `reload` move within an owned tab's history. \
+            Returns `loaded` and the tab's id, title and final URL. The page uses the user's own session and is acted on as them.",
         read_only: false,
         schema: || {
             object(
@@ -219,7 +309,7 @@ const SPECS: &[Spec] = &[
     Spec {
         name: "chrome_close_tab",
         method: "close_tab",
-        description: "Close a tab of the \"harness\" tab group, such as one opened with chrome_navigate that is no longer needed.",
+        description: "Close a private tab this conversation opened with chrome_navigate. A tab the user shared from the popup is never closed." ,
         read_only: false,
         schema: || object(json!({"tab": {"type": "integer", "description": TAB}}), &["tab"]),
         check: strict::<CloseTab>,
@@ -227,16 +317,32 @@ const SPECS: &[Spec] = &[
         wait: Duration::from_secs(20),
     },
     Spec {
+        name: "chrome_wait_for",
+        method: "wait_for",
+        description: "Wait until exactly one page target becomes visible (default) or hidden. Target an exact accessible \
+            `locator` ({role?, name?}), a current `ref`, or visible `text`; an ambiguous locator is refused. \
+            `timeout_ms` defaults to 5000 and is capped at 30000.",
+        read_only: true,
+        schema: || object(json!({
+            "tab": {"type": "integer", "description": TAB},
+            "ref": {"type": "string", "description": REF},
+            "locator": locator_schema(),
+            "text": {"type": "string", "description": "Exact visible text to wait for."},
+            "state": {"type": "string", "enum": ["visible", "hidden"], "description": "The state to wait for (default visible)."},
+            "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000, "description": "Timeout in milliseconds (default 5000)."},
+        }), &["tab"]),
+        check: check_wait_for,
+        normalize: tab_id,
+        wait: Duration::from_secs(35),
+    },
+    Spec {
         name: "chrome_read_page",
         method: "read_page",
-        description: "Read a tab's page as it is now. `interactive` (default) lists what can be clicked or filled in, one \
-            element per line with its role, name, state and a ref (`link \"Sign in\" [ref_a7] href=\"/login\"`); `all` adds \
-            headings, text and structure; `text` is the page's visible text alone, for reading an article. Refs go to \
-            chrome_computer and chrome_form_input and hold until the page navigates. An element only a click handler \
-            makes active shows as `clickable`, or with `clickable` after its role (`listitem \"5-10\" [ref_a33] \
-            clickable`): a custom dropdown's options are such, so click it open, read again and click the option's ref. \
-            Prefer this to a screenshot for finding elements; `query` keeps only the lines containing it (`a|b`: \
-            either), and `ref` reads one element's subtree.",
+        description: "Read an owned tab's page. `interactive` (default) lists operable elements with role, name, state and ref; `all` adds \
+            headings, text and structure; `text` returns visible text. Find elements by exact accessible `locator` ({role?, name?}) \
+            or use current `ref`; ambiguous or stale targets fail closed. Use `chrome_wait_for` for dynamic pages, and \
+            `chrome_computer` / `chrome_form_input` accept either a locator or a ref. `query` filters output; `ref` or `locator` \
+            scopes it to one subtree. Prefer reading to screenshots; screenshots are for visual layout and canvas content.",
         read_only: true,
         schema: || {
             object(
@@ -244,12 +350,13 @@ const SPECS: &[Spec] = &[
                     "tab": {"type": "integer", "description": TAB},
                     "format": {"type": "string", "enum": ["interactive", "all", "text"], "description": "What to list (default interactive)."},
                     "ref": {"type": "string", "description": "Read only this element and what is in it."},
+                    "locator": locator_schema(),
                     "query": {"type": "string", "description": "Keep only the elements whose line contains this text, in any case, or one of several separated by `|` (not for `text`)."},
                 }),
                 &["tab"],
             )
         },
-        check: strict::<ReadPage>,
+        check: read_page,
         normalize: |input| {
             tab_id(input);
             rename(input, "ref_id", "ref");
@@ -285,14 +392,11 @@ const SPECS: &[Spec] = &[
     Spec {
         name: "chrome_computer",
         method: "computer",
-        description: "Use the mouse and keyboard in a tab, as real input events. Point at an element by `ref` (from \
-            chrome_read_page; it is scrolled into view) or by `coordinate` (pixels in the last chrome_screenshot). \
-            Actions: `left_click`, `right_click`, `double_click`, `triple_click`, `hover`; `type` types `text` where the \
-            focus is (after clicking `ref` or `coordinate`, if given); `key` presses the keys in `text` (`Enter`, \
-            `ctrl+a`, `Down Down Enter`; `cmd` is the Mac's command key); `scroll` turns the wheel `scroll_amount` \
-            notches `scroll_direction` over the point (or the middle); `scroll_to` brings `ref` into view; \
-            `left_click_drag` drags from `start_coordinate` to `coordinate`; `wait` waits `duration` seconds. Calls made \
-            in one response run in order. Look again (chrome_read_page or chrome_screenshot) to see what an action did.",
+        description: "Use real mouse and keyboard events in an owned tab. Target a click or hover by exact accessible `locator` \
+            ({role?, name?}), current `ref`, or screenshot `coordinate`; locator/ref targets are revalidated immediately before dispatch. \
+            Actions: `left_click`, `right_click`, `double_click`, `triple_click`, `hover`; `type`, `key`, `scroll`, `scroll_to`, \
+            `left_click_drag` and `wait`. `type` inserts text in one batch; use `key` for key-by-key page handlers. The structured result \
+            says whether input was dispatched, not whether the page completed the action: read or wait for the outcome. Calls on one tab are ordered.",
         read_only: false,
         schema: || {
             let point = |about: &str| json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": about});
@@ -304,6 +408,7 @@ const SPECS: &[Spec] = &[
                         "enum": ["left_click", "right_click", "double_click", "triple_click", "hover", "left_click_drag", "type", "key", "scroll", "scroll_to", "wait"],
                     },
                     "ref": {"type": "string", "description": REF},
+                    "locator": locator_schema(),
                     "coordinate": point("[x, y] in the last chrome_screenshot of the tab."),
                     "text": {"type": "string", "description": "What `type` types, or the keys `key` presses."},
                     "modifiers": {"type": "string", "description": "Keys held during a click, such as `shift` or `cmd+shift`."},
@@ -315,26 +420,27 @@ const SPECS: &[Spec] = &[
                 &["tab", "action"],
             )
         },
-        check: strict::<Computer>,
+        check: computer_input,
         normalize: tab_id,
         wait: Duration::from_secs(60),
     },
     Spec {
         name: "chrome_form_input",
         method: "form_input",
-        description: "Set a form field's value by its ref: the text of an input, textarea or editable element (replacing \
-            what it holds), true or false for a checkbox or radio button, an option's text or value for a select (a list \
-            for a multiple one). Faster and surer than clicking and typing; where a page reacts only to real typing, use \
-            chrome_computer, which is also what a custom dropdown (no `select`) takes.",
+        description: "Set an owned tab's form field by current `ref` or exact accessible `locator` ({role?, name?}). `value` is \
+            text for a textbox, true/false for a checkbox or radio, or option text/value for a select. Ambiguous locators, \
+            stale refs and covered/disabled controls are refused before changing the page. For custom widgets or pages requiring \
+            real typing, use `chrome_computer` instead.",
         read_only: false,
         schema: || {
             object(
                 json!({
                     "tab": {"type": "integer", "description": TAB},
                     "ref": {"type": "string", "description": REF},
+                    "locator": locator_schema(),
                     "value": {"description": "A string, a number, true or false, or a list of option names."},
                 }),
-                &["tab", "ref", "value"],
+                &["tab", "value"],
             )
         },
         check: form_value,
@@ -416,11 +522,20 @@ impl Tool for ChromeTool {
         self.0.read_only
     }
 
-    /// One after another, in the order the model called them, reads too:
-    /// a screenshot sent with a click is of the page after it. The browser
-    /// is no working directory's, so nothing else waits for them.
-    fn access(&self, _input: &Value) -> Access {
-        Access::Resource("chrome".into())
+    /// Calls on one tab stay ordered, so a screenshot sent with a click is
+    /// of the page after it; independent tabs need not wait for each other.
+    fn access(&self, input: &Value) -> Access {
+        if self.0.method == "navigate" && input.get("tab").is_none_or(Value::is_null) {
+            return Access::Resource("chrome:new-tab".into());
+        }
+        if let Some(tab) = input.get("tab").and_then(Value::as_i64) {
+            Access::Resource(format!("chrome:tab:{tab}"))
+        } else if self.0.method == "navigate" {
+            // New-tab navigation may create the shared tab group.
+            Access::Resource("chrome:new-tab".into())
+        } else {
+            Access::Concurrent
+        }
     }
 
     fn normalize_input(&self, input: &mut Map<String, Value>) {
@@ -450,7 +565,7 @@ fn output(result: &Value) -> ToolOutput {
     if let (Some(kind), Some(data)) = (result["image"]["media_type"].as_str(), result["image"]["data"].as_str()) {
         out.images.push(json!({"type": "image", "source": {"type": "base64", "media_type": kind, "data": data}}));
     }
-    out
+    out.with_value(result.clone())
 }
 
 #[cfg(test)]
@@ -471,9 +586,20 @@ mod tests {
         assert_eq!((&click["action"], &click["ref"], &click["coordinate"]), (&json!("left_click"), &json!("ref_3"), &Value::Null));
         assert!(check("chrome_computer", json!({"tab": 7, "action": "smash"})).unwrap_err().contains("unknown variant"));
         assert!(check("chrome_computer", json!({"tab": 7, "action": "left_click", "coordinate": [1]})).is_err());
+        assert!(check("chrome_computer", json!({"tab": 7, "action": "left_click", "locator": {"role": "button"}})).is_ok());
+        assert!(check("chrome_computer", json!({"tab": 7, "action": "left_click", "ref": "ref_1", "locator": {"role": "button"}})).is_err());
         assert!(check("chrome_read_page", json!({"tab": 7, "format": "text"})).is_ok());
+        assert!(check("chrome_read_page", json!({"tab": 7, "locator": {"role": "button", "name": "Save"}})).is_ok());
+        assert!(check("chrome_read_page", json!({"tab": 7, "ref": "ref_1", "locator": {"role": "button"}})).is_err());
         assert!(check("chrome_read_page", json!({"tab": "seven"})).is_err());
+        assert!(check("chrome_wait_for", json!({"tab": 7, "text": "Saved", "timeout_ms": 30000})).is_ok());
+        assert!(check("chrome_wait_for", json!({"tab": 7, "text": "Saved", "locator": {"role": "alert"}})).is_err());
+        assert!(check("chrome_wait_for", json!({"tab": 7, "text": "Saved", "state": "gone"})).is_err());
+        assert!(check("chrome_wait_for", json!({"tab": 7, "text": "Saved", "timeout_ms": 30001})).is_err());
         assert!(check("chrome_form_input", json!({"tab": 7, "ref": "ref_1", "value": true})).is_ok());
+        assert!(check("chrome_form_input", json!({"tab": 7, "locator": {"role": "textbox", "name": "Title"}, "value": "draft"})).is_ok());
+        assert!(check("chrome_form_input", json!({"tab": 7, "locator": {}, "value": "draft"})).is_err());
+        assert!(check("chrome_form_input", json!({"tab": 7, "ref": "ref_1", "locator": {"role": "textbox"}, "value": "draft"})).is_err());
         assert!(check("chrome_form_input", json!({"tab": 7, "ref": "ref_1", "value": ["a", "b"]})).is_ok());
         assert!(check("chrome_form_input", json!({"tab": 7, "ref": "ref_1", "value": {"a": 1}})).is_err());
         assert!(check("chrome_screenshot", json!({"tab": 7, "region": [0, 0, 10, 10]})).is_ok());
@@ -496,6 +622,7 @@ mod tests {
         let mut registry = ToolRegistry::new();
         register(&mut registry);
         assert_eq!(registry.names().count(), SPECS.len());
+        assert!(registry.get("chrome_wait_for").is_some());
         for spec in SPECS {
             assert!(is_tool(spec.name) && spec.name.starts_with("chrome_"));
             let schema = (spec.schema)();
@@ -506,16 +633,28 @@ mod tests {
                     "tab" | "limit" => json!(1),
                     "action" => json!("wait"),
                     "format" => json!("all"),
+                    "locator" => json!({"role": "button", "name": "OK"}),
+                    "ref" => json!("ref_1"),
+                    "state" => json!("visible"),
+                    "text" => json!("OK"),
                     "scroll_direction" => json!("up"),
                     "coordinate" | "start_coordinate" => json!([1, 2]),
                     "region" => json!([1, 2, 3, 4]),
                     "scroll_amount" | "duration" => json!(2),
                     "only_errors" | "clear" => json!(true),
+                    "timeout_ms" => json!(5000),
                     _ => json!("x"),
                 };
                 let mut input = Map::new();
                 for name in required.iter().copied().chain([property.as_str()]) {
                     input.insert(name.to_string(), sample(name));
+                }
+                // chrome_wait_for and chrome_form_input want exactly one target,
+                // so a property that is not itself one still needs one beside it.
+                if matches!(spec.name, "chrome_wait_for" | "chrome_form_input")
+                    && !input.contains_key("ref") && !input.contains_key("locator") && !input.contains_key("text") {
+                    let target = if spec.name == "chrome_form_input" { "ref" } else { "text" };
+                    input.insert(target.into(), sample(target));
                 }
                 if let Err(e) = (spec.check)(Value::Object(input)) {
                     panic!("{}: `{property}` is in the schema but refused: {e}", spec.name);
@@ -523,6 +662,32 @@ mod tests {
             }
         }
         assert!(spec("chrome_read_page").read_only && !spec("chrome_computer").read_only);
+        let access = |name: &str, input| {
+            let tool = ChromeTool(spec(name));
+            match tool.access(&input) {
+                Access::Resource(resource) => resource,
+                _ => panic!("{name} should use a tab resource"),
+            }
+        };
+        assert_eq!(access("chrome_read_page", json!({"tab": 7})), "chrome:tab:7");
+        assert_eq!(access("chrome_screenshot", json!({"tab": 8})), "chrome:tab:8");
+        assert_eq!(access("chrome_navigate", json!({"url": "example.com", "tab": null})), "chrome:new-tab");
+        assert!(matches!(ChromeTool(spec("chrome_tabs")).access(&json!({})), Access::Concurrent));
+    }
+
+    #[tokio::test]
+    async fn tab_resources_serialize_only_the_same_tab() {
+        let scheduler = crate::tools::scheduling::Scheduler::default();
+        let input = |tab| json!({"tab": tab});
+        let tool = ChromeTool(spec("chrome_read_page"));
+        let held = scheduler.acquire(tool.access(&input(7))).await;
+        let other = scheduler.acquire_within(tool.access(&input(8)), Duration::from_millis(20)).await;
+        assert!(other.is_ok(), "a different tab must not wait");
+        let same = tokio::time::timeout(Duration::from_millis(20), scheduler.acquire(tool.access(&input(7)))).await;
+        assert!(same.is_err(), "the same tab must keep its call order");
+        drop(held);
+        let released = tokio::time::timeout(Duration::from_millis(20), scheduler.acquire(tool.access(&input(7)))).await;
+        assert!(released.is_ok(), "the same tab is available after its call finishes");
     }
 
     #[test]
@@ -530,6 +695,9 @@ mod tests {
         let out = output(&json!({"text": "Tab 3, 800x600.", "image": {"media_type": "image/jpeg", "data": "AAAA"}}));
         assert_eq!(out.content, "Tab 3, 800x600.");
         assert_eq!(out.images, vec![json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}})]);
-        assert!(output(&json!({"text": "Closed tab 3"})).images.is_empty());
+        assert_eq!(out.value.as_deref(), Some(&json!({"text": "Tab 3, 800x600.", "image": {"media_type": "image/jpeg", "data": "AAAA"}})));
+        let plain = output(&json!({"text": "Closed tab 3"}));
+        assert!(plain.images.is_empty());
+        assert_eq!(plain.value.as_deref(), Some(&json!({"text": "Closed tab 3"})));
     }
 }

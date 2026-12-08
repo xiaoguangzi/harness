@@ -120,13 +120,18 @@ const GUIDANCE: &[(&str, &str)] = &[
 
 /// How to use the `chrome_*` tools, which come together.
 const CHROME: &str = "- `chrome_*`: use the user's own Chrome through the harness extension: their profile and sign-ins, so \
-    pages that turn away an automated browser work, and what you do there is done as them. Use these for pages that \
-    need a real browser or the user's session (a web app to try out, a site behind a login); `web_fetch` is \
-    lighter for a public page to read. The tools reach only the tabs in the \"harness\" tab group: `chrome_tabs` \
-    lists them and `chrome_navigate` opens pages there. Find elements with `chrome_read_page` and act on their \
-    refs; read text with it or with `chrome_javascript` (a page's own requests give its data plain), and take a \
-    `chrome_screenshot` when the layout or what is drawn matters. Before anything that cannot be undone on the \
-    user's behalf (sending, buying, deleting, changing an account), ask.";
+    pages that turn away an automated browser work, and what you do there is done as them. Each conversation can see only \
+    tabs it opened itself or the user explicitly shared with it in the extension popup; `chrome_tabs` lists these, and \
+    `chrome_navigate` opens a private tab for this conversation. In a long REPL, `/chrome` lists connected browser instances, \
+    `/chrome select <instance>` pins this conversation, and `/chrome reconnect` retries only its pin. If multiple browsers are \
+    connected, do not act until one is selected. Read pages with `chrome_read_page`; target current refs or exact accessible \
+    `{role?, name?}` locators. Use `chrome_wait_for` to wait for dynamic content. Refs can become stale after a rerender: \
+    re-read or locate again rather than retrying an action blindly. Use `chrome_screenshot` when layout or drawings matter. \
+    Mouse and fill calls recheck that the owned tab and exact target are still valid before they dispatch; a structured \
+    `dispatched` result means input was sent, not that the site completed the action. Read or wait for its outcome. A lost browser \
+    connection after an action means the outcome is unknown: check the page before any retry. Calls on one tab stay ordered; \
+    independent tabs can run concurrently. `type` batches ordinary text; use `key` for key handlers. Before anything that cannot \
+    be undone on the user's behalf (sending, buying, deleting, changing an account), ask.";
 
 /// Claude Code tools the harness has no counterpart of.
 const MISSING: &str = "`WebSearch`, `TodoWrite`, `NotebookEdit`";

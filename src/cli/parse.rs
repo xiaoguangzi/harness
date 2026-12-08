@@ -7,7 +7,7 @@ use crate::llm;
 /// A built-in command, as the menu and `/help` show it.
 pub(super) struct Builtin {
     pub name: &'static str,
-    /// The arguments it takes, if any; without them it opens its panel.
+    /// The arguments it takes, if any; most commands open their panel without them.
     pub args: &'static str,
     pub about: &'static str,
 }
@@ -16,7 +16,7 @@ const fn builtin(name: &'static str, args: &'static str, about: &'static str) ->
     Builtin { name, args, about }
 }
 
-pub(super) const BUILTINS: [Builtin; 26] = [
+pub(super) const BUILTINS: [Builtin; 27] = [
     builtin("/help", "", "Commands and keyboard shortcuts"),
     builtin("/model", "[provider/model]", "Choose the model, the subagents' model and the effort"),
     builtin("/effort", "[level|auto]", "Set the reasoning effort for this session"),
@@ -38,6 +38,7 @@ pub(super) const BUILTINS: [Builtin; 26] = [
     builtin("/tasks", "", "Subagents and background commands"),
     builtin("/stop", "[id]", "Stop running tasks"),
     builtin("/mcp", "", "MCP servers and their tools"),
+    builtin("/chrome", "[select ID|reconnect]", "Check or select this conversation's browser extension"),
     builtin("/plugins", "[install|update|…]", "Manage plugins"),
     builtin("/reload-plugins", "", "Load plugins, skills, agents and hooks again"),
     builtin("/sandbox", "", "What the sandbox lets commands do"),
@@ -91,6 +92,8 @@ pub(super) enum Input {
     ListTools,
     ToolOutput,
     ListMcp,
+    /// `/chrome [select <instance>|reconnect]`, for this conversation only.
+    Chrome(Vec<String>),
     ListAgents,
     /// `/tasks` lists this conversation's subagents.
     Tasks,
@@ -179,6 +182,7 @@ pub(super) fn parse_input(line: &str, skills: &[Skill]) -> Input {
         "tools" => Input::ListTools,
         "output" => Input::ToolOutput,
         "mcp" => Input::ListMcp,
+        "chrome" => Input::Chrome(words()),
         "plugins" | "plugin" => match args.trim() {
             "" | "list" => Input::Plugins { update: false },
             "update" => Input::Plugins { update: true },
@@ -243,6 +247,9 @@ mod tests {
         assert_eq!(parse_input("/compact keep the API notes", &skills), Input::Compact(Some("keep the API notes".into())));
         assert_eq!(parse_input("/tools", &skills), Input::ListTools);
         assert_eq!(parse_input("/output", &skills), Input::ToolOutput);
+        assert_eq!(parse_input("/chrome", &skills), Input::Chrome(vec![]));
+        assert_eq!(parse_input("/chrome select profile-1", &skills), Input::Chrome(vec!["select".into(), "profile-1".into()]));
+        assert_eq!(parse_input("/chrome reconnect", &skills), Input::Chrome(vec!["reconnect".into()]));
         assert_eq!(parse_input("/tasks", &skills), Input::Tasks);
         assert_eq!(parse_input("/usage", &skills), Input::Usage);
         assert_eq!(parse_input("/stop", &skills), Input::Stop(None));

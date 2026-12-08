@@ -103,6 +103,15 @@ pub struct Task {
     recorder: Mutex<Option<Recorder>>,
 }
 
+/// The image and PDF blocks in a tool result: for browser screenshots,
+/// which a web UI can show to the user without exposing them as text.
+fn tool_images(content: &Value) -> Vec<Value> {
+    content.as_array().into_iter().flatten()
+        .filter(|b| matches!(b["type"].as_str(), Some("image" | "document")))
+        .map(|b| json!({"type": b["type"], "source": b["source"], "title": b["title"]}))
+        .collect()
+}
+
 /// The events that show `messages`, a conversation saved or rewound, as the
 /// live ones showed it.
 pub fn history_events(messages: &[crate::llm::Message]) -> Vec<Value> {
@@ -141,7 +150,8 @@ pub fn history_events(messages: &[crate::llm::Message]) -> Vec<Value> {
                     if let Some(result) = results.get(id) {
                         let text = crate::tools::result_text(&result["content"]);
                         let content = crate::tools::truncate(&text, MAX_EVENT_RESULT_BYTES);
-                        events.push(json!({"type": "tool_result", "id": id, "name": name, "content": content, "is_error": result["is_error"] == true}));
+                        let images = tool_images(&result["content"]);
+                        events.push(json!({"type": "tool_result", "id": id, "name": name, "content": content, "images": images, "is_error": result["is_error"] == true}));
                     }
                 }
                 _ => {}
@@ -585,7 +595,7 @@ impl Observer for WebObserver<'_> {
 
     fn on_tool_result(&mut self, name: &str, output: &ToolOutput) {
         let content = crate::tools::truncate(&output.content, MAX_EVENT_RESULT_BYTES);
-        self.task.push(json!({"type": "tool_result", "name": name, "content": content, "is_error": output.is_error}));
+        self.task.push(json!({"type": "tool_result", "name": name, "content": content, "images": output.images, "is_error": output.is_error}));
     }
 
     fn on_tool_call_id(&mut self, id: &str, name: &str, input: &Value) {
@@ -594,7 +604,7 @@ impl Observer for WebObserver<'_> {
 
     fn on_tool_result_id(&mut self, id: &str, name: &str, output: &ToolOutput) {
         let content = crate::tools::truncate(&output.content, MAX_EVENT_RESULT_BYTES);
-        self.task.push(json!({"type": "tool_result", "id": id, "name": name, "content": content, "is_error": output.is_error}));
+        self.task.push(json!({"type": "tool_result", "id": id, "name": name, "content": content, "images": output.images, "is_error": output.is_error}));
     }
 
     fn on_compact_start(&mut self) {

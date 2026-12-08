@@ -26,6 +26,7 @@ pub struct View {
     switch_to: Arc<Mutex<Option<Client>>>,
     pub permissions: Arc<Permissions>,
     pub tools: ToolRegistry,
+    session: String,
     pub subagents: Arc<Subagents>,
     pub shells: Arc<Shells>,
     /// Whether a turn runs: a model chosen meanwhile is used from the next.
@@ -39,6 +40,7 @@ impl View {
             switch_to: agent.switch_to().clone(),
             permissions: agent.permissions().clone(),
             tools: agent.tools().clone(),
+            session: agent.hooks().session_id(),
             subagents: agent.subagents().clone(),
             shells: agent.shells().clone(),
             running: false,
@@ -73,6 +75,7 @@ pub(super) fn runs_during_turn(input: &Input) -> bool {
             | Input::ListSkills
             | Input::ListTools
             | Input::ListMcp
+            | Input::Chrome(_)
             | Input::ListAgents
             | Input::Tasks
             | Input::Stop(_)
@@ -94,6 +97,13 @@ pub(super) async fn run(input: Input, view: &View, env: &Env, skills: &[Skill], 
         Input::ListSkills => print::skills(out, skills),
         Input::ListTools => print::tools(out, &view.tools),
         Input::ListMcp => print::mcp(out, env.mcp_statuses()),
+        Input::Chrome(args) => {
+            let enabled = view.tools.names().any(crate::chrome::tools::is_tool);
+            match crate::chrome::conversation(&view.session, &args, enabled).await {
+                Ok(lines) => out.lines(&lines),
+                Err(e) => print::failed(out, format!("{e:#}")),
+            }
+        }
         Input::ListAgents => print::agents(out, &env.ext.agent_defs),
         Input::Tasks => print::tasks(out, &view.subagents.list(), &view.shells.list()),
         Input::Stop(None) => match (view.subagents.stop_all(), view.shells.stop_all()) {
@@ -701,7 +711,8 @@ mod tests {
 
     #[test]
     fn commands_that_leave_the_conversation_run_during_a_turn() {
-        let now = ["/model", "/model gw/m", "/effort high", "/advisor opus", "/advisor", "/permissions plan", "/tasks", "/stop", "/help", "/models"];
+        let now = ["/model", "/model gw/m", "/effort high", "/advisor opus", "/advisor", "/permissions plan", "/tasks", "/stop", "/help", "/models",
+            "/chrome", "/chrome select profile", "/chrome reconnect"];
         for line in now {
             assert!(runs_during_turn(&parse_input(line, &[])), "{line}");
         }

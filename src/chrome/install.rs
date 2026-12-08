@@ -20,13 +20,20 @@ Commands:
               as its native host with the Chromium browsers found; then says how to load it
   status      What is installed, and whether a browser is connected (the default)
   uninstall   Remove the extension's files and the native host registrations
+
+In a conversation: /chrome lists instances; /chrome select <instance> chooses one;
+/chrome reconnect reconnects to the same instance without replaying any action.
 ";
 
 /// The extension, as the files `install` writes.
-const EXTENSION: [(&str, &str); 3] = [
+const EXTENSION: [(&str, &str); 7] = [
     ("manifest.json", include_str!("extension/manifest.json")),
     ("background.js", include_str!("extension/background.js")),
     ("page.js", include_str!("extension/page.js")),
+    ("driver.js", include_str!("extension/driver.js")),
+    ("ownership.js", include_str!("extension/ownership.js")),
+    ("popup.html", include_str!("extension/popup.html")),
+    ("popup.js", include_str!("extension/popup.js")),
 ];
 
 /// Chromium browsers and where each keeps its data: under
@@ -46,9 +53,7 @@ const BROWSERS: [(&str, &str, &str); 9] = [
 
 /// Runs `harness chrome <args>`; returns what to print.
 pub async fn run(args: &[String]) -> Result<Vec<String>> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
-    let exe = std::env::current_exe().context("finding this program")?;
-    let setup = Setup { home, exe, macos: cfg!(target_os = "macos") };
+    let setup = Setup::current()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["help" | "-h" | "--help"] => Ok(USAGE.lines().map(String::from).collect()),
@@ -56,10 +61,7 @@ pub async fn run(args: &[String]) -> Result<Vec<String>> {
         ["uninstall" | "remove"] => setup.uninstall(),
         [] | ["status"] => {
             let mut lines = setup.status();
-            lines.push(match client::shared().browser().await {
-                Ok(browser) => format!("browser: {browser} is connected"),
-                Err(e) => format!("browser: {e}"),
-            });
+            lines.extend(client::shared().status().await);
             let on = crate::settings::Settings::load().ok().and_then(|s| s.chrome).unwrap_or(false);
             lines.push(if on {
                 "tools: on (\"chrome\": true in the settings)".to_string()
@@ -72,6 +74,43 @@ pub async fn run(args: &[String]) -> Result<Vec<String>> {
     }
 }
 
+/// The REPL command never changes settings or installs anything. With tools disabled it can
+/// still diagnose the installation, but it must not register a session in a user's browser.
+pub(crate) async fn conversation(session: &str, args: &[String], enabled: bool) -> Result<Vec<String>> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (select, reconnect) = match args.as_slice() {
+        [] | ["status"] => (None, false),
+        ["reconnect"] => (None, true),
+        ["select", id] => (Some(*id), false),
+        _ => bail!("usage: /chrome | /chrome select <instance> | /chrome reconnect"),
+    };
+    let mut lines = Setup::current()?.status();
+    let unavailable = if !enabled {
+        Some("Chrome tools are off for this conversation. Start harness with --chrome, or set \"chrome\": true in settings.")
+    } else if crate::security::sandbox::active().is_some_and(|s| !s.allows_network()) {
+        Some("The sandbox allows no network access, so the Chrome tools are off.")
+    } else { None };
+    if let Some(reason) = unavailable {
+        lines.extend(client::shared().status().await);
+        lines.push(format!("conversation {session}: {reason} No request was sent to the extension."));
+    } else {
+        match client::shared().register(session, select, reconnect).await {
+            Ok(status) => lines.extend(status),
+            Err(e) => lines.push(format!("conversation {session}: {e}")),
+        }
+    }
+    Ok(lines)
+}
+
+/// One path for both the installer's files and the startup check.
+fn extension_dir(home: &Path) -> PathBuf {
+    home.join("harness-extension")
+}
+
+pub(crate) fn installed() -> bool {
+    std::env::var_os("HOME").is_some_and(|home| extension_dir(Path::new(&home)).join("manifest.json").is_file())
+}
+
 /// Where things go: under `home`, with `exe` as the native host.
 struct Setup {
     home: PathBuf,
@@ -80,10 +119,16 @@ struct Setup {
 }
 
 impl Setup {
+    fn current() -> Result<Self> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
+        let exe = std::env::current_exe().context("finding this program")?;
+        Ok(Self { home, exe, macos: cfg!(target_os = "macos") })
+    }
+
     /// A directory the browser's "Load unpacked" dialog can show: unlike
     /// `~/.harness`, a dot directory Finder and file dialogs hide.
     fn extension_dir(&self) -> PathBuf {
-        self.home.join("harness-extension")
+        extension_dir(&self.home)
     }
 
     /// The browsers whose data directory exists, each with the file that
@@ -236,7 +281,11 @@ mod tests {
             let extension = setup.extension_dir();
             let loaded: Value = serde_json::from_str(&std::fs::read_to_string(extension.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(loaded["background"]["service_worker"], "background.js");
-            assert!(extension.join("background.js").is_file() && extension.join("page.js").is_file());
+            assert_eq!(loaded["action"]["default_popup"], "popup.html");
+            assert!(std::fs::read_to_string(extension.join("background.js")).unwrap().contains("importScripts(\"ownership.js\")"));
+            for name in ["background.js", "page.js", "driver.js", "ownership.js", "popup.html", "popup.js"] {
+                assert!(extension.join(name).is_file(), "missing installed asset: {name}");
+            }
 
             let status = setup.status().join("\n");
             assert!(status.contains("Load unpacked") && status.contains("native host: registered with"), "{status}");

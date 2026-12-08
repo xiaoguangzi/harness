@@ -39,7 +39,7 @@ struct State {
     /// The last id given to a request on its way to the extension.
     last: u64,
     pending: HashMap<u64, Pending>,
-    /// What the extension said of itself when it connected.
+    /// The identity advertised for this native port's lifetime. Never replace it under connected clients.
     hello: Value,
 }
 
@@ -83,7 +83,16 @@ pub async fn run() -> ExitCode {
 }
 
 /// Serves harness processes on a socket in `dir` until `from_browser` ends.
-pub(super) async fn serve<R, W>(dir: &Path, mut from_browser: R, to_browser: W) -> Result<()>
+pub(super) async fn serve<R, W>(dir: &Path, from_browser: R, to_browser: W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_at(dir, std::process::id(), from_browser, to_browser).await
+}
+
+/// A distinct endpoint per host (tests can run multiple hosts in one process).
+pub(super) async fn serve_at<R, W>(dir: &Path, pid: u32, mut from_browser: R, to_browser: W) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -91,7 +100,6 @@ where
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     sweep(dir);
-    let pid = std::process::id();
     let (socket, token_file) = (dir.join(format!("{pid}.sock")), dir.join(format!("{pid}.token")));
     let _ = std::fs::remove_file(&socket);
     let token: Arc<str> = crate::util::random_token().into();
@@ -125,7 +133,9 @@ where
     while let Ok(Some(body)) = read_frame(&mut from_browser).await {
         let Ok(mut message) = serde_json::from_slice::<Value>(&body) else { continue };
         if message["type"] == "hello" {
-            state.lock().unwrap().hello = message;
+            let mut state = state.lock().unwrap();
+            if !state.hello.is_null() && state.hello != message { break; }
+            state.hello = message;
             continue;
         }
         let Some(id) = message["id"].as_u64() else { continue };
