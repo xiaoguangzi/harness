@@ -1,0 +1,2063 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/transfer"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
+)
+
+// statusInfo is the selected task's head: what it is called, how it runs,
+// and whether it is waiting.
+type statusInfo struct {
+	ID            int64
+	Title         string
+	Agent         string
+	Model         string
+	Effort        string
+	SubagentModel string
+	Status        string
+	Mode          string
+	SessionID     string
+	Active        bool
+	Pending       int
+	Turns         int
+}
+
+type questionOption struct {
+	Label       string
+	Description string
+}
+
+type permState struct {
+	Busy   bool
+	Done   bool
+	Answer string
+}
+
+type questionState struct {
+	Busy   bool
+	Done   bool
+	Status string
+	Answer string
+}
+
+// subagentState is one subagent's live card in the transcript.
+type subagentState struct {
+	ID          string
+	Label       string
+	AgentType   string
+	Model       string
+	Status      string // running, completed, failed, stopped
+	ToolCalls   int
+	LastCall    string
+	Seconds     int64
+	Running     bool
+	Background  bool
+	Description string
+}
+
+// chatItem is one row of the transcript. Its text, result and state are
+// signals of its own, so a reply coming in changes only its row.
+type chatItem struct {
+	ID   string
+	Kind string // user, assistant, tool, permission, question, note, subagent
+
+	UserText    string
+	Meta        string
+	ToolName    string
+	ToolInput   string
+	Summary     string
+	CallID      string
+	FilePath    string // workspace-relative review key for a valid edit or write
+	Attachments *ui.Signal[[]toolAttachment]
+
+	// Only the first grouped tool in a consecutive run owns the activity row.
+	Activity     *ui.Signal[[]*chatItem]
+	ActivityOpen *ui.Signal[bool]
+	Grouped      bool
+
+	PermID     int64
+	Reason     string
+	Suggestion string
+	Agent      string
+	SubID      string
+
+	QID      int64
+	Question string
+	Options  []questionOption
+	Note     string
+
+	Text      *ui.Signal[string]
+	Done      *ui.Signal[bool]
+	Result    *ui.Signal[string]
+	ToolState *ui.Signal[string] // pending, done, error, cancelled
+	Open      *ui.Signal[bool]
+	Perm      *ui.Signal[permState]
+	QState    *ui.Signal[questionState]
+	Custom    *ui.Signal[string]
+	Sub       *ui.Signal[subagentState]
+}
+
+func newChatItem(kind string) *chatItem {
+	return &chatItem{
+		Kind:        kind,
+		Text:        ui.NewSignal(""),
+		Done:        ui.NewSignal(false),
+		Result:      ui.NewSignal(""),
+		Attachments: ui.NewSignalFunc[[]toolAttachment](nil, nil),
+		ToolState:   ui.NewSignal("pending"),
+		Open:        ui.NewSignal(false),
+		Perm:        ui.NewSignal(permState{}),
+		QState:      ui.NewSignal(questionState{}),
+		Custom:      ui.NewSignal(""),
+		Sub:         ui.NewSignal(subagentState{}),
+	}
+}
+
+// app is the window's state: the harness server, the selected task, and
+// the transcript shown.
+type app struct {
+	opts backendOptions
+	be   *backend
+	win  *mygo.Window
+
+	tasks        *ui.Signal[[]TaskSummary]
+	sessions     *ui.Signal[[]SessionSummary]
+	selected     *ui.Signal[int64]
+	status       *ui.Signal[statusInfo]
+	items        *ui.Signal[[]*chatItem]
+	transcript   *ui.Memo[[]*chatItem]
+	changes      *ui.Memo[[]*chatItem]
+	review       *ui.Signal[*chatItem]
+	gallery      *ui.Signal[*imageGallery]
+	snippet      *ui.Signal[*codeSnippet]
+	draft        *ui.Signal[string]
+	draftEditor  *ui.Signal[uint64] // remounts the editor (including undo history) between drafts
+	busy         *ui.Signal[bool]
+	sendError    *ui.Signal[string]
+	opening      *ui.Signal[bool]
+	loadingChat  *ui.Signal[bool]
+	phase        *ui.Signal[string]
+	banner       *ui.Signal[string]
+	configErr    *ui.Signal[string]
+	configPath   *ui.Signal[string]
+	workspace    *ui.Signal[string]
+	query        *ui.Signal[string]   // the sidebar's search
+	sidebarOpen  *ui.Signal[bool]     // whether the sidebar shows
+	sidebarWidth *ui.Signal[float32]  // the split's first pane
+	models       *ui.Signal[[]string] // models the server offers
+	modelChoice  *ui.Signal[string]   // the model the composer picks
+	modeChoice   *ui.Signal[string]   // the permission mode the composer picks
+
+	// The composer's model menu: the effort and the subagent model,
+	// applied to the task like the CLI's `/model` picker does.
+	effortChoice   *ui.Signal[string] // "", or low…max; "" follows the config
+	subagentChoice *ui.Signal[string] // "", or provider/model; "" follows the main model
+	modelAsk       *ui.Signal[bool]
+	settingsAsk    *ui.Signal[bool]
+	listAsk        *ui.Signal[bool]
+	listTitle      *ui.Signal[string]
+	listItems      *ui.Signal[[]dialogRow] // each row carries a unique id
+	nextListRowID  int
+	deleteAsk      *ui.Signal[bool]
+	deleteID       *ui.Signal[int64]
+	deleteTitle    *ui.Signal[string]
+	sessionAsk     *ui.Signal[bool]
+	sessionID      *ui.Signal[string]
+	sessionTitle   *ui.Signal[string]
+	rewindAsk      *ui.Signal[bool]
+	checkpoints    *ui.Signal[[]Checkpoint]
+
+	// The composer's completion menus: `/` commands and `@` files.
+	gitIndex      *ui.Signal[[]string] // the workspace's files, for `@`
+	gitFromGit    *ui.Signal[bool]     // whether the index came from git
+	compItems     *ui.Memo[[]compItem] // the menu's rows, from the draft
+	compSel       *ui.Signal[string]   // the highlighted row's label
+	compDismissed *ui.Signal[bool]
+
+	// The latest `/api/info` reply, for the settings and info dialogs.
+	info *ui.Signal[*Info]
+
+	// The settings dialog's state: the global fields as signals, the
+	// settings file parsed, and the plugin forms the rows bind to.
+	settingsDoc      *ui.Signal[map[string]any]
+	settingsText     *ui.Signal[string] // the JSON tab's text
+	settingsModel    *ui.Signal[string]
+	settingsSubagent *ui.Signal[string]
+	settingsEffort   *ui.Signal[string]
+	settingsAdvisor  *ui.Signal[string]
+	// The DeepSeek web tools' key, kept out of the model configuration.
+	settingsDeepSeek *ui.Signal[string]
+	settingsState    *settingsState
+	settingsTools    *ui.Signal[[]ToolInfo]
+	settingsErr      *ui.Signal[string]
+	settingsBusy     *ui.Signal[bool]
+	settingsTab      *ui.Signal[int]
+
+	// The plugin browser in the settings: what is installed, the
+	// marketplaces and what they offer, and the plugin dialog with the
+	// settings form its userConfig builds.
+	pluginList         *ui.Signal[[]PluginInfo]
+	pluginMarkets      *ui.Signal[[]MarketplaceInfo]
+	pluginAvailable    *ui.Signal[[]AvailableMarketplace]
+	pluginAvailItems   *ui.Memo[[]AvailablePlugin]
+	pluginAvailMarket  *ui.Signal[string]
+	pluginSearch       *ui.Signal[string]
+	pluginBusy         *ui.Signal[bool]
+	pluginErr          *ui.Signal[string]
+	pluginMarketSrc    *ui.Signal[string]
+	pluginMarketAuto   *ui.Signal[bool]
+	pluginAsk          *ui.Signal[bool]
+	pluginDlgMode      *ui.Signal[string]
+	pluginDlgInfo      *ui.Signal[*PluginInfo]
+	pluginInputs       *ui.Signal[[]pluginOptionInput]
+	pluginDlgErr       *ui.Signal[string]
+	pluginUninstallAsk *ui.Signal[bool]
+	pluginUninstallID  *ui.Signal[string]
+	pluginMarketAsk    *ui.Signal[bool]
+	pluginMarketName   *ui.Signal[string]
+	// Whether the marketplace catalog has been fetched this run; the first
+	// fetch clones the git catalogs, so it happens once, on opening the
+	// settings.
+	pluginCatalogFetched bool
+
+	// The MCP add dialog's fields: one server's name and transport, and
+	// its command, args, env, URL or headers.
+	mcpAddAsk     *ui.Signal[bool]
+	mcpAddName    *ui.Signal[string]
+	mcpAddKind    *ui.Signal[string]
+	mcpAddCommand *ui.Signal[string]
+	mcpAddArgs    *ui.Signal[string]
+	mcpAddEnv     *ui.Signal[string]
+	mcpAddURL     *ui.Signal[string]
+	mcpAddHeaders *ui.Signal[string]
+	mcpAddErr     *ui.Signal[string]
+
+	// The provider dialog: the fields of the provider being added or
+	// edited, and the fetch-models button's state inside it.
+	// providerEditName names the provider being edited; "" adds a new one.
+	providerAsk          *ui.Signal[bool]
+	providerEditName     *ui.Signal[string]
+	providerDlgName      *ui.Signal[string]
+	providerDlgProtocol  *ui.Signal[string]
+	providerDlgBaseURL   *ui.Signal[string]
+	providerDlgAPIKey    *ui.Signal[string]
+	providerDlgModels    *ui.Signal[string]
+	providerDlgMaxTokens *ui.Signal[string]
+	providerDlgCtxWindow *ui.Signal[string]
+	providerDlgFetching  *ui.Signal[bool]
+	providerDlgFetchErr  *ui.Signal[string]
+	providerDlgErr       *ui.Signal[string]
+
+	// The MCP import dialog: the JSON a user pastes, and the name of a
+	// single server's config when the pasted JSON holds none.
+	mcpAsk        *ui.Signal[bool]
+	mcpImportName *ui.Signal[string]
+	mcpImportText *ui.Signal[string]
+	mcpImportErr  *ui.Signal[string]
+
+	// The lists the settings and info dialogs render, from the signals.
+	providerItems       *ui.Memo[[]docEntry]
+	mcpItems            *ui.Memo[[]docEntry]
+	skillItems          *ui.Memo[[]SkillInfo]
+	agentItems          *ui.Memo[[]AgentInfo]
+	mcpStatus           *ui.Memo[[]statusItem]
+	modelGroupItems     *ui.Memo[[]modelGroup] // the models grouped by provider
+	modelFilter         *ui.Signal[string]     // the model dialog's search
+	filteredModelGroups *ui.Memo[[]modelGroup] // the groups the search keeps
+
+	md markdown.Options
+
+	mu      sync.Mutex
+	api     *client
+	gen     int
+	cancel  context.CancelFunc
+	lastSeq int64
+
+	pollStart    sync.Once
+	shutdownOnce sync.Once
+
+	// The fields below change on the UI thread alone.
+	assistant    *chatItem
+	replyText    strings.Builder
+	toolByID     map[string]*chatItem
+	toolQueue    map[string][]*chatItem
+	subagentByID map[string]*chatItem
+	nextItem     int
+
+	// Images pasted into the draft with Ctrl+V, as the CLI's Ctrl+V does:
+	// the highest number given out, the images by that number until the
+	// message carrying their placeholder sends them, and the draft's text
+	// area for putting the placeholder at the caret.
+	imgSeq             int
+	imgData            map[int]pastedImage
+	drafts             map[int64]conversationDraft
+	navigateSeq        uint64
+	focusDraftOnMount  bool
+	focusSearchOnMount bool
+	composerEl         *ui.TextAreaElement
+	searchEl           ui.Element
+	chatList           *ui.ListElement[*chatItem, string]
+}
+
+// pastedImage is an image the clipboard held when Ctrl+V attached it: its
+// media type and bytes, sent with the message as base64.
+type pastedImage struct {
+	mediaType string
+	data      []byte
+}
+
+func newApp(opts backendOptions) *app {
+	a := &app{
+		opts:             opts,
+		be:               newBackend(opts),
+		tasks:            ui.NewSignalFunc[[]TaskSummary](nil, nil),
+		sessions:         ui.NewSignalFunc[[]SessionSummary](nil, nil),
+		selected:         ui.NewSignal(int64(0)),
+		status:           ui.NewSignal(statusInfo{}),
+		items:            ui.NewSignalFunc[[]*chatItem](nil, nil),
+		review:           ui.NewSignal[*chatItem](nil),
+		gallery:          ui.NewSignal[*imageGallery](nil),
+		snippet:          ui.NewSignal[*codeSnippet](nil),
+		draft:            ui.NewSignal(""),
+		draftEditor:      ui.NewSignal(uint64(0)),
+		busy:             ui.NewSignal(false),
+		sendError:        ui.NewSignal(""),
+		opening:          ui.NewSignal(false),
+		loadingChat:      ui.NewSignal(false),
+		phase:            ui.NewSignal("starting"),
+		banner:           ui.NewSignal(""),
+		configErr:        ui.NewSignal(""),
+		configPath:       ui.NewSignal(""),
+		workspace:        ui.NewSignal(opts.Workspace),
+		query:            ui.NewSignal(""),
+		sidebarOpen:      ui.NewSignal(true),
+		sidebarWidth:     ui.NewSignal(float32(272)),
+		models:           ui.NewSignalFunc[[]string](nil, nil),
+		modelChoice:      ui.NewSignal(""),
+		modeChoice:       ui.NewSignal(""),
+		effortChoice:     ui.NewSignal(""),
+		subagentChoice:   ui.NewSignal(""),
+		modelAsk:         ui.NewSignal(false),
+		settingsAsk:      ui.NewSignal(false),
+		listAsk:          ui.NewSignal(false),
+		listTitle:        ui.NewSignal(""),
+		listItems:        ui.NewSignalFunc[[]dialogRow](nil, nil),
+		deleteAsk:        ui.NewSignal(false),
+		deleteID:         ui.NewSignal(int64(0)),
+		deleteTitle:      ui.NewSignal(""),
+		sessionAsk:       ui.NewSignal(false),
+		sessionID:        ui.NewSignal(""),
+		sessionTitle:     ui.NewSignal(""),
+		rewindAsk:        ui.NewSignal(false),
+		checkpoints:      ui.NewSignalFunc[[]Checkpoint](nil, nil),
+		gitIndex:         ui.NewSignalFunc[[]string](nil, nil),
+		gitFromGit:       ui.NewSignal(false),
+		compSel:          ui.NewSignal(""),
+		compDismissed:    ui.NewSignal(false),
+		info:             ui.NewSignalFunc[*Info](nil, nil),
+		settingsTab:      ui.NewSignal(0),
+		settingsDoc:      ui.NewSignalFunc[map[string]any](nil, nil),
+		settingsText:     ui.NewSignal(""),
+		settingsModel:    ui.NewSignal(""),
+		settingsSubagent: ui.NewSignal(""),
+		settingsEffort:   ui.NewSignal(""),
+		settingsAdvisor:  ui.NewSignal(""),
+		settingsDeepSeek: ui.NewSignal(""),
+		settingsState:    newSettingsState(),
+		settingsTools:    ui.NewSignalFunc[[]ToolInfo](nil, nil),
+		settingsErr:      ui.NewSignal(""),
+		settingsBusy:     ui.NewSignal(false),
+
+		pluginList:         ui.NewSignalFunc[[]PluginInfo](nil, nil),
+		pluginMarkets:      ui.NewSignalFunc[[]MarketplaceInfo](nil, nil),
+		pluginAvailable:    ui.NewSignalFunc[[]AvailableMarketplace](nil, nil),
+		pluginAvailMarket:  ui.NewSignal(""),
+		pluginSearch:       ui.NewSignal(""),
+		pluginBusy:         ui.NewSignal(false),
+		pluginErr:          ui.NewSignal(""),
+		pluginMarketSrc:    ui.NewSignal(""),
+		pluginMarketAuto:   ui.NewSignal(false),
+		pluginAsk:          ui.NewSignal(false),
+		pluginDlgMode:      ui.NewSignal(""),
+		pluginDlgInfo:      ui.NewSignalFunc[*PluginInfo](nil, nil),
+		pluginInputs:       ui.NewSignalFunc[[]pluginOptionInput](nil, nil),
+		pluginDlgErr:       ui.NewSignal(""),
+		pluginUninstallAsk: ui.NewSignal(false),
+		pluginUninstallID:  ui.NewSignal(""),
+		pluginMarketAsk:    ui.NewSignal(false),
+		pluginMarketName:   ui.NewSignal(""),
+
+		mcpAddAsk:     ui.NewSignal(false),
+		mcpAddName:    ui.NewSignal(""),
+		mcpAddKind:    ui.NewSignal("stdio"),
+		mcpAddCommand: ui.NewSignal(""),
+		mcpAddArgs:    ui.NewSignal(""),
+		mcpAddEnv:     ui.NewSignal(""),
+		mcpAddURL:     ui.NewSignal(""),
+		mcpAddHeaders: ui.NewSignal(""),
+		mcpAddErr:     ui.NewSignal(""),
+
+		providerAsk:          ui.NewSignal(false),
+		providerEditName:     ui.NewSignal(""),
+		providerDlgName:      ui.NewSignal(""),
+		providerDlgProtocol:  ui.NewSignal("anthropic"),
+		providerDlgBaseURL:   ui.NewSignal(""),
+		providerDlgAPIKey:    ui.NewSignal(""),
+		providerDlgModels:    ui.NewSignal(""),
+		providerDlgMaxTokens: ui.NewSignal(""),
+		providerDlgCtxWindow: ui.NewSignal(""),
+		providerDlgFetching:  ui.NewSignal(false),
+		providerDlgFetchErr:  ui.NewSignal(""),
+		providerDlgErr:       ui.NewSignal(""),
+
+		mcpAsk:        ui.NewSignal(false),
+		mcpImportName: ui.NewSignal(""),
+		mcpImportText: ui.NewSignal(""),
+		mcpImportErr:  ui.NewSignal(""),
+		toolByID:      map[string]*chatItem{},
+		toolQueue:     map[string][]*chatItem{},
+		subagentByID:  map[string]*chatItem{},
+		imgData:       map[int]pastedImage{},
+		drafts:        map[int64]conversationDraft{},
+	}
+	a.changes = ui.NewMemoFunc(func() []*chatItem {
+		var changes []*chatItem
+		for _, it := range a.items.Get() {
+			if it.FilePath != "" && it.ToolState.Get() == "done" {
+				changes = append(changes, it)
+			}
+		}
+		return changes
+	}, slices.Equal[[]*chatItem])
+	a.transcript = ui.NewMemoFunc(func() []*chatItem {
+		var rows []*chatItem
+		for _, it := range a.items.Get() {
+			if !it.Grouped {
+				rows = append(rows, it)
+			}
+		}
+		return rows
+	}, slices.Equal[[]*chatItem])
+	// The completion menu recomputes from the draft as it is typed, the
+	// way the CLI's menu does.
+	a.compItems = ui.NewMemoFunc(func() []compItem {
+		return a.completionItems(a.draft.Get())
+	}, slices.Equal[[]compItem])
+	// The settings and info dialogs render their lists through these, so
+	// adding or removing an entry redraws its rows.
+	a.providerItems = ui.NewMemoFunc(func() []docEntry {
+		return docEntries(a.settingsDoc.Get(), "providers")
+	}, docEntriesEqual)
+	a.mcpItems = ui.NewMemoFunc(func() []docEntry {
+		return docEntries(a.settingsDoc.Get(), "mcpServers")
+	}, docEntriesEqual)
+	// The discover section lists the chosen marketplace's plugins,
+	// filtered by its search field.
+	a.pluginAvailItems = ui.NewMemoFunc(func() []AvailablePlugin {
+		var list []AvailablePlugin
+		for _, m := range a.pluginAvailable.Get() {
+			if m.Name == a.pluginAvailMarket.Get() {
+				list = m.Plugins
+				break
+			}
+		}
+		q := strings.ToLower(strings.TrimSpace(a.pluginSearch.Get()))
+		if q == "" {
+			return list
+		}
+		var out []AvailablePlugin
+		for _, p := range list {
+			if strings.Contains(strings.ToLower(p.ID), q) ||
+				strings.Contains(strings.ToLower(p.Description), q) ||
+				strings.Contains(strings.ToLower(p.Category), q) {
+				out = append(out, p)
+			}
+		}
+		return out
+	}, availableEqual)
+	a.skillItems = ui.NewMemoFunc(func() []SkillInfo {
+		if info := a.info.Get(); info != nil {
+			return info.Skills
+		}
+		return nil
+	}, slices.Equal[[]SkillInfo])
+	a.agentItems = ui.NewMemoFunc(func() []AgentInfo {
+		if info := a.info.Get(); info != nil {
+			return info.Agents
+		}
+		return nil
+	}, agentItemsEqual)
+	// The model dialog lists the models grouped by provider, filtered by
+	// its search field.
+	a.modelFilter = ui.NewSignal("")
+	a.modelGroupItems = ui.NewMemoFunc(func() []modelGroup {
+		return modelGroups(a.offeredModels())
+	}, modelGroupsEqual)
+	a.filteredModelGroups = ui.NewMemoFunc(func() []modelGroup {
+		return filterModelGroups(a.modelGroupItems.Get(), a.modelFilter.Get())
+	}, modelGroupsEqual)
+	a.mcpStatus = ui.NewMemoFunc(func() []statusItem {
+		info := a.info.Get()
+		if info == nil {
+			return nil
+		}
+		var out []statusItem
+		for _, raw := range info.MCP {
+			m := asMap(raw)
+			if m == nil {
+				continue
+			}
+			detail := ""
+			if tools := asSlice(m["tools"]); len(tools) > 0 {
+				detail = fmt.Sprintf("%d 个工具", len(tools))
+			}
+			if ms := asInt64(m["connect_ms"]); ms > 0 {
+				detail = strings.TrimSpace(detail + " · " + fmt.Sprintf("%dms", ms))
+			}
+			if errText := asString(m["error"]); errText != "" {
+				detail = "⚠ " + truncate(errText, 80)
+			}
+			out = append(out, statusItem{Name: asString(m["name"]), Detail: detail})
+		}
+		return out
+	}, slices.Equal[[]statusItem])
+	a.configureMarkdown()
+	return a
+}
+
+// agentItemsEqual compares the agent list by name, as AgentInfo is not
+// comparable with its tool list.
+func agentItemsEqual(a, b []AgentInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *app) client() *client {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.api
+}
+
+func (a *app) setClient(c *client) {
+	a.mu.Lock()
+	a.api = c
+	a.mu.Unlock()
+}
+
+// post changes the interface from a goroutine.
+func (a *app) post(fn func()) {
+	if a.win != nil {
+		a.win.Update(fn)
+	}
+}
+
+func (a *app) toast(message string) {
+	if message == "" {
+		return
+	}
+	a.post(func() {
+		ui.Current().Toast(message)
+	})
+}
+
+// boot starts the server and the poll loop; the window must exist.
+func (a *app) boot() {
+	a.pollStart.Do(func() { go a.pollLoop() })
+	a.startServer(resolveWorkspace(a.opts.Workspace))
+}
+
+func (a *app) startServer(workspace string) {
+	a.phase.Set("starting")
+	a.banner.Set("")
+	a.configErr.Set("")
+	a.setClient(nil)
+	a.be.setWorkspace(workspace)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
+		defer cancel()
+		if err := a.be.start(ctx); err != nil {
+			a.post(func() {
+				a.phase.Set("error")
+				a.banner.Set(err.Error())
+			})
+			return
+		}
+		cl := a.be.client()
+		if cl == nil {
+			a.post(func() {
+				a.phase.Set("error")
+				a.banner.Set("harness: no server address")
+			})
+			return
+		}
+		info, err := cl.info(ctx)
+		if err != nil {
+			a.post(func() {
+				a.phase.Set("error")
+				a.banner.Set(err.Error())
+			})
+			return
+		}
+		a.setClient(cl)
+		a.post(func() {
+			a.workspace.Set(info.CWD)
+			a.configErr.Set(info.Config.Error)
+			a.configPath.Set(info.Config.Path)
+			a.info.Set(info)
+			if active := info.Config.Active; active != nil {
+				a.models.Set(active.Models)
+				if a.modelChoice.Peek() == "" && active.DefaultModel != "" {
+					a.modelChoice.Set(active.DefaultModel)
+				}
+			}
+			a.phase.Set("ready")
+			a.banner.Set("")
+		})
+		a.refresh()
+		a.refreshGitIndex()
+	}()
+}
+
+func (a *app) restartBackend(workspace string) {
+	if a.phase.Peek() == "starting" {
+		return
+	}
+	a.resetWorkspaceConversation()
+	a.tasks.Set(nil)
+	a.sessions.Set(nil)
+	a.gitIndex.Set(nil)
+	a.query.Set("")
+	a.phase.Set("starting")
+	a.banner.Set("")
+	a.setClient(nil)
+	go func() {
+		a.be.stop()
+		a.post(func() { a.startServer(workspace) })
+	}()
+}
+
+func (a *app) shutdown() {
+	a.shutdownOnce.Do(func() {
+		a.cancelStream()
+		a.be.stop()
+	})
+}
+
+func (a *app) pollLoop() {
+	t := time.NewTicker(3 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		if a.client() != nil {
+			a.refresh()
+		}
+	}
+}
+
+func (a *app) refresh() {
+	cl := a.client()
+	if cl == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tasks, err := cl.listTasks(ctx)
+		if err != nil {
+			return
+		}
+		sessions, err := cl.listSessions(ctx)
+		if err != nil {
+			sessions = nil
+		}
+		a.post(func() {
+			if a.client() != cl {
+				return
+			}
+			a.tasks.Set(tasks)
+			a.sessions.Set(sessions)
+		})
+		a.mu.Lock()
+		gen := a.gen
+		a.mu.Unlock()
+		if id := a.selected.Peek(); id != 0 {
+			subs, err := cl.listSubagents(ctx, id)
+			if err != nil {
+				return
+			}
+			a.post(func() {
+				if a.client() != cl || a.selected.Peek() != id || !a.stillCurrent(gen) {
+					return
+				}
+				for _, snap := range subs {
+					a.applySubagent(snap)
+				}
+			})
+		}
+	}()
+}
+
+func (a *app) newConversation() {
+	a.navigateSeq++
+	a.opening.Set(false)
+	if a.selected.Peek() != 0 {
+		a.saveDraft()
+		a.selected.Set(0)
+		a.restoreDraft(0)
+		a.draftEditor.Update(func(key uint64) uint64 { return key + 1 })
+	}
+	a.cancelStream()
+	a.status.Set(statusInfo{})
+	a.loadingChat.Set(false)
+	a.resetTranscript()
+	a.modeChoice.Set("default")
+	a.effortChoice.Set("")
+	a.subagentChoice.Set("")
+}
+
+func (a *app) resetWorkspaceConversation() {
+	a.newConversation()
+	clear(a.drafts)
+	a.restoreDraft(0)
+	a.draftEditor.Update(func(key uint64) uint64 { return key + 1 })
+}
+
+func (a *app) openTask(id int64) {
+	a.navigateSeq++
+	seq := a.navigateSeq
+	a.opening.Set(false)
+	if id == 0 {
+		a.startConversation()
+		return
+	}
+	if id == a.selected.Peek() {
+		return
+	}
+	for _, t := range a.tasks.Peek() {
+		if t.ID == id {
+			a.openTaskSummary(t)
+			return
+		}
+	}
+	cl := a.client()
+	if cl == nil {
+		a.toast("harness 服务尚未就绪")
+		return
+	}
+	a.opening.Set(true)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		t, err := cl.getTask(ctx, id)
+		a.post(func() { a.finishNavigation(cl, seq, t, err) })
+	}()
+}
+
+func (a *app) finishNavigation(cl *client, seq uint64, task *TaskSummary, err error) {
+	if a.client() != cl || a.navigateSeq != seq {
+		return
+	}
+	a.opening.Set(false)
+	if err != nil {
+		a.toast(err.Error())
+		return
+	}
+	a.openTaskSummary(*task)
+	a.refresh()
+}
+
+func (a *app) openTaskSummary(t TaskSummary) {
+	if t.ID == 0 || t.ID == a.selected.Peek() {
+		return
+	}
+	a.saveDraft()
+	a.mu.Lock()
+	a.gen++
+	gen := a.gen
+	if a.cancel != nil {
+		a.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancel = cancel
+	a.lastSeq = 0
+	a.mu.Unlock()
+
+	a.selected.Set(t.ID)
+	a.opening.Set(false)
+	a.loadingChat.Set(true)
+	a.resetTranscript()
+	a.restoreDraft(t.ID)
+	a.draftEditor.Update(func(key uint64) uint64 { return key + 1 })
+	a.status.Set(statusInfo{
+		ID:            t.ID,
+		Title:         t.Title,
+		Agent:         t.Agent,
+		Model:         t.Model,
+		Effort:        t.Effort,
+		SubagentModel: t.SubagentModel,
+		Status:        t.Status,
+		Mode:          t.PermissionMode,
+		SessionID:     t.SessionID,
+		Active:        t.Active,
+		Pending:       t.PendingTasks,
+		Turns:         t.Turns,
+	})
+	if t.Model != "" {
+		a.modelChoice.Set(t.Model)
+	}
+	a.effortChoice.Set(t.Effort)
+	a.subagentChoice.Set(t.SubagentModel)
+	if t.PermissionMode != "" {
+		a.modeChoice.Set(t.PermissionMode)
+	}
+	go a.stream(ctx, gen, t.ID)
+}
+
+func (a *app) cancelStream() {
+	a.mu.Lock()
+	a.gen++
+	if a.cancel != nil {
+		a.cancel()
+		a.cancel = nil
+	}
+	a.mu.Unlock()
+}
+
+func (a *app) lastSeqFor(gen int) int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.gen != gen {
+		return 0
+	}
+	return a.lastSeq
+}
+
+func (a *app) stillCurrent(gen int) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.gen == gen
+}
+
+func (a *app) recordSeq(gen int, seq int64) {
+	a.mu.Lock()
+	if a.gen == gen {
+		a.lastSeq = seq
+	}
+	a.mu.Unlock()
+}
+
+func (a *app) stream(ctx context.Context, gen int, taskID int64) {
+	down := false
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		cl := a.client()
+		if cl == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		after := a.lastSeqFor(gen)
+		err := cl.events(ctx, taskID, after, func(seq int64, data []byte) {
+			a.recordSeq(gen, seq)
+			var ev map[string]any
+			dec := json.NewDecoder(bytes.NewReader(data))
+			dec.UseNumber()
+			if dec.Decode(&ev) != nil {
+				return
+			}
+			a.post(func() { a.applyEvent(gen, ev) })
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil && isFatal(err) {
+			a.post(func() {
+				if !a.stillCurrent(gen) {
+					return
+				}
+				a.loadingChat.Set(false)
+				a.addNote("✖ " + err.Error())
+			})
+			return
+		}
+		if err != nil && !down {
+			down = true
+			a.post(func() {
+				if a.stillCurrent(gen) {
+					a.addNote("与 harness 的连接断开，正在重连…")
+				}
+			})
+		}
+		if err == nil && down {
+			down = false
+			a.post(func() {
+				if a.stillCurrent(gen) {
+					a.addNote("已重新连接")
+				}
+			})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (a *app) applyEvent(gen int, ev map[string]any) {
+	if !a.stillCurrent(gen) {
+		return
+	}
+	a.loadingChat.Set(false)
+	switch asString(ev["type"]) {
+	case "user":
+		a.finishAssistant()
+		it := newChatItem("user")
+		it.UserText = asString(ev["text"])
+		var meta []string
+		if attachments := asSlice(ev["attachments"]); len(attachments) > 0 {
+			meta = append(meta, "附件: "+strings.Join(stringsFrom(attachments), ", "))
+		}
+		if warnings := asSlice(ev["warnings"]); len(warnings) > 0 {
+			meta = append(meta, "⚠ "+strings.Join(stringsFrom(warnings), "; "))
+		}
+		it.Meta = strings.Join(meta, "\n")
+		a.appendItem(it)
+	case "text":
+		if text := asString(ev["text"]); text != "" {
+			a.ensureAssistant()
+			// String shares the immutable prefix instead of copying the
+			// entire reply for each token.
+			a.replyText.WriteString(text)
+			a.assistant.Text.Set(a.replyText.String())
+		}
+	case "text_end":
+		a.finishAssistant()
+	case "tool_call":
+		a.onToolCall(ev)
+	case "tool_result":
+		a.onToolResult(ev)
+	case "permission":
+		a.finishAssistant()
+		it := newChatItem("permission")
+		it.PermID = asInt64(ev["id"])
+		it.ToolName = asString(ev["tool"])
+		it.ToolInput = prettyJSON(ev["input"])
+		it.Reason = asString(ev["reason"])
+		it.Suggestion = asString(ev["suggestion"])
+		it.Agent = asString(ev["agent"])
+		a.appendItem(it)
+	case "permission_answered":
+		a.onPermissionAnswered(ev)
+	case "user_question":
+		a.onUserQuestion(ev)
+	case "user_question_answered":
+		a.onQuestionAnswered(ev)
+	case "status":
+		st := a.status.Peek()
+		st.Status = asString(ev["status"])
+		if model := asString(ev["model"]); model != "" {
+			st.Model = model
+		}
+		st.Active = asBool(ev["active"])
+		a.status.Set(st)
+	case "done":
+		st := a.status.Peek()
+		st.Status = "idle"
+		st.Active = false
+		st.Pending = int(asInt64(ev["pending_tasks"]))
+		a.status.Set(st)
+		a.finishAssistant()
+	case "waiting":
+		st := a.status.Peek()
+		st.Status = "waiting"
+		st.Active = false
+		st.Pending = int(asInt64(ev["pending_tasks"]))
+		a.status.Set(st)
+		a.finishAssistant()
+	case "error":
+		st := a.status.Peek()
+		st.Status = "error"
+		st.Active = false
+		a.status.Set(st)
+		a.finishAssistant()
+		a.addNote("✖ " + asString(ev["message"]))
+		a.abandonPending()
+	case "cancelled":
+		st := a.status.Peek()
+		st.Status = "cancelled"
+		st.Active = false
+		a.status.Set(st)
+		a.finishAssistant()
+		a.addNote("— 已取消 —")
+		a.abandonPending()
+	case "note":
+		a.addNote(asString(ev["text"]))
+	case "hook":
+		a.addNote("⚑ " + asString(ev["message"]))
+	case "retry":
+		a.addNote(fmt.Sprintf("↻ 请求出错（%s），%d 秒后重新请求（%d/%d）",
+			asString(ev["message"]), asInt64(ev["wait"]), asInt64(ev["attempt"]), asInt64(ev["max"])))
+	case "wake":
+		a.finishAssistant()
+		a.addNote("↻ 后台任务有了结果，继续")
+	case "waiting_tasks":
+		ids := asSlice(ev["task_ids"])
+		st := a.status.Peek()
+		st.Pending = len(ids)
+		a.status.Set(st)
+		if len(ids) > 0 {
+			a.addNote(fmt.Sprintf("↻ 等待 %d 个后台任务完成", len(ids)))
+		}
+	case "compact_start":
+		a.finishAssistant()
+		a.addNote("✻ 正在压缩会话…")
+	case "compact":
+		a.finishAssistant()
+		a.addNote(fmt.Sprintf("✻ 已压缩会话：上下文 %dk → 约 %dk",
+			asInt64(ev["before"])/1000, asInt64(ev["after"])/1000))
+	case "model":
+		if model := asString(ev["model"]); model != "" {
+			a.modelChoice.Set(model)
+			st := a.status.Peek()
+			st.Model = model
+			a.status.Set(st)
+			a.addNote("模型切换为 " + model)
+		}
+	case "effort":
+		effort := asString(ev["effort"])
+		st := a.status.Peek()
+		st.Effort = effort
+		a.status.Set(st)
+		a.effortChoice.Set(effort)
+		if effort == "" {
+			a.addNote("思考强度恢复为配置默认（" + asString(ev["resolved"]) + "）")
+		} else {
+			a.addNote("思考强度切换为 " + effort)
+		}
+	case "subagent_model":
+		model := asString(ev["model"])
+		st := a.status.Peek()
+		st.SubagentModel = model
+		a.status.Set(st)
+		a.subagentChoice.Set(model)
+		if model == "" {
+			a.addNote("子代理恢复为跟随主模型")
+		} else {
+			a.addNote("子代理模型切换为 " + model)
+		}
+	case "permission_mode":
+		mode := asString(ev["mode"])
+		st := a.status.Peek()
+		st.Mode = mode
+		a.status.Set(st)
+		a.modeChoice.Set(mode)
+		a.addNote("权限模式切换为 " + mode)
+	case "advisor":
+		a.finishAssistant()
+		a.addNote("◆ 正在咨询顾问模型 " + asString(ev["model"]) + "…")
+	case "advisor_result":
+		a.finishAssistant()
+		if advice := asString(ev["advice"]); advice != "" {
+			a.addNote("◆ " + asString(ev["summary"]) + "\n" + truncate(advice, 2000))
+		} else {
+			a.addNote("◆ " + asString(ev["summary"]))
+		}
+	case "advisor_refused":
+		a.finishAssistant()
+		a.addNote("⚑ API 拒绝了这个顾问模型，之后不带顾问继续（" + asString(ev["message"]) + "）")
+	case "subagent":
+		it := a.subagentCard(asString(ev["id"]), asString(ev["label"]))
+		st := it.Sub.Peek()
+		st.Running = true
+		st.LastCall = asString(ev["tool"]) + " " + summarizeTool(asString(ev["tool"]), ev["input"])
+		if asBool(ev["background"]) {
+			st.Background = true
+		}
+		it.Sub.Set(st)
+	case "subagent_status":
+		it := a.subagentCard(asString(ev["id"]), asString(ev["label"]))
+		a.fillSubagent(it, ev)
+	case "reset":
+		a.resetTranscript()
+	}
+}
+
+func (a *app) ensureAssistant() {
+	if a.assistant != nil {
+		return
+	}
+	a.nextItem++
+	it := newChatItem("assistant")
+	it.ID = fmt.Sprintf("i%d", a.nextItem)
+	a.assistant = it
+	a.appendItem(it)
+}
+
+func (a *app) finishAssistant() {
+	if a.assistant != nil {
+		a.assistant.Done.Set(true)
+		a.assistant = nil
+		a.replyText.Reset()
+	}
+}
+
+func (a *app) appendItem(it *chatItem) {
+	if it.ID == "" {
+		a.nextItem++
+		it.ID = fmt.Sprintf("i%d", a.nextItem)
+	}
+	a.items.Update(func(items []*chatItem) []*chatItem {
+		if it.Kind == "tool" {
+			fileChange := (it.ToolName == "edit" || it.ToolName == "write") && it.FilePath != ""
+			if fileChange {
+				// File changes stay visible in the transcript instead of being
+				// hidden inside a collapsed run of unrelated tool calls.
+				it.Open.Set(true)
+			}
+			var previous *chatItem
+			if len(items) > 0 {
+				previous = items[len(items)-1]
+			}
+			previousIsFileChange := previous != nil && previous.FilePath != "" && (previous.ToolName == "edit" || previous.ToolName == "write")
+			if previous != nil && previous.Kind == "tool" && !fileChange && !previousIsFileChange {
+				it.Activity = previous.Activity
+				it.Grouped = true
+				it.Activity.Update(func(tools []*chatItem) []*chatItem { return append(tools, it) })
+			} else {
+				it.Activity = ui.NewSignalFunc([]*chatItem{it}, nil)
+				it.ActivityOpen = ui.NewSignal(fileChange)
+			}
+		}
+		return append(items, it)
+	})
+}
+
+func (a *app) addNote(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	it := newChatItem("note")
+	it.Note = text
+	a.appendItem(it)
+}
+
+func (a *app) resetTranscript() {
+	a.review.Set(nil)
+	a.gallery.Set(nil)
+	a.snippet.Set(nil)
+	a.replyText.Reset()
+	a.items.Set(nil)
+	a.nextItem = 0
+	a.assistant = nil
+	a.toolByID = map[string]*chatItem{}
+	a.toolQueue = map[string][]*chatItem{}
+	a.subagentByID = map[string]*chatItem{}
+}
+
+func (a *app) onToolCall(ev map[string]any) {
+	a.finishAssistant()
+	name := asString(ev["name"])
+	input := ev["input"]
+	id := asString(ev["id"])
+	if name == "ask_user_question" {
+		m := asMap(input)
+		question := asString(m["question"])
+		if question != "" {
+			it := newChatItem("question")
+			it.Question = question
+			it.Options = questionOptions(m["options"])
+			it.CallID = id
+			a.appendItem(it)
+			a.registerTool(id, name, it)
+			return
+		}
+	}
+	it := newChatItem("tool")
+	it.ToolName = name
+	it.ToolInput = prettyJSON(input)
+	it.Summary = summarizeTool(name, input)
+	it.FilePath = reviewPath(a.workspace.Peek(), name, asMap(input))
+	it.CallID = id
+	a.appendItem(it)
+	a.registerTool(id, name, it)
+}
+
+func (a *app) registerTool(id, name string, it *chatItem) {
+	if id != "" {
+		a.toolByID[id] = it
+		return
+	}
+	a.toolQueue[name] = append(a.toolQueue[name], it)
+}
+
+func (a *app) takeTool(id, name string) *chatItem {
+	if id != "" {
+		it := a.toolByID[id]
+		delete(a.toolByID, id)
+		return it
+	}
+	queue := a.toolQueue[name]
+	if len(queue) == 0 {
+		return nil
+	}
+	it := queue[0]
+	a.toolQueue[name] = queue[1:]
+	return it
+}
+
+func (a *app) onToolResult(ev map[string]any) {
+	it := a.takeTool(asString(ev["id"]), asString(ev["name"]))
+	if it == nil {
+		a.addNote(formatToolContent(ev["content"]))
+		return
+	}
+	it.Result.Set(formatToolContent(ev["content"]))
+	if it.Kind == "question" && it.QID == 0 {
+		// History carries a tool result, but no live question to answer.
+		it.QState.Set(questionState{Done: true, Status: "recorded", Answer: it.Result.Peek()})
+	}
+	if attachments := toolAttachments(ev["images"]); len(attachments) != 0 {
+		it.Attachments.Set(attachments)
+	}
+	if asBool(ev["is_error"]) {
+		it.ToolState.Set("error")
+	} else {
+		it.ToolState.Set("done")
+	}
+}
+
+func (a *app) onPermissionAnswered(ev map[string]any) {
+	id := asInt64(ev["id"])
+	for _, it := range a.items.Peek() {
+		if it.Kind == "permission" && it.PermID == id {
+			it.Perm.Set(permState{Done: true, Answer: asString(ev["answer"])})
+			return
+		}
+	}
+}
+
+func (a *app) onUserQuestion(ev map[string]any) {
+	request := asMap(ev["request"])
+	question := asString(request["question"])
+	options := questionOptions(request["options"])
+	agent := asString(ev["agent"])
+	qid := asInt64(ev["id"])
+
+	if agent == "" {
+		for _, it := range a.items.Peek() {
+			if it.Kind == "question" && it.QID == 0 && it.Question == question && !it.QState.Peek().Done {
+				it.QID = qid
+				it.Options = options
+				it.QState.Set(questionState{Status: "pending"})
+				return
+			}
+		}
+	}
+	a.finishAssistant()
+	it := newChatItem("question")
+	it.QID = qid
+	it.QState.Set(questionState{Status: "pending"})
+	it.Question = question
+	it.Options = options
+	it.Agent = agent
+	a.appendItem(it)
+}
+
+func (a *app) onQuestionAnswered(ev map[string]any) {
+	id := asInt64(ev["id"])
+	for _, it := range a.items.Peek() {
+		if it.Kind == "question" && it.QID == id {
+			it.QState.Set(questionState{
+				Done:   true,
+				Status: asString(ev["status"]),
+				Answer: asString(ev["answer"]),
+			})
+			return
+		}
+	}
+}
+
+// subagentCard returns the transcript card of one subagent, making it
+// the first time the app hears of it.
+func (a *app) subagentCard(id, label string) *chatItem {
+	if id == "" {
+		id = label
+	}
+	if it, ok := a.subagentByID[id]; ok {
+		return it
+	}
+	it := newChatItem("subagent")
+	it.SubID = id
+	st := it.Sub.Peek()
+	st.ID = id
+	st.Label = label
+	if st.Label == "" {
+		st.Label = "子代理"
+	}
+	it.Sub.Set(st)
+	a.subagentByID[id] = it
+	a.appendItem(it)
+	return it
+}
+
+// fillSubagent writes a subagent_status event or a poll's snapshot into
+// its card.
+func (a *app) fillSubagent(it *chatItem, ev map[string]any) {
+	st := it.Sub.Peek()
+	if status := asString(ev["status"]); status != "" {
+		st.Status = status
+		st.Running = status == "running"
+	}
+	if model := asString(ev["model"]); model != "" {
+		st.Model = model
+	}
+	if agentType := asString(ev["agent_type"]); agentType != "" {
+		st.AgentType = agentType
+	}
+	if label := asString(ev["label"]); label != "" {
+		st.Label = label
+	}
+	if desc := asString(ev["description"]); desc != "" {
+		st.Description = desc
+	}
+	st.ToolCalls = int(asInt64(ev["tool_calls"]))
+	if call, ok := ev["last_call"].(string); ok {
+		st.LastCall = call
+	}
+	st.Seconds = asInt64(ev["seconds"])
+	st.Background = asBool(ev["background"])
+	it.Sub.Set(st)
+}
+
+func (a *app) applySubagent(snap SubagentSnapshot) {
+	ev := map[string]any{
+		"id":          snap.ID,
+		"label":       snap.Label,
+		"agent_type":  snap.AgentType,
+		"description": snap.Description,
+		"model":       snap.Model,
+		"status":      snap.Status,
+		"tool_calls":  snap.ToolCalls,
+		"seconds":     snap.Seconds,
+		"background":  snap.Background,
+	}
+	if snap.LastCall != nil {
+		ev["last_call"] = *snap.LastCall
+	}
+	it := a.subagentCard(snap.ID, snap.Label)
+	a.fillSubagent(it, ev)
+}
+
+func (a *app) abandonPending() {
+	clear(a.toolQueue)
+	clear(a.toolByID)
+	for _, it := range a.items.Peek() {
+		switch it.Kind {
+		case "tool":
+			if it.ToolState.Peek() == "pending" {
+				it.ToolState.Set("cancelled")
+			}
+		case "permission":
+			if !it.Perm.Peek().Done {
+				it.Perm.Set(permState{Done: true, Answer: "dropped"})
+			}
+		case "question":
+			if !it.QState.Peek().Done {
+				it.QState.Set(questionState{Done: true, Status: "cancelled"})
+			}
+		case "subagent":
+			st := it.Sub.Peek()
+			if st.Running {
+				st.Running = false
+				if st.Status == "" || st.Status == "running" {
+					st.Status = "stopped"
+				}
+				it.Sub.Set(st)
+			}
+		}
+	}
+}
+
+func questionOptions(v any) []questionOption {
+	var out []questionOption
+	for _, raw := range asSlice(v) {
+		m := asMap(raw)
+		if m == nil {
+			continue
+		}
+		out = append(out, questionOption{
+			Label:       asString(m["label"]),
+			Description: asString(m["description"]),
+		})
+	}
+	return out
+}
+
+func stringsFrom(values []any) []string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		out = append(out, asString(v))
+	}
+	return out
+}
+
+// The largest image the API takes, in bytes before base64 makes it 5 MB,
+// as the CLI's clipboard limits them.
+const maxImageBytes = 3_932_160
+
+// pasteImage attaches the clipboard's image to the draft, as the CLI's
+// Ctrl+V does: the image stands in for itself as `[Image #n]`, numbered
+// after the images this conversation already holds, put at the caret, and
+// goes with the message that still carries the placeholder. It reports
+// whether the clipboard held an image, or one too large for the API.
+func (a *app) pasteImage() bool {
+	img, ok := clipboardImage()
+	if !ok {
+		return false
+	}
+	if len(img.data) > maxImageBytes {
+		a.toast(fmt.Sprintf("剪贴板里的图片超过 %.1f MB 的限制", float64(maxImageBytes)/1024/1024))
+		return true
+	}
+	a.imgSeq++
+	a.imgData[a.imgSeq] = img
+	placeholder := imagePlaceholder(a.imgSeq)
+	if a.composerEl != nil && a.composerEl.Valid() {
+		start, end := a.composerEl.TextSelection()
+		a.composerEl.ReplaceText(start, end, placeholder)
+	} else {
+		a.draft.Update(func(s string) string { return s + placeholder })
+	}
+	return true
+}
+
+// clipboardImage reads the clipboard's image, as PNG first and then JPEG,
+// the two types the API takes from it.
+func clipboardImage() (pastedImage, bool) {
+	for _, f := range []transfer.Format{transfer.PNG, "image/jpeg"} {
+		data, err := mygo.Clipboard.Read(f)
+		if err != nil {
+			continue
+		}
+		b, err := data.Read(f)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		mediaType := "image/png"
+		if f != transfer.PNG {
+			mediaType = "image/jpeg"
+		}
+		return pastedImage{mediaType: mediaType, data: b}, true
+	}
+	return pastedImage{}, false
+}
+
+// takeImages collects the pasted images the text still carries a
+// `[Image #n]` placeholder for, as the CLI's submit does.
+func (a *app) takeImages(text string) []apiImage {
+	var out []apiImage
+	for n := 1; n <= a.imgSeq; n++ {
+		img, ok := a.imgData[n]
+		if !ok || !strings.Contains(text, imagePlaceholder(n)) {
+			continue
+		}
+		out = append(out, apiImage{N: n, MediaType: img.mediaType, Data: base64.StdEncoding.EncodeToString(img.data)})
+	}
+	return out
+}
+
+func imagePlaceholder(n int) string { return fmt.Sprintf("[Image #%d]", n) }
+
+func (a *app) sendBlocked() bool {
+	return a.phase.Get() != "ready" || a.busy.Get() || a.opening.Get() || a.loadingChat.Get()
+}
+
+func (a *app) sendText(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" || a.busy.Peek() || a.opening.Peek() || a.loadingChat.Peek() {
+		return
+	}
+	cl := a.client()
+	if cl == nil || a.phase.Peek() != "ready" {
+		a.toast("harness 服务尚未就绪")
+		return
+	}
+	id, nav := a.selected.Peek(), a.navigateSeq
+	original := a.draft.Peek()
+	images := a.takeImages(text)
+	model, effort, subagent := a.modelChoice.Peek(), a.effortChoice.Peek(), a.subagentChoice.Peek()
+	mode, imgSeq := a.modeChoice.Peek(), a.imgSeq
+	a.busy.Set(true)
+	a.sendError.Set("")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		var summary *TaskSummary
+		var err error
+		if id == 0 {
+			summary, err = cl.createTask(ctx, text, model, effort, subagent, images)
+		} else {
+			summary, err = cl.sendMessage(ctx, id, text, images)
+		}
+		a.post(func() {
+			if a.client() != cl {
+				return
+			}
+			a.completeSend(id, original, err)
+			if err != nil {
+				return
+			}
+			if id == 0 {
+				if imgSeq != 0 {
+					a.drafts[summary.ID] = conversationDraft{seq: imgSeq}
+				}
+				if a.selected.Peek() == 0 && a.navigateSeq == nav {
+					a.saveDraft()
+					a.drafts[summary.ID] = a.drafts[0]
+					delete(a.drafts, 0)
+					a.restoreDraft(0)
+					a.focusDraftOnMount = true
+					a.openTaskSummary(*summary)
+				}
+				if mode != "" && mode != "default" {
+					a.setTaskMode(cl, summary.ID, mode)
+				}
+			} else if a.selected.Peek() == id {
+				// Live progress comes from SSE, which may already be newer
+				// than the POST reply.
+				a.status.Update(func(st statusInfo) statusInfo {
+					st.Turns, st.SessionID = summary.Turns, summary.SessionID
+					return st
+				})
+			}
+			a.refresh()
+		})
+	}()
+}
+
+func (a *app) stopTask() {
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil {
+		a.toast("没有可停止的任务")
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := cl.cancelTask(ctx, id); err != nil {
+			a.toast(err.Error())
+		}
+	}()
+}
+
+func (a *app) resumeSession(id string) {
+	a.navigateSeq++
+	seq := a.navigateSeq
+	a.opening.Set(false)
+	if a.status.Peek().SessionID == id {
+		return
+	}
+	cl := a.client()
+	if cl == nil {
+		a.toast("harness 服务尚未就绪")
+		return
+	}
+	a.opening.Set(true)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		t, err := cl.resumeSession(ctx, id)
+		a.post(func() { a.finishNavigation(cl, seq, t, err) })
+	}()
+}
+
+func (a *app) answerPermission(it *chatItem, answer string) {
+	if it.Perm.Peek().Busy || it.Perm.Peek().Done {
+		return
+	}
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil {
+		return
+	}
+	it.Perm.Update(func(p permState) permState { p.Busy = true; return p })
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := cl.answerPermission(ctx, id, it.PermID, answer, ""); err != nil {
+			a.post(func() {
+				it.Perm.Update(func(p permState) permState { p.Busy = false; return p })
+				a.toast(err.Error())
+			})
+		}
+	}()
+}
+
+func (a *app) answerQuestion(it *chatItem, body map[string]any) {
+	if it.QState.Peek().Busy || it.QState.Peek().Done {
+		return
+	}
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil || it.QID == 0 {
+		return
+	}
+	it.QState.Update(func(q questionState) questionState { q.Busy = true; return q })
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := cl.answerQuestion(ctx, id, it.QID, body); err != nil {
+			a.post(func() {
+				it.QState.Update(func(q questionState) questionState { q.Busy = false; return q })
+				a.toast(err.Error())
+			})
+		}
+	}()
+}
+
+// chooseModel picks the model the composer shows and, when a task is
+// selected, switches that task to it.
+func (a *app) chooseModel(model string) {
+	if model == "" {
+		return
+	}
+	a.modelChoice.Set(model)
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil || a.status.Peek().Model == model {
+		return
+	}
+	before := a.status.Peek().Model
+	st := a.status.Peek()
+	st.Model = model
+	a.status.Set(st)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := cl.setModel(ctx, id, model); err != nil {
+			a.post(func() {
+				if a.client() != cl || a.selected.Peek() != id || a.modelChoice.Peek() != model {
+					return
+				}
+				a.modelChoice.Set(before)
+				a.status.Update(func(st statusInfo) statusInfo { st.Model = before; return st })
+				a.toast(err.Error())
+			})
+		}
+	}()
+}
+
+// chooseEffort picks the session's reasoning effort and, for a task
+// selected, switches it, as `/effort` does; "" follows the configuration.
+func (a *app) chooseEffort(effort string) {
+	a.effortChoice.Set(effort)
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil || a.status.Peek().Effort == effort {
+		return
+	}
+	before := a.status.Peek().Effort
+	st := a.status.Peek()
+	st.Effort = effort
+	a.status.Set(st)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := cl.setEffort(ctx, id, effort); err != nil {
+			a.post(func() {
+				if a.client() != cl || a.selected.Peek() != id || a.effortChoice.Peek() != effort {
+					return
+				}
+				a.effortChoice.Set(before)
+				a.status.Update(func(st statusInfo) statusInfo { st.Effort = before; return st })
+				a.toast(err.Error())
+			})
+		}
+	}()
+}
+
+// chooseSubagentModel picks the subagent model and, for a task selected,
+// switches it, as `/model`'s subagent tab does; "" follows the main model.
+func (a *app) chooseSubagentModel(model string) {
+	a.subagentChoice.Set(model)
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil || a.status.Peek().SubagentModel == model {
+		return
+	}
+	before := a.status.Peek().SubagentModel
+	st := a.status.Peek()
+	st.SubagentModel = model
+	a.status.Set(st)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := cl.setSubagentModel(ctx, id, model); err != nil {
+			a.post(func() {
+				if a.client() != cl || a.selected.Peek() != id || a.subagentChoice.Peek() != model {
+					return
+				}
+				a.subagentChoice.Set(before)
+				a.status.Update(func(st statusInfo) statusInfo { st.SubagentModel = before; return st })
+				a.toast(err.Error())
+			})
+		}
+	}()
+}
+
+// chooseMode picks the permission mode and switches the selected task.
+func (a *app) chooseMode(mode string) {
+	if mode == "" {
+		return
+	}
+	a.modeChoice.Set(mode)
+	id := a.selected.Peek()
+	cl := a.client()
+	if id != 0 && cl != nil && a.status.Peek().Mode != mode {
+		a.setTaskMode(cl, id, mode)
+	}
+}
+
+func (a *app) setTaskMode(cl *client, id int64, mode string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		summary, err := cl.setMode(ctx, id, mode)
+		a.post(func() {
+			if a.client() != cl || a.selected.Peek() != id {
+				return
+			}
+			if err != nil {
+				a.modeChoice.Set(a.status.Peek().Mode)
+				a.toast(err.Error())
+				return
+			}
+			a.status.Update(func(st statusInfo) statusInfo { st.Mode = summary.PermissionMode; return st })
+		})
+	}()
+}
+
+// askDeleteSelected deletes the selected task through the confirmation.
+func (a *app) askDeleteSelected() {
+	id := a.selected.Peek()
+	if id == 0 {
+		a.toast("没有选中的任务")
+		return
+	}
+	title := a.status.Peek().Title
+	if title == "" {
+		title = "未命名任务"
+	}
+	a.deleteID.Set(id)
+	a.deleteTitle.Set(title)
+	a.deleteAsk.Set(true)
+}
+
+// askDeleteTask opens the confirmation for one task in the sidebar.
+func (a *app) askDeleteTask(t TaskSummary) {
+	a.deleteID.Set(t.ID)
+	title := t.Title
+	if title == "" {
+		title = "未命名任务"
+	}
+	a.deleteTitle.Set(title)
+	a.deleteAsk.Set(true)
+}
+
+// deleteTask confirms and removes the task the dialog names.
+func (a *app) deleteTask() {
+	a.deleteAsk.Set(false)
+	id := a.deleteID.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil {
+		return
+	}
+	if a.selected.Peek() == id {
+		a.newConversation()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := cl.deleteTask(ctx, id); err != nil {
+			a.post(func() { a.toast(err.Error()) })
+			return
+		}
+		a.post(a.refresh)
+	}()
+}
+
+// askDeleteSession opens the confirmation for one saved session.
+func (a *app) askDeleteSession(x SessionSummary) {
+	title := x.Title
+	if title == "" {
+		title = "未命名会话"
+	}
+	a.sessionID.Set(x.ID)
+	a.sessionTitle.Set(title)
+	a.sessionAsk.Set(true)
+}
+
+// askDeleteHeldSession opens the confirmation for a session an open task
+// holds. The server only removes a session through its task — "delete
+// that task instead" — so the task goes, its saved conversation with it.
+func (a *app) askDeleteHeldSession(x SessionSummary) {
+	if x.Task == nil {
+		a.askDeleteSession(x)
+		return
+	}
+	id := *x.Task
+	title := ""
+	for _, t := range a.tasks.Peek() {
+		if t.ID == id {
+			title = t.Title
+			break
+		}
+	}
+	if title == "" {
+		title = x.Title
+	}
+	if title == "" {
+		title = "未命名任务"
+	}
+	a.deleteID.Set(id)
+	a.deleteTitle.Set(title)
+	a.deleteAsk.Set(true)
+}
+
+// deleteSession removes the saved session the dialog names. A session an
+// open task still holds cannot be deleted; the server says so.
+func (a *app) deleteSession() {
+	a.sessionAsk.Set(false)
+	id := a.sessionID.Peek()
+	cl := a.client()
+	if id == "" || cl == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := cl.deleteSession(ctx, id); err != nil {
+			a.post(func() { a.toast(err.Error()) })
+			return
+		}
+		a.post(a.refresh)
+	}()
+}
+
+// openRewind fetches the checkpoints a conversation can go back to.
+func (a *app) openRewind() {
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil {
+		a.toast("先选择一个任务")
+		return
+	}
+	a.checkpoints.Set(nil)
+	a.rewindAsk.Set(true)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cps, err := cl.listCheckpoints(ctx, id)
+		a.post(func() {
+			if a.client() != cl || a.selected.Peek() != id || !a.rewindAsk.Peek() {
+				return
+			}
+			if err != nil {
+				a.rewindAsk.Set(false)
+				a.toast(err.Error())
+				return
+			}
+			a.checkpoints.Set(cps)
+		})
+	}()
+}
+
+// rewindTo goes back to before a checkpoint's prompt, its files with
+// code and the conversation with conversation.
+func (a *app) rewindTo(cp Checkpoint, code, conversation bool) {
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || cl == nil {
+		return
+	}
+	a.rewindAsk.Set(false)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := cl.rewind(ctx, id, cp.Message, code, conversation); err != nil {
+			a.post(func() { a.toast(err.Error()) })
+			return
+		}
+		a.post(func() {
+			a.addNote("↺ 已回退到这条消息之前")
+			a.refresh()
+		})
+	}()
+}
+
+// stopSubagent stops one background subagent.
+func (a *app) stopSubagent(subID string) {
+	id := a.selected.Peek()
+	cl := a.client()
+	if id == 0 || subID == "" || cl == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := cl.stopSubagent(ctx, id, subID); err != nil {
+			a.post(func() { a.toast(err.Error()) })
+		}
+	}()
+}
+
+// attachFiles lets the user pick files to reference with @path in the
+// message, which the harness expands server-side.
+func (a *app) attachFiles() {
+	editor := a.draftEditor.Peek()
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      a.win,
+			Title:       "选择要引用的文件",
+			ButtonLabel: "引用",
+			Multiple:    true,
+		})
+		if err != nil {
+			a.toast(err.Error())
+			return
+		}
+		if len(paths) == 0 {
+			return
+		}
+		a.post(func() {
+			if a.draftEditor.Peek() != editor {
+				return
+			}
+			text := a.draft.Peek()
+			if text != "" && !strings.HasSuffix(text, "\n") {
+				text += "\n"
+			}
+			for _, path := range paths {
+				text += "@" + mentionPath(path) + "\n"
+			}
+			a.draft.Set(text)
+			a.focusComposer()
+		})
+	}()
+}
+
+// copyText puts text on the system clipboard.
+func (a *app) copyText(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	go func() {
+		if err := mygo.Clipboard.Write(transfer.TextData(text)); err != nil {
+			a.toast(err.Error())
+			return
+		}
+		a.toast("已复制")
+	}()
+}
+
+// taskActive reports whether a task is still doing something — running
+// or waiting for an answer — rather than finished. The sidebar keeps the
+// two apart: active tasks list under 任务, and finished conversations
+// under 历史会话 through their saved session, so one conversation never
+// appears in both places at once.
+func taskActive(t TaskSummary) bool {
+	return t.Status == "running" || t.Status == "waiting"
+}
+
+// filteredTasks is the sidebar's 任务 list: the tasks still running or
+// waiting, newest first, narrowed by the search. Finished tasks are not
+// here — their conversations are in 历史会话 instead — except one whose
+// conversation was never saved at all (cancelled mid its first round,
+// before the first save), which would be invisible in both lists; it
+// stays here until a turn saves a session or the task goes away.
+func (a *app) filteredTasks() []TaskSummary {
+	q := strings.ToLower(strings.TrimSpace(a.query.Get()))
+	saved := map[int64]bool{}
+	for _, x := range a.sessions.Get() {
+		if x.Task != nil {
+			saved[*x.Task] = true
+		}
+	}
+	var out []TaskSummary
+	for _, t := range a.tasks.Get() {
+		if !taskActive(t) && saved[t.ID] {
+			continue
+		}
+		if q != "" &&
+			!strings.Contains(strings.ToLower(t.Title), q) &&
+			!strings.Contains(strings.ToLower(t.Agent), q) &&
+			!strings.Contains(strings.ToLower(t.Model), q) {
+			continue
+		}
+		out = append(out, t)
+	}
+	slices.SortStableFunc(out, func(a, b TaskSummary) int {
+		return cmp.Compare(b.Created, a.Created)
+	})
+	return out
+}
+
+// filteredSessions is the sidebar's 历史会话 list: the saved
+// conversations, most recently updated first, narrowed by the search.
+// A session a running task holds is that task's and lists under 任务;
+// the ones finished tasks hold — and the ones no task holds — are
+// history, as the CLI's /resume lists them.
+func (a *app) filteredSessions() []SessionSummary {
+	return a.historySessions(strings.ToLower(strings.TrimSpace(a.query.Get())))
+}
+
+func (a *app) historySessions(q string) []SessionSummary {
+	running := map[int64]bool{}
+	for _, t := range a.tasks.Get() {
+		if taskActive(t) {
+			running[t.ID] = true
+		}
+	}
+	var out []SessionSummary
+	for _, x := range a.sessions.Get() {
+		if x.Task != nil && running[*x.Task] {
+			continue
+		}
+		if q != "" &&
+			!strings.Contains(strings.ToLower(x.Title), q) &&
+			!strings.Contains(strings.ToLower(x.Model), q) {
+			continue
+		}
+		out = append(out, x)
+	}
+	slices.SortStableFunc(out, func(a, b SessionSummary) int {
+		return cmp.Compare(b.Updated, a.Updated)
+	})
+	return out
+}
