@@ -123,6 +123,7 @@ async fn main() -> Result<ExitCode> {
         return Ok(setup::check_plugins(&settings, &plugin_dirs).await);
     }
     tools::bash::hide_env(settings.credential_vars());
+    tools::deepseek::configure(settings.deepseek.as_ref());
     tools::snapshot::start(settings.shell.snapshot.unwrap_or(true));
     tools::code::set_enabled(settings.code_mode.unwrap_or(true));
     let (chrome_flag, args) = chrome::parse_flag(args);

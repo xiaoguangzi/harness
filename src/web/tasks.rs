@@ -15,7 +15,7 @@ use tokio::task::AbortHandle;
 use crate::agent::{Agent, Inbox, Observer};
 use crate::extensions::hooks::{Event, Hooks};
 use crate::extensions::skills::Skill;
-use crate::llm::Client;
+use crate::llm::{Client, Effort};
 use crate::security::permissions::{Answer, Asker, Request};
 use crate::session::{self, Recorder, Store};
 use crate::subagent::{AgentDef, Forks, Subagents};
@@ -69,6 +69,11 @@ pub enum Work {
 struct Meta {
     status: Status,
     model: String,
+    /// The session effort override the UI set, as `/effort` does; `None`
+    /// follows the configuration.
+    effort: Option<String>,
+    /// The subagent model the task's client resolves to, as `/model` shows.
+    subagent_model: Option<String>,
     turns: usize,
     handle: Option<AbortHandle>,
 }
@@ -264,7 +269,14 @@ impl Task {
             agent.file_history().set_dir(crate::session::checkpoint::session_dir(&rec.meta().id));
         }
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let meta = Meta { status: Status::Idle, model: agent.model().to_string(), turns: 0, handle: None };
+        let meta = Meta {
+            status: Status::Idle,
+            model: agent.model().to_string(),
+            effort: agent.client().effort_override().map(|e| e.as_str().to_string()),
+            subagent_model: agent.client().subagent_model().map(str::to_string),
+            turns: 0,
+            handle: None,
+        };
         Arc::new_cyclic(|task: &Weak<Task>| {
             let events = task.clone();
             agent.subagents().set_reporter(Arc::new(move |event: &Value| {
@@ -397,6 +409,8 @@ impl Task {
             "title": self.title,
             "agent": self.def.as_ref().map_or("main", |d| d.name.as_str()),
             "model": meta.model,
+            "effort": meta.effort,
+            "subagent_model": meta.subagent_model,
             "status": meta.status.as_str(),
             "turns": meta.turns,
             "created": self.created,
@@ -417,9 +431,38 @@ impl Task {
     /// Moves `agent` (this task's, locked) to `client`.
     pub fn set_client(&self, agent: &mut Agent, client: Client) {
         let model = client.spec().to_string();
+        let effort = client.effort_override().map(|e| e.as_str().to_string());
+        let subagent_model = client.subagent_model().map(str::to_string);
         agent.set_client(client);
         self.push(json!({"type": "model", "model": model}));
-        self.meta.lock().unwrap().model = model;
+        let mut meta = self.meta.lock().unwrap();
+        meta.model = model;
+        meta.effort = effort;
+        meta.subagent_model = subagent_model;
+    }
+
+    /// Overrides the task's effort, or restores the configured one with
+    /// `None`, as the CLI's `/effort` does. Kept across model switches.
+    pub fn set_effort(&self, agent: &mut Agent, effort: Option<Effort>) {
+        let mut client = agent.client().clone();
+        client.set_effort(effort);
+        let shown = effort.map(|e| e.as_str().to_string());
+        let resolved = client.effort().as_str().to_string();
+        agent.set_client(client);
+        self.meta.lock().unwrap().effort = shown.clone();
+        self.push(json!({"type": "effort", "effort": shown, "resolved": resolved}));
+    }
+
+    /// Chooses the subagent model for this task, or follows the main model
+    /// with `None`, as the CLI's `/model` subagent tab does.
+    pub fn set_subagent_model(&self, agent: &mut Agent, model: Option<&str>) -> Result<(), String> {
+        let mut client = agent.client().clone();
+        client.set_subagent_model(model).map_err(|e| format!("{e:#}"))?;
+        let resolved = client.subagent_model().map(str::to_string);
+        agent.set_client(client);
+        self.meta.lock().unwrap().subagent_model = resolved.clone();
+        self.push(json!({"type": "subagent_model", "model": resolved}));
+        Ok(())
     }
 
     /// Appends an event and broadcasts it with its sequence number.

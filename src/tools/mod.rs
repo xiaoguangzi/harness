@@ -23,6 +23,7 @@ mod wait;
 pub mod todo;
 pub mod tool_search;
 pub mod web_fetch;
+pub mod deepseek;
 mod write;
 
 pub use bash::BashTool;
@@ -190,6 +191,8 @@ impl ToolRegistry {
         registry.register(EditTool::new(files.clone()));
         registry.register(WriteTool::new(files.clone()));
         registry.register(web_fetch::WebFetchTool::new());
+        registry.register(deepseek::DeepSeekSearch);
+        registry.register(deepseek::DeepSeekFetch);
         registry.files = Some(files);
         registry
     }

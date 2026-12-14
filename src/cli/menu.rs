@@ -435,8 +435,10 @@ mod tests {
         assert!(!texts.contains(&"target/"), "{texts:?}");
         assert!(texts_of(&menu(), "@target/").iter().any(|t| t.starts_with("target/")));
 
+        // A query searches the whole project, not only the directory typed;
+        // which of the matches comes first depends on the repository.
         let found = texts_of(&menu(), "@markdown");
-        assert_eq!(found.first().map(String::as_str), Some("src/cli/markdown.rs"));
+        assert!(found.iter().any(|t| t == "src/cli/markdown.rs"), "{found:?}");
         let found = texts_of(&menu(), "@src/ma");
         assert_eq!(found.first().map(String::as_str), Some("src/main.rs"));
     }

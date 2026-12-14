@@ -59,6 +59,8 @@ const GUIDANCE: &[(&str, &str)] = &[
         "read a public web page (documentation, an issue, what an error means) as Markdown. Use it rather than \
          curl through `bash`; it does not follow a redirect to another host, and says where it goes.",
     ),
+    ("deepseek_search", "search the web with DeepSeek; returns titles, URLs, snippets and summaries. Needs a DeepSeek API key (deepseek.api_key in the settings)."),
+    ("deepseek_fetch", "fetch a web page through DeepSeek and return its extracted content. Needs a DeepSeek API key (deepseek.api_key in the settings)."),
     ("grep", "search file contents by regular expression. Use it instead of running grep or rg through `bash`."),
     ("glob", "find files by name or path pattern. Use it instead of running find or ls -R through `bash`."),
     (

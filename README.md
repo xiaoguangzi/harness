@@ -84,6 +84,7 @@ All configuration lives in one file, `~/.harness/settings.json` (or `--settings 
 | `git_status` | `false` leaves out the [git snapshot](#project-notes) a conversation starts with |
 | `code_mode` | `false` takes away the `code` tool: [code mode](#code-mode) |
 | `chrome` | `true` gives the model the `chrome_*` tools: [Chrome](#chrome) |
+| `deepseek` | `api_key` for the `deepseek_search` and `deepseek_fetch` tools: [web pages](#web-pages) |
 | `mcpServers` | [MCP servers](#mcp-servers) |
 | `sandbox` | the [sandbox](#sandbox) |
 | `permissions` | which tool calls ask first, or are refused: [permissions](#permissions) |
@@ -102,6 +103,7 @@ Every key is optional, and unknown keys are an error. Nothing is read from the p
 - Assistant text is rendered as Markdown as it streams (code blocks, lists, tables, links); a tool call's summary line shows what it is about (the `bash` command, the file path, the `grep` pattern). Model switching and deletion sit under the `⋯` menu of the task header.
 - **工具 (Tools)**: every registered tool (built-in, skill, MCP, `agent`) with its description and schema; fill in JSON input and call it directly.
 - **模型配置 (Models)**: the active providers and models, and a form or raw-JSON editor for the settings file. A save is validated with the environment first; the model setup then applies without a restart, and idle tasks move to it (`mcpServers`, `sandbox` and `hooks` changes apply on the next start).
+- **插件 (Plugins)**: browse and manage plugins as the desktop app does — the installed ones (enable/disable, configure, uninstall), the marketplaces (add/remove), and a discover list that installs a plugin through a preview of what it adds and a form for the settings its `userConfig` asks. Changes are written to the settings file and apply after the server restarts. A page address like `/plugins` opens this page directly.
 - **Agents / Skills / MCP**: what was discovered and which MCP servers connected.
 
 The server starts even without a usable provider, so the first model can be configured in the browser. The API can run commands, so it is guarded: every API request needs a token, even on a loopback address (other users of the machine can reach that too), and the startup line prints a URL that carries it (`http://HOST:PORT/#token=...`; the browser remembers it for later tabs); on a loopback address, requests must also use a loopback host name (no DNS rebinding); and state-changing requests need an `X-Harness` header (no cross-site requests). The settings file the UI saves is readable by its owner only.
@@ -111,14 +113,31 @@ The server starts even without a usable provider, so the first model can be conf
 | `GET /api/info` | active providers, the settings file, agents, skills, MCP status |
 | `POST /api/config` `{text}` | validate, save and apply the settings file |
 | `GET /api/tools`, `POST /api/tools/{name}` `{input}` | list / call tools |
-| `GET/POST /api/tasks` `{prompt, agent?, model?, title?}` | list / create tasks |
-| `POST /api/tasks/{id}/messages` `{prompt}`, `/model` `{model}`, `/cancel`; `DELETE /api/tasks/{id}` | drive a task |
+| `GET/POST /api/tasks` `{prompt, agent?, model?, effort?, subagent_model?, title?}` | list / create tasks |
+| `POST /api/tasks/{id}/messages` `{prompt}`, `/model` `{model}`, `/effort` `{effort}`, `/subagent-model` `{model}`, `/cancel`; `DELETE /api/tasks/{id}` | drive a task; `/effort` and `/subagent-model` set the session's effort and subagent model like the CLI's `/model` does (`null` restores the configuration); deleting it also deletes its saved conversation |
 | `GET /api/tasks/{id}/subagents`, `POST /api/tasks/{id}/subagents/{agent_id}/stop` | list / stop the task's subagents |
 | `POST /api/tasks/{id}/permissions/{question}` `{answer, message?}`, `/mode` `{mode}` | answer a `permission` event (`allow`, `always`, `deny`), or set the task's [permission mode](#permissions) |
 | `POST /api/tasks/{id}/questions/{question}` `{status, index?, text?}` | answer a `user_question` event: `selected` with a zero-based index, `custom` with text, or `cancelled`; completion emits `user_question_answered` with `status` (`selected`, `custom`, `cancelled`, or `dropped` when the call went away) and `answer` |
 | `GET /api/tasks/{id}/events` | server-sent events: the task's log replayed, then live (resumes via `Last-Event-ID`); a `reset` event means what came before no longer shows (after a rewind) |
 | `GET /api/tasks/{id}/checkpoints`, `POST /api/tasks/{id}/rewind` `{message, code, conversation}` | the prompts a task can go back to before, and going back |
-| `GET /api/sessions`, `POST /api/sessions/{id}/resume` | this directory's saved conversations, and going on with one in a task |
+| `GET /api/sessions`, `POST /api/sessions/{id}/resume`, `DELETE /api/sessions/{id}` | this directory's saved conversations — the same set the CLI's `/resume` lists — going on with one in a task, and deleting one |
+| `GET /api/plugins`, `GET /api/plugins/details?id=…`, `GET /api/plugins/marketplaces`, `GET /api/plugins/available` | the installed plugins in detail (what each adds or why it failed, its settings with whether they are answered — a sensitive answer's value never leaves), one plugin's detail fetched from its marketplace, the marketplaces, and what each marketplace offers |
+| `POST /api/plugins/install` `{id, options?, secrets?}`, `/uninstall` `{id, keep_data?}`, `/enable` and `/disable` `{id, enabled}`, `/configure` `{id, options?, secrets?}`, `/update`; `POST /api/plugins/marketplaces/add` `{source, auto_update?}`, `/remove` `{name}` | what `harness plugin …` does, for the desktop app and the browser console: `options` and `secrets` answer a plugin's `userConfig` instead of the CLI asking, and the sensitive answers go to `~/.harness/plugins/secrets.json`; the changes apply at the next start or after the server restarts |
+
+## Desktop app
+
+`desktop/` is a native desktop client for the web API, written in Go with [MyGo](https://github.com/egoist/mygo): MyGo draws the interface, so there is no webview and no JavaScript frontend. It starts `harness --web` for a workspace (or attaches with `--server`), lists tasks and saved sessions in a sidebar, streams a task's transcript with Markdown, collapsible tool cards, permission buttons and `ask_user_question` forms, and starts, continues and stops tasks from a composer. A folder picker switches workspace, and the app keeps a single instance with a native menu.
+
+Everything the terminal and the browser console do, the app does itself: the composer picks the **model**, the **effort** and the **subagent model** (like the CLI's `/model`), `/` opens the command menu — commands, skills, `/model <model>` and `/effort <level>` — and `@` completes project files from the git index, both matching the CLI's menu. **Ctrl+V** pastes the clipboard's image into the draft, as the REPL's does: the image stands in as `[Image #n]` and goes with the message while the placeholder is still in it. **文件 → 设置…** (⌘,) edits the settings file in the app: providers and models, MCP servers (from fields or pasted JSON), a plugin browser — installed plugins with enable/disable, configure and uninstall, the marketplaces, and a discover list that installs a plugin through a preview of what it adds and a form for the settings its `userConfig` asks — plus the skills, agents and tools the server reports.
+
+```sh
+cargo build --release          # the app finds this binary under target/
+cd desktop
+go run .                       # workspace: the repository around desktop/
+go tool mygo build -skip-dmg   # build/Harness.app
+```
+
+See [desktop/README.md](desktop/README.md) for flags, attaching to a running server and packaging.
 
 ## LLM gateways
 
@@ -350,6 +369,8 @@ One `read` returns at most 2000 lines and about 256 kB, and says at which line t
 - It fetches public addresses only: not `localhost`, names without a dot, `.local` names or loopback, private, link-local and shared (100.64/10) addresses, nor a public name that resolves to one, checked before each request and each redirect. That keeps the model from reaching the web UI or another service on your machine or network through it, with two limits: the connection looks the name up again, so a name that changes its answer in between gets through, and behind a proxy that resolves names itself (a TUN proxy's fake-IP DNS, which answers 198.18.x.x for every name) the real address is not seen here.
 - It changes no file, but a URL can carry data out, so it is not a read-only tool: in `default` mode it asks, read-only subagents do not get it, and plan mode asks for it too (it is research) rather than refuse it. Rules name domains, as in Claude Code: `WebFetch(domain:docs.rs)`, `WebFetch(domain:*.github.com)`; allowing it for the session suggests the page's domain.
 - With the [sandbox](#sandbox) on and `network` off, it refuses to fetch, as commands could not either.
+
+`deepseek_search` and `deepseek_fetch` use DeepSeek's native Search & Fetch API instead: search returns structured results, and fetch returns DeepSeek's extracted page content. Both are shared built-ins in the CLI and desktop tool registry; they do not replace `web_fetch`. Their key is its own setting, apart from the model's providers: `"deepseek": { "api_key": "…" }` in the settings file — the desktop app edits it under 设置 → DeepSeek — which may hold a `${VAR}` reference, or `DEEPSEEK_API_KEY` in the environment, the settings winning. In particular, do not put the secret in a shell command the model can see; neither way reaches it. The tools time out after 45 seconds and respect the sandbox's network setting.
 
 ## Chrome
 
@@ -774,6 +795,7 @@ A plugin's language servers (Claude Code's `.lsp.json` format) give the model an
 - `src/settings.rs` — the settings file: its location, `--settings`, parsing into each section, editing it in place
 - `src/cli/` — terminal frontend: startup and the REPL loop (`mod.rs`), one-shot mode (`one_shot.rs`), the built-in commands and what a typed line means (`parse.rs`), running a turn with the input box under it (`turn.rs`), picking, resuming (showing their end again) and saving conversations (`sessions.rs`), what commands print line by line (`print.rs`), `--output-format json` / `stream-json` (`json.rs`), `!command`, `/btw`, `/copy` and `/export` (`actions.rs`), asking about tool calls (`approve.rs`), model question panels (`question.rs`), the status line (`status_line.rs`), `/rewind` (`rewind.rs`), the keyboard panels slash commands open (`dialog.rs`), what each bare command shows in one and running commands beside a turn (`commands.rs`), the `/model` panel for models and effort (`model.rs`), the shared stdout handle that keeps the spinner and input box drawn under the output (`output.rs`), showing a turn as it runs (`terminal.rs`), how tool calls and their results are shown (`calls.rs`), retained tool results (`tool_output.rs`), the searchable expanded conversation (`transcript.rs`), the input box while a turn runs: its text, rendering and queued messages (`input.rs`), the keys read during a turn: Esc and editing the input box (`keys.rs`), a file change as a numbered diff under its call (`diff.rs`), streaming Markdown rendering (`markdown.rs`), display-width helpers (`text.rs`), the named colors and styles it paints with (`style.rs`), the menu under the prompt: commands, project file search (`menu.rs`), shared viewport and native scrollback (`screen.rs`), prompt input, menu keys, completion, history, multi-line input, Ctrl+V and Esc Esc (`repl.rs`), reading an image or copied files from the clipboard (`clipboard.rs`)
 - `src/web/` — web frontend (`--web`): axum server and JSON/SSE API (`mod.rs`), background tasks and their event logs (`tasks.rs`), the single-page UI (`index.html`, embedded in the binary)
+- `desktop/` — native desktop client in Go, drawn with MyGo: the server's lifecycle and process handling (`server.go`, `proc_*.go`), the JSON API and SSE reader (`api.go`, `stream.go`), the app state and event handling (`model.go`), the interface (`view.go`), the composer with its `/` command and `@` file completion menus (`composer.go`, `completion.go`), the model and list dialogs (`panels.go`), the settings editor (`settings.go`), and startup, menus and dialogs (`main.go`); see its [README](desktop/README.md)
 - `src/agent/` — agent loop: request → run tools → send results → repeat until `end_turn`, with the hooks around a turn and the repairs after a failed or cancelled one (`mod.rs`)
   - `calls.rs` — one response's tool calls: PreToolUse hooks, permissions, running them concurrently, PostToolUse hooks, the results in call order
   - `inbox.rs` — the inbox that hands the model what arrives meanwhile, such as background subagent reports

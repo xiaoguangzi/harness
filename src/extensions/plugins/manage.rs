@@ -50,6 +50,16 @@ pub trait Ask {
 /// not echoed if it is secret.
 pub struct TerminalAsk;
 
+/// Asks nothing: settings the answers do not cover stay as they are. A UI
+/// collects the answers itself and passes them in, so it never prompts.
+pub struct NoAsk;
+
+impl Ask for NoAsk {
+    fn ask(&mut self, _question: &str, _secret: bool) -> Option<String> {
+        None
+    }
+}
+
 impl Ask for TerminalAsk {
     fn ask(&mut self, question: &str, secret: bool) -> Option<String> {
         eprint!("{question}");
@@ -82,35 +92,48 @@ fn stty(mode: &str) -> bool {
 
 /// Runs `harness plugin <args>`; returns what to print.
 pub fn run(args: &[String], ask: &mut dyn Ask) -> Result<Vec<String>> {
-    let home = home();
-    let personal = std::env::var_os("HOME").map(|h| Path::new(&h).join(".agents/plugins/marketplace.json"));
-    let manager = Manager { home: &home, personal: personal.as_deref(), settings_file: None };
-    manager.run(args, ask)
+    Manager::new().run(args, ask)
 }
 
 /// Where the commands act: the plugins' home, Codex's personal marketplace,
 /// and the settings file (the configured one unless set, for tests).
-struct Manager<'a> {
-    home: &'a Path,
-    personal: Option<&'a Path>,
-    settings_file: Option<&'a Path>,
+pub struct Manager {
+    home: PathBuf,
+    personal: Option<PathBuf>,
+    settings_file: Option<PathBuf>,
 }
 
-impl Manager<'_> {
+impl Manager {
+    /// The manager of the real machine: the plugins' home and Codex's
+    /// personal marketplace, acting on the configured settings file.
+    pub fn new() -> Manager {
+        let home = home();
+        let personal =
+            std::env::var_os("HOME").map(|h| Path::new(&h).join(".agents/plugins/marketplace.json"));
+        Manager { home, personal, settings_file: None }
+    }
+
+    /// A manager acting on `settings_file` instead of the configured one,
+    /// for tests.
+    #[cfg(test)]
+    fn for_tests(home: PathBuf, personal: Option<PathBuf>, settings_file: PathBuf) -> Manager {
+        Manager { home, personal, settings_file: Some(settings_file) }
+    }
+
     fn run(&self, args: &[String], ask: &mut dyn Ask) -> Result<Vec<String>> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match args.as_slice() {
             [] | ["help" | "-h" | "--help"] => Ok(USAGE.lines().map(String::from).collect()),
             ["list"] => self.list(false),
             ["list", "--available"] => self.list(true),
-            ["install", id] => self.install(id, ask),
+            ["install", id] => self.install(id, (&Map::new(), &Map::new()), ask),
             ["uninstall" | "remove", id] => self.uninstall(id, false),
             ["uninstall" | "remove", id, "--keep-data"] | ["uninstall" | "remove", "--keep-data", id] => {
                 self.uninstall(id, true)
             }
             ["enable", id] => self.switch(id, true),
             ["disable", id] => self.switch(id, false),
-            ["configure", id] => self.configure(id, ask),
+            ["configure", id] => self.configure(id, (&Map::new(), &Map::new()), ask),
             ["update"] => self.update(),
             ["marketplace", "add", source] => self.add_marketplace(source, false),
             ["marketplace", "add", source, "--auto-update"] | ["marketplace", "add", "--auto-update", source] => {
@@ -123,21 +146,21 @@ impl Manager<'_> {
     }
 
     fn settings(&self) -> Result<Settings> {
-        match self.settings_file {
+        match &self.settings_file {
             None => Settings::load(),
             Some(file) => Settings::parse(&std::fs::read_to_string(file).unwrap_or_default()),
         }
     }
 
     fn edit<T>(&self, change: impl FnOnce(&mut Map<String, Value>) -> Result<T>) -> Result<T> {
-        match self.settings_file {
+        match &self.settings_file {
             None => settings::edit(change),
             Some(file) => settings::edit_file(file, change),
         }
     }
 
     fn context<'a>(&'a self, settings: &'a Settings) -> Context<'a> {
-        Context { settings, home: self.home, personal: self.personal, secrets: read_secrets(self.home) }
+        Context { settings, home: &self.home, personal: self.personal.as_deref(), secrets: read_secrets(&self.home) }
     }
 
     /// Fetches plugin `id` from its marketplace and loads it, to see what
@@ -146,7 +169,7 @@ impl Manager<'_> {
         let (name, market) = split_id(id)?;
         let context = self.context(settings);
         let catalog = Catalog::open(market, &context).map_err(anyhow::Error::msg)?;
-        let (root, entry, _) = catalog.locate(name, self.home).map_err(anyhow::Error::msg)?;
+        let (root, entry, _) = catalog.locate(name, &self.home).map_err(anyhow::Error::msg)?;
         let mut loaded = Loaded::default();
         loaded.add(Some(id), &root, Some(&entry), &context).map_err(anyhow::Error::msg)?;
         Ok(loaded.plugins.list.remove(0))
@@ -198,7 +221,8 @@ impl Manager<'_> {
                 names.push(name.to_string());
             }
         }
-        if let Some(name) = self.personal.and_then(|f| read_json(f).ok()).and_then(|c| c["name"].as_str().map(String::from))
+        if let Some(name) =
+            self.personal.as_deref().and_then(|f| read_json(f).ok()).and_then(|c| c["name"].as_str().map(String::from))
             && !names.contains(&name)
         {
             names.push(name);
@@ -206,17 +230,20 @@ impl Manager<'_> {
         names
     }
 
-    fn install(&self, id: &str, ask: &mut dyn Ask) -> Result<Vec<String>> {
+    /// Installs plugin `id`: fetches it, answers the settings it asks for
+    /// from `preset` (the options and the sensitive answers a UI collected,
+    /// by key) or by asking, enables it and saves what came of it.
+    pub fn install(&self, id: &str, preset: Preset<'_>, ask: &mut dyn Ask) -> Result<Vec<String>> {
         let settings = self.settings()?;
         let plugin = self.locate(id, &settings)?;
         let mut lines = vec![describe("installed", &plugin)];
-        let (options, secrets) = ask_options(&plugin, &settings, self.home, ask);
+        let (options, secrets) = ask_options(&plugin, &settings, &self.home, preset, ask);
         self.edit(|s| {
             settings::object(s, "enabledPlugins").insert(id.to_string(), true.into());
             save_options(s, id, options);
             Ok(())
         })?;
-        write_secrets(self.home, id, secrets)?;
+        write_secrets(&self.home, id, secrets)?;
         let plugin = self.locate(id, &self.settings()?)?;
         lines.extend(plugin.warnings.iter().map(|w| format!("  ! {w}")));
         lines.extend(plugin.ignored.iter().map(|w| format!("  - not used: {w}")));
@@ -224,7 +251,7 @@ impl Manager<'_> {
         Ok(lines)
     }
 
-    fn uninstall(&self, id: &str, keep_data: bool) -> Result<Vec<String>> {
+    pub fn uninstall(&self, id: &str, keep_data: bool) -> Result<Vec<String>> {
         let (name, market) = split_id(id)?;
         let settings = self.settings()?;
         if !settings.enabled_plugins.contains_key(id) {
@@ -237,7 +264,7 @@ impl Manager<'_> {
             }
             Ok(())
         })?;
-        write_secrets(self.home, id, Map::new())?;
+        write_secrets(&self.home, id, Map::new())?;
         let mut lines = vec![format!("uninstalled {id}")];
         let cache = self.home.join("cache").join(market).join(sanitize(name));
         if cache.is_dir() {
@@ -252,7 +279,7 @@ impl Manager<'_> {
         Ok(lines)
     }
 
-    fn switch(&self, id: &str, on: bool) -> Result<Vec<String>> {
+    pub fn switch(&self, id: &str, on: bool) -> Result<Vec<String>> {
         split_id(id)?;
         if !self.settings()?.enabled_plugins.contains_key(id) {
             bail!("{id} is not installed; install it with `harness plugin install {id}`");
@@ -264,24 +291,26 @@ impl Manager<'_> {
         Ok(vec![format!("{} {id}", if on { "enabled" } else { "disabled" })])
     }
 
-    fn configure(&self, id: &str, ask: &mut dyn Ask) -> Result<Vec<String>> {
+    /// Answers the settings plugin `id` asks for again, from `preset` or by
+    /// asking, and saves them.
+    pub fn configure(&self, id: &str, preset: Preset<'_>, ask: &mut dyn Ask) -> Result<Vec<String>> {
         let settings = self.settings()?;
         let plugin = self.locate(id, &settings)?;
         if plugin.options.is_empty() {
             return Ok(vec![format!("{id} has no settings")]);
         }
-        let (options, secrets) = ask_options(&plugin, &settings, self.home, ask);
+        let (options, secrets) = ask_options(&plugin, &settings, &self.home, preset, ask);
         self.edit(|s| {
             save_options(s, id, options);
             Ok(())
         })?;
-        write_secrets(self.home, id, secrets)?;
+        write_secrets(&self.home, id, secrets)?;
         Ok(vec![format!("saved the settings of {id}")])
     }
 
-    fn update(&self) -> Result<Vec<String>> {
+    pub fn update(&self) -> Result<Vec<String>> {
         let settings = self.settings()?;
-        let loaded = super::load_from(&settings, &[], self.home, self.personal);
+        let loaded = super::load_from(&settings, &[], &self.home, self.personal.as_deref());
         let mut lines: Vec<String> = loaded.plugins.update().into_iter().map(|r| r.unwrap_or_else(|e| e)).collect();
         if lines.is_empty() {
             lines.push("no installed plugin or marketplace is fetched from git or npm".into());
@@ -289,12 +318,12 @@ impl Manager<'_> {
         Ok(lines)
     }
 
-    fn add_marketplace(&self, spec: &str, auto_update: bool) -> Result<Vec<String>> {
+    pub fn add_marketplace(&self, spec: &str, auto_update: bool) -> Result<Vec<String>> {
         let source = parse_source(spec)?;
         let settings = self.settings()?;
         // Fetched under a name of its own first: the catalog names it.
         let staging = format!(".adding-{}", std::process::id());
-        let catalog = Catalog::read(&staging, "the marketplace", &source, self.home).map_err(anyhow::Error::msg)?;
+        let catalog = Catalog::read(&staging, "the marketplace", &source, &self.home).map_err(anyhow::Error::msg)?;
         let staged = self.home.join("marketplaces").join(&staging);
         let name = read_json(&catalog.file).ok().and_then(|c| c["name"].as_str().map(String::from)).unwrap_or_default();
         let result = (|| {
@@ -334,7 +363,7 @@ impl Manager<'_> {
         Ok(lines)
     }
 
-    fn remove_marketplace(&self, name: &str) -> Result<Vec<String>> {
+    pub fn remove_marketplace(&self, name: &str) -> Result<Vec<String>> {
         let settings = self.settings()?;
         if !settings.extra_known_marketplaces.contains_key(name) {
             bail!("no marketplace `{name}` in the settings");
@@ -353,7 +382,7 @@ impl Manager<'_> {
             Ok(())
         })?;
         for id in &installed {
-            write_secrets(self.home, id, Map::new())?;
+            write_secrets(&self.home, id, Map::new())?;
         }
         for dir in [self.home.join("marketplaces").join(name), self.home.join("cache").join(name)] {
             let _ = std::fs::remove_dir_all(dir);
@@ -375,7 +404,7 @@ impl Manager<'_> {
         for (name, repo) in OFFICIAL.iter().filter(|(n, _)| !settings.extra_known_marketplaces.contains_key(*n)) {
             lines.push(format!("{name}  github {repo} (built in)"));
         }
-        if let Some(file) = self.personal
+        if let Some(file) = self.personal.as_deref()
             && let Ok(catalog) = read_json(file)
             && let Some(name) = catalog["name"].as_str()
         {
@@ -383,6 +412,148 @@ impl Manager<'_> {
         }
         Ok(lines)
     }
+
+    /// The installed plugins in the detail a UI shows them: what each adds
+    /// or why it failed, and its settings with whether they are answered.
+    /// Fetches what the settings enable but the cache does not hold.
+    pub fn installed_json(&self) -> Result<Vec<Value>> {
+        let settings = self.settings()?;
+        let secrets = read_secrets(&self.home);
+        let mut out = Vec::new();
+        for (id, enabled) in &settings.enabled_plugins {
+            let plugin = match self.locate(id, &settings) {
+                Ok(plugin) => plugin,
+                Err(e) => Plugin::failed(id.clone(), format!("{e:#}")),
+            };
+            out.push(plugin_json(&plugin, *enabled, &settings, &secrets));
+        }
+        Ok(out)
+    }
+
+    /// One plugin's detail, fetched from its marketplace: what installing
+    /// it would add and the settings it asks for.
+    pub fn details_json(&self, id: &str) -> Result<Value> {
+        let settings = self.settings()?;
+        let plugin = self.locate(id, &settings)?;
+        let secrets = read_secrets(&self.home);
+        let enabled = settings.enabled_plugins.get(id).copied().unwrap_or(false);
+        Ok(plugin_json(&plugin, enabled, &settings, &secrets))
+    }
+
+    /// The marketplaces the harness knows, as a UI lists them.
+    pub fn marketplaces_json(&self) -> Result<Vec<Value>> {
+        let settings = self.settings()?;
+        let mut out: Vec<Value> = settings
+            .extra_known_marketplaces
+            .iter()
+            .map(|(name, market)| {
+                json!({
+                    "name": name,
+                    "source": describe_source(&market.source),
+                    "auto_update": market.auto_update,
+                    "builtin": false,
+                })
+            })
+            .collect();
+        for (name, repo) in OFFICIAL.iter().filter(|(n, _)| !settings.extra_known_marketplaces.contains_key(*n)) {
+            out.push(json!({"name": name, "source": format!("github {repo}"), "auto_update": false, "builtin": true}));
+        }
+        if let Some(file) = self.personal.as_deref()
+            && let Ok(catalog) = read_json(file)
+            && let Some(name) = catalog["name"].as_str()
+        {
+            out.push(json!({
+                "name": name,
+                "source": file.display().to_string(),
+                "auto_update": false,
+                "builtin": false,
+                "personal": true,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// What each marketplace the harness knows offers, with what is
+    /// installed from it. Fetches the git marketplaces' catalogs.
+    pub fn available_json(&self) -> Result<Vec<Value>> {
+        let settings = self.settings()?;
+        self.marketplace_names(&settings).iter().map(|name| self.available_for(name)).collect()
+    }
+
+    /// What the marketplace `name` offers, with what is installed from it;
+    /// its catalog is fetched if it comes from git, and an error is the
+    /// marketplace's own.
+    pub fn available_for(&self, name: &str) -> Result<Value> {
+        let settings = self.settings()?;
+        let context = self.context(&settings);
+        match Catalog::open(name, &context) {
+            Err(e) => Ok(json!({"name": name, "error": format!("{e:#}"), "plugins": []})),
+            Ok(catalog) => {
+                let plugins: Vec<Value> = catalog
+                    .plugins
+                    .iter()
+                    .filter_map(|entry| {
+                        let plugin = entry["name"].as_str()?;
+                        let id = format!("{plugin}@{name}");
+                        let state = settings.enabled_plugins.get(&id).copied();
+                        Some(json!({
+                            "id": id,
+                            "name": plugin,
+                            "description": entry["description"].as_str(),
+                            "version": entry["version"].as_str(),
+                            "category": entry["category"].as_str(),
+                            "installed": state.is_some(),
+                            "enabled": state,
+                        }))
+                    })
+                    .collect();
+                Ok(json!({"name": name, "plugins": plugins}))
+            }
+        }
+    }
+}
+
+/// One plugin as a UI shows it. A sensitive answer's value never leaves;
+/// only that it is set.
+fn plugin_json(plugin: &Plugin, enabled: bool, settings: &Settings, secrets: &Map<String, Value>) -> Value {
+    let saved = settings.plugin_configs.get(&plugin.id).map(|c| &c.options);
+    let secret_answers = secrets.get(&plugin.id).and_then(Value::as_object);
+    let options: Vec<Value> = plugin
+        .options
+        .iter()
+        .map(|o| {
+            let stored =
+                if o.sensitive { secret_answers.and_then(|s| s.get(&o.key)) } else { saved.and_then(|s| s.get(&o.key)) };
+            let mut value = json!({
+                "key": o.key,
+                "title": o.title,
+                "description": o.description,
+                "kind": o.kind,
+                "sensitive": o.sensitive,
+                "default": o.default,
+                "configured": stored.is_some_and(|v| !v.is_null()),
+            });
+            if !o.sensitive
+                && let Some(stored) = stored.filter(|value| !value.is_null())
+            {
+                value["value"] = stored.clone();
+            }
+            value
+        })
+        .collect();
+    json!({
+        "id": plugin.id,
+        "enabled": enabled,
+        "description": plugin.description,
+        "version": plugin.version,
+        "root": plugin.root.as_ref().map(|r| r.display().to_string()),
+        "parts": plugin.outcome.as_ref().ok(),
+        "error": plugin.outcome.as_ref().err(),
+        "warnings": plugin.warnings,
+        "ignored": plugin.ignored,
+        "unconfigured": plugin.unconfigured,
+        "options": options,
+    })
 }
 
 /// `<plugin>@<marketplace>`, split.
@@ -457,16 +628,44 @@ fn describe_source(source: &MarketplaceSource) -> String {
     }
 }
 
+/// Answers a request or the settings file already brings for a plugin's
+/// settings, by key: the options and the sensitive answers. `install` and
+/// `configure` take what it covers instead of asking.
+pub type Preset<'a> = (&'a Map<String, Value>, &'a Map<String, Value>);
+
 /// Asks for each of `plugin`'s settings, offering what is set now (or the
 /// default); returns the answers for the settings file and the sensitive
-/// ones, each as they all are now.
-fn ask_options(plugin: &Plugin, settings: &Settings, home: &Path, ask: &mut dyn Ask) -> (Map<String, Value>, Map<String, Value>) {
+/// ones, each as they all are now. An answer the preset holds is taken as
+/// it is, without asking.
+fn ask_options(plugin: &Plugin, settings: &Settings, home: &Path, preset: Preset<'_>, ask: &mut dyn Ask) -> (Map<String, Value>, Map<String, Value>) {
     let mut options = settings.plugin_configs.get(&plugin.id).map(|c| c.options.clone()).unwrap_or_default();
     let mut secrets = read_secrets(home).get(&plugin.id).and_then(Value::as_object).cloned().unwrap_or_default();
     if !plugin.options.is_empty() {
         eprintln!("{} asks for {} setting{}:", plugin.id, plugin.options.len(), if plugin.options.len() == 1 { "" } else { "s" });
     }
+    // Apply the preset first, so its answers are used even when none need
+    // to be asked for.
     for option in &plugin.options {
+        let given = if option.sensitive { preset.1 } else { preset.0 };
+        let Some(answer) = given.get(&option.key).filter(|value| !value.is_null()) else { continue };
+        let store = if option.sensitive { &mut secrets } else { &mut options };
+        let mut value = answer.clone();
+        // A browser cannot expand `~`, and the desktop app sends an absolute
+        // path already, so a path answer is expanded here and stored as it
+        // is asked: absolute.
+        if matches!(option.kind.as_str(), "directory" | "file")
+            && let Some(text) = value.as_str()
+            && text.starts_with("~/")
+        {
+            value = json!(super::expand_home(text).display().to_string());
+        }
+        store.insert(option.key.clone(), value);
+    }
+    for option in &plugin.options {
+        let given = if option.sensitive { preset.1 } else { preset.0 };
+        if given.get(&option.key).is_some_and(|value| !value.is_null()) {
+            continue;
+        }
         let store = if option.sensitive { &mut secrets } else { &mut options };
         let current = store.get(&option.key).cloned().or_else(|| option.default.clone());
         let Some(value) = ask_option(option, current.as_ref(), ask) else { break };
@@ -588,7 +787,7 @@ mod tests {
             ),
             ("fmt/commands/go.md", "Format with ${user_config.width} and ${user_config.token}\n"),
         ]);
-        let m = Manager { home: &home, personal: None, settings_file: Some(&file) };
+        let m = Manager::for_tests(home.clone(), None, file.clone());
         let none = &mut Answers(Vec::new(), Vec::new());
 
         let url = format!("file://{}", market.display());
@@ -633,6 +832,78 @@ mod tests {
         assert!(settings.plugin_configs.is_empty());
         assert!(read_secrets(&home).is_empty());
         assert!(!home.join("marketplaces/team").exists());
+    }
+
+    #[test]
+    fn installs_with_preset_answers_and_lists_in_detail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let file = tmp.path().join("settings.json");
+        std::fs::write(&file, "{}").unwrap();
+        let market = tmp.path().join("market");
+        repo(&market, &[
+            (
+                ".claude-plugin/marketplace.json",
+                r#"{"name": "team", "plugins": [{"name": "fmt", "source": "./fmt", "description": "Formats"}]}"#,
+            ),
+            (
+                "fmt/.claude-plugin/plugin.json",
+                r#"{"name": "fmt", "version": "1.0.0", "userConfig": {
+                    "width": {"type": "number", "title": "Line width", "default": 80},
+                    "token": {"type": "string", "sensitive": true},
+                    "style": {"type": "string", "required": false}}}"#,
+            ),
+            ("fmt/commands/go.md", "Go\n"),
+        ]);
+        let m = Manager::for_tests(home.clone(), None, file.clone());
+        let url = format!("file://{}", market.display());
+        run(&m, &format!("marketplace add {url}"), &mut Answers(Vec::new(), Vec::new())).unwrap();
+
+        // A UI's answers land without anyone being asked; the option the
+        // answers do not cover stays unset.
+        let options: Map<String, Value> = json!({"width": 120}).as_object().unwrap().clone();
+        let secrets: Map<String, Value> = json!({"token": "s3cret"}).as_object().unwrap().clone();
+        let lines = m.install("fmt@team", (&options, &secrets), &mut NoAsk).unwrap();
+        assert!(lines[0].starts_with("installed fmt@team"), "{lines:?}");
+        let settings = Settings::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(settings.plugin_configs["fmt@team"].options["width"], 120);
+        assert!(!settings.plugin_configs["fmt@team"].options.contains_key("style"));
+        assert_eq!(read_secrets(&home)["fmt@team"]["token"], "s3cret");
+
+        // The detail says what it adds and whether each setting is answered;
+        // a sensitive answer's value never leaves.
+        let details = m.details_json("fmt@team").unwrap();
+        assert_eq!(details["id"], "fmt@team");
+        assert_eq!(details["enabled"], true);
+        assert_eq!(details["version"], "1.0.0");
+        assert_eq!(details["parts"], json!(["1 command"]));
+        let option = |key: &str| details["options"].as_array().unwrap().iter().find(|o| o["key"] == key).unwrap().clone();
+        let token = option("token");
+        assert_eq!(token["configured"], true);
+        assert!(token.get("value").is_none());
+        assert_eq!(option("width")["value"], 120);
+        assert_eq!(option("style")["configured"], false);
+
+        // The lists: installed, the marketplaces, and what one offers.
+        let installed = m.installed_json().unwrap();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0]["id"], "fmt@team");
+        let markets = m.marketplaces_json().unwrap();
+        assert_eq!(markets[0]["name"], "team");
+        assert_eq!(markets[0]["builtin"], false);
+        let available = m.available_for("team").unwrap();
+        let fmt = available["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "fmt@team").unwrap();
+        assert_eq!(fmt["installed"], true);
+        assert_eq!(fmt["enabled"], true);
+        assert_eq!(fmt["description"], "Formats");
+
+        // A disabled plugin is listed too, with its detail.
+        run(&m, "disable fmt@team", &mut Answers(Vec::new(), Vec::new())).unwrap();
+        let installed = m.installed_json().unwrap();
+        assert_eq!(installed[0]["enabled"], false);
+        let available = m.available_for("team").unwrap();
+        let fmt = available["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "fmt@team").unwrap();
+        assert_eq!(fmt["enabled"], false);
     }
 
     #[test]

@@ -280,6 +280,30 @@ table tr:hover td { background: color-mix(in srgb, var(--code) 55%, transparent)
 .tabs2 { display: flex; gap: 6px; margin-bottom: 12px; }
 .tabs2 button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 
+/* ---------- plugins page ---------- */
+.plugin-row { display: flex; gap: 10px; align-items: center; border-top: 1px solid var(--line); padding: 9px 2px; min-width: 0; }
+.plugin-row .grow { flex: 1; min-width: 0; }
+.plugin-row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-desc { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- modal ---------- */
+.modal-back {
+  position: fixed; inset: 0; z-index: 20; background: rgba(24, 18, 12, .45);
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+  backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px);
+}
+.modal {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-lg);
+  width: min(600px, 100%); max-height: 100%; display: flex; flex-direction: column; gap: 12px;
+  padding: 18px 20px; animation: fadeUp .18s ease;
+}
+.modal .head { display: flex; align-items: center; gap: 10px; }
+.modal .head .title { font-size: 15px; font-weight: 600; }
+.modal .body { overflow: auto; min-height: 0; display: grid; gap: 10px; align-content: start; }
+.modal .foot { display: flex; justify-content: flex-end; gap: 10px; }
+.modal .opts { border-top: 1px solid var(--line); padding-top: 12px; display: grid; gap: 12px; }
+.modal .opts label { margin: 0 0 4px; }
+
 /* ---------- toast ---------- */
 #toast {
   position: fixed; right: 20px; bottom: 20px; background: var(--text); color: var(--bg);
@@ -351,6 +375,7 @@ select {
     <button data-page="tasks" class="active">任务</button>
     <button data-page="tools">工具</button>
     <button data-page="models">模型配置</button>
+    <button data-page="plugins">插件</button>
     <button data-page="env">Agents / Skills / MCP</button>
   </nav>
   <span class="cwd" id="cwd"></span>
@@ -377,6 +402,11 @@ select {
   <!-- Models -->
   <section class="page" id="page-models">
     <div class="content"><div class="scroll" id="models-view"></div></div>
+  </section>
+
+  <!-- Plugins -->
+  <section class="page" id="page-plugins">
+    <div class="content"><div class="scroll" id="plugins-view"><div class="empty">正在读取插件…</div></div></div>
   </section>
 
   <!-- Environment -->
@@ -545,7 +575,7 @@ function toolSummary(name, input) {
 }
 
 // ---------------------------------------------------------------- navigation
-const pages = { tasks: showTasksPage, tools: showToolsPage, models: showModelsPage, env: showEnvPage };
+const pages = { tasks: showTasksPage, tools: showToolsPage, models: showModelsPage, plugins: showPluginsPage, env: showEnvPage };
 document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => {
   document.querySelectorAll("nav button").forEach(x => x.classList.toggle("active", x === b));
   document.querySelectorAll(".page").forEach(p => p.classList.toggle("active", p.id === "page-" + b.dataset.page));
@@ -1234,6 +1264,361 @@ async function saveConfig() {
   } catch (e) { toast("保存失败：" + e.message, true); }
 }
 
+// ---------------------------------------------------------------- plugins
+// The plugin browser: what is installed, the marketplaces, and what they
+// offer. Every action goes through the server, which edits the settings
+// file; the changes apply at the next start or after the server restarts.
+const pluginState = {
+  list: [], markets: [], available: null, availMarket: "", search: "",
+  marketSrc: "", marketAuto: false, busy: false, err: "",
+};
+
+async function showPluginsPage() {
+  renderPlugins();
+  try {
+    const [installed, markets] = await Promise.all([api("GET", "/api/plugins"), api("GET", "/api/plugins/marketplaces")]);
+    pluginState.list = installed.plugins || [];
+    pluginState.markets = markets.marketplaces || [];
+    pluginState.err = "";
+  } catch (e) { pluginState.err = e.message; }
+  renderPlugins();
+}
+
+function renderPlugins() {
+  const s = pluginState;
+  document.getElementById("plugins-view").replaceChildren(
+    h("div", { style: "display:flex;gap:10px;align-items:center;margin-bottom:16px;flex-wrap:wrap" },
+      h("h2", { style: "margin:0;font-size:16px" }, "插件"),
+      h("span", { class: "note", style: "margin:0" }, "由 harness 服务安装和管理，改动在重启服务后生效。"),
+      h("span", { style: "flex:1" }),
+      h("button", { class: "btn", disabled: s.busy, onclick: updateAllPlugins, title: "拉取每个插件和市场位的最新版本" }, "更新全部"),
+      h("button", { class: "btn", disabled: s.busy, onclick: refreshPluginCatalog, title: "重新获取各市场提供的插件列表" }, s.available ? "刷新目录" : "获取目录")),
+    s.busy ? h("p", { class: "note" }, "正在处理…") : null,
+    s.err ? h("p", { class: "note err" }, s.err) : null,
+    pluginInstalledCard(), pluginMarketCard(), pluginDiscoverCard());
+}
+
+function pluginInstalledCard() {
+  const s = pluginState;
+  return h("div", { class: "card" }, h("h2", {}, "已安装"),
+    s.list.length ? s.list.map(pluginInstalledItem)
+      : h("p", { class: "note" }, "还没有安装插件；在「发现」里浏览，或先添加一个市场。"));
+}
+
+function pluginInstalledItem(p) {
+  return h("div", { class: "provider" },
+    h("div", { class: "head" },
+      h("span", { class: "mono", style: "font-weight:600" }, p.id),
+      p.version ? h("span", { class: "badge" }, "v" + p.version) : null,
+      p.enabled ? h("span", { class: "badge idle" }, "已启用") : h("span", { class: "badge" }, "已停用"),
+      h("span", { style: "flex:1" }),
+      h("button", { class: "btn small", onclick: () => openPluginDialog(p.id, "detail") }, "详情"),
+      ((p.options || []).length || (p.unconfigured || []).length)
+        ? h("button", { class: "btn small", onclick: () => openPluginDialog(p.id, "configure") }, "配置") : null,
+      h("button", { class: "btn small", onclick: () => setPluginEnabled(p.id, !p.enabled), disabled: pluginState.busy }, p.enabled ? "停用" : "启用"),
+      h("button", { class: "btn small danger", onclick: () => uninstallPlugin(p.id), disabled: pluginState.busy }, "卸载")),
+    p.error ? h("div", { style: "color:var(--err);margin-top:8px" }, "⚠ " + p.error)
+      : ((p.parts || []).length ? h("div", { class: "muted", style: "margin-top:8px" }, p.parts.join(" · ")) : null),
+    ...(p.warnings || []).map(w => h("div", { style: "color:var(--warn)" }, "! " + w)),
+    p.description ? h("div", { class: "muted", style: "margin-top:4px" }, p.description) : null,
+    p.root ? h("div", { class: "muted mono", style: "margin-top:4px" }, p.root) : null);
+}
+
+function pluginMarketCard() {
+  const s = pluginState;
+  return h("div", { class: "card" }, h("h2", {}, "市场"),
+    s.markets.length ? s.markets.map(pluginMarketRow)
+      : h("p", { class: "note" }, "还没有市场；官方市场（claude-plugins-official、openai-curated）已内置。"),
+    h("div", { class: "row", style: "margin-top:12px;align-items:center" },
+      h("input", { placeholder: "owner/repo、git URL、目录或 marketplace.json", value: s.marketSrc, style: "flex:1", oninput: e => s.marketSrc = e.target.value }),
+      h("label", { style: "margin:0;display:flex;gap:6px;align-items:center;flex:none;cursor:pointer" },
+        h("input", { type: "checkbox", checked: s.marketAuto, style: "width:auto", onchange: e => s.marketAuto = e.target.checked }), "自动更新"),
+      h("button", { class: "btn", onclick: addMarket, disabled: s.busy }, "添加市场")));
+}
+
+function pluginMarketRow(m) {
+  return h("div", { class: "plugin-row" },
+    h("span", { class: "mono", style: "font-weight:600" }, m.name),
+    m.builtin ? h("span", { class: "badge" }, "内置") : null,
+    m.personal ? h("span", { class: "badge" }, "个人") : null,
+    m.auto_update ? h("span", { class: "badge" }, "自动更新") : null,
+    h("span", { class: "muted name", title: m.source }, m.source),
+    m.builtin ? null : h("button", { class: "btn small danger", onclick: () => removeMarket(m.name), disabled: pluginState.busy }, "移除"));
+}
+
+function pluginDiscoverCard() {
+  const s = pluginState;
+  return h("div", { class: "card" }, h("h2", {}, "发现"),
+    h("div", { class: "row", style: "align-items:center;margin-bottom:8px" },
+      h("select", { style: "max-width:280px", disabled: !s.available || s.busy, onchange: e => { s.availMarket = e.target.value; refreshDiscoverList(); } },
+        (s.available || []).map(m => h("option", { value: m.name, selected: m.name === s.availMarket }, m.name))),
+      h("input", { placeholder: "搜索插件", value: s.search, style: "flex:1", oninput: e => { s.search = e.target.value; refreshDiscoverList(); } })),
+    h("div", { id: "plugin-discover-list" }, pluginDiscoverList()));
+}
+
+// The discover list on its own, so typing in the search box redraws only it.
+function refreshDiscoverList() {
+  const box = document.getElementById("plugin-discover-list");
+  if (box) box.replaceChildren(pluginDiscoverList());
+}
+
+function pluginDiscoverList() {
+  const s = pluginState;
+  if (!s.available) return h("p", { class: "note" }, "点「获取目录」查看各市场提供的插件（第一次要克隆市场仓库，可能较慢）。");
+  if (s.busy) return h("p", { class: "note" }, "正在获取市场目录…");
+  const market = s.available.find(m => m.name === s.availMarket);
+  if (!market) return h("p", { class: "note" }, "还没有选择市场；点「获取目录」先。");
+  if (market.error) return h("p", { class: "note err" }, "⚠ " + market.error);
+  const q = s.search.trim().toLowerCase();
+  const plugins = (market.plugins || []).filter(p => !q || (p.id + " " + p.name + " " + (p.description || "")).toLowerCase().includes(q));
+  if (!plugins.length) return h("p", { class: "note" }, "这个市场没有可显示的插件" + (q ? "，匹配「" + s.search.trim() + "」" : "") + "。");
+  return h("div", {}, plugins.map(pluginDiscoverRow));
+}
+
+function pluginDiscoverRow(p) {
+  let action;
+  if (p.enabled === true) {
+    action = [h("span", { class: "badge idle" }, "已启用"), h("button", { class: "btn small", onclick: () => openPluginDialog(p.id, "detail") }, "详情")];
+  } else if (p.installed) {
+    action = h("button", { class: "btn small", onclick: () => setPluginEnabled(p.id, true), disabled: pluginState.busy }, "启用");
+  } else {
+    action = h("button", { class: "btn small primary", onclick: () => openPluginDialog(p.id, "install"), disabled: pluginState.busy }, "安装");
+  }
+  return h("div", { class: "plugin-row" },
+    h("div", { class: "grow" },
+      h("div", { class: "name" },
+        h("span", { style: "font-weight:600" }, p.name),
+        p.category ? h("span", { class: "badge", style: "margin-left:6px" }, p.category) : null,
+        p.version ? h("span", { class: "muted mono", style: "margin-left:6px" }, "v" + p.version) : null),
+      p.description ? h("div", { class: "plugin-desc" }, p.description) : null),
+    h("div", { style: "display:flex;gap:6px;align-items:center;flex:none" }, action));
+}
+
+// Runs one plugin management call: marks the page busy, toasts the first
+// line it reports, then refreshes the installed plugins and the marketplaces.
+// Resolves to whether it ran, so callers can clean up on success only.
+function pluginRun(what, call) {
+  if (pluginState.busy) return Promise.resolve(false);
+  pluginState.busy = true;
+  pluginState.err = "";
+  renderPlugins();
+  return call().then(async out => {
+    toast(out.lines && out.lines.length ? out.lines[0] : what);
+    pluginState.busy = false;
+    await refreshPluginData();
+    renderPlugins();
+    return true;
+  }).catch(e => {
+    pluginState.busy = false;
+    pluginState.err = e.message;
+    toast(e.message, true);
+    renderPlugins();
+    return false;
+  });
+}
+
+async function refreshPluginData() {
+  try {
+    const [installed, markets] = await Promise.all([api("GET", "/api/plugins"), api("GET", "/api/plugins/marketplaces")]);
+    pluginState.list = installed.plugins || [];
+    pluginState.markets = markets.marketplaces || [];
+  } catch (e) { /* keep what is shown */ }
+}
+
+function setPluginEnabled(id, enabled) {
+  return pluginRun(enabled ? "已启用 " + id : "已停用 " + id,
+    () => api("POST", enabled ? "/api/plugins/enable" : "/api/plugins/disable", { id, enabled }));
+}
+
+function uninstallPlugin(id) {
+  if (!confirm(`卸载插件「${id}」？它的缓存和数据目录会一并删除。`)) return;
+  return pluginRun("已卸载 " + id, () => api("POST", "/api/plugins/uninstall", { id, keep_data: false }));
+}
+
+function addMarket() {
+  const source = pluginState.marketSrc.trim();
+  if (!source) {
+    pluginState.err = "请填写市场来源：owner/repo、git URL、目录或 marketplace.json";
+    renderPlugins();
+    return;
+  }
+  pluginRun("市场已添加", () => api("POST", "/api/plugins/marketplaces/add", { source, auto_update: pluginState.marketAuto }))
+    .then(ok => { if (ok) { pluginState.marketSrc = ""; pluginState.marketAuto = false; renderPlugins(); } });
+}
+
+function removeMarket(name) {
+  if (!confirm(`移除市场「${name}」？从它安装的插件都会被移除。`)) return;
+  return pluginRun("已移除市场 " + name, () => api("POST", "/api/plugins/marketplaces/remove", { name }));
+}
+
+function updateAllPlugins() {
+  return pluginRun("已更新插件", () => api("POST", "/api/plugins/update", {}));
+}
+
+// The catalog clones the marketplaces' git repositories, so it is fetched
+// on demand, not with the page.
+function refreshPluginCatalog() {
+  return pluginRun("已获取各市场提供的插件", async () => {
+    const out = await api("GET", "/api/plugins/available");
+    pluginState.available = out.marketplaces || [];
+    if (!pluginState.available.some(m => m.name === pluginState.availMarket))
+      pluginState.availMarket = pluginState.available.length ? pluginState.available[0].name : "";
+    return { lines: ["已获取各市场提供的插件"] };
+  });
+}
+
+// One plugin's dialog: its detail, and in the install and configure modes
+// the settings form its userConfig builds.
+let pluginDlg = null;
+
+function openPluginDialog(id, mode) {
+  closePluginDialog();
+  const back = h("div", { class: "modal-back" });
+  const modal = h("div", { class: "modal" });
+  back.append(modal);
+  back.addEventListener("click", e => { if (e.target === back) closePluginDialog(); });
+  document.body.append(back);
+  pluginDlg = { id, mode, back, modal, info: null, inputs: [], busy: false, err: "" };
+  pluginDlg.esc = e => { if (e.key === "Escape") closePluginDialog(); };
+  document.addEventListener("keydown", pluginDlg.esc);
+  renderPluginDialog();
+  api("GET", "/api/plugins/details?id=" + encodeURIComponent(id)).then(info => {
+    if (!pluginDlg || pluginDlg.id !== id) return;
+    pluginDlg.info = info;
+    pluginDlg.inputs = (info.options || []).map(opt => {
+      const pre = pluginPrefill(opt);
+      return { opt, value: pre.value, placeholder: pre.placeholder };
+    });
+    renderPluginDialog();
+  }).catch(e => {
+    if (!pluginDlg || pluginDlg.id !== id) return;
+    pluginDlg.err = e.message;
+    renderPluginDialog();
+  });
+}
+
+function closePluginDialog() {
+  if (!pluginDlg) return;
+  document.removeEventListener("keydown", pluginDlg.esc);
+  pluginDlg.back.remove();
+  pluginDlg = null;
+}
+
+function renderPluginDialog() {
+  const d = pluginDlg;
+  if (!d) return;
+  let title = "插件详情";
+  if (d.mode === "install") title = "安装插件";
+  else if (d.mode === "configure") title = "配置插件";
+  const body = h("div", { class: "body" });
+  if (d.err) body.append(h("p", { class: "note err", style: "margin:0" }, d.err));
+  if (!d.info) {
+    body.append(h("p", { class: "note", style: "margin:0" }, "读取插件信息…"));
+  } else {
+    const info = d.info;
+    body.append(
+      h("div", { style: "display:flex;gap:8px;align-items:center" },
+        h("span", { class: "mono", style: "font-weight:600" }, info.id),
+        info.version ? h("span", { class: "badge" }, "v" + info.version) : null),
+      info.description ? h("div", { class: "muted" }, info.description) : null,
+      info.error ? h("p", { class: "note err", style: "margin:0" }, "⚠ " + info.error)
+        : ((info.parts || []).length
+            ? h("div", {}, h("div", { class: "muted" }, "将安装"),
+                ...info.parts.map(p => h("div", { class: "muted mono", style: "font-size:12px" }, "· " + p)))
+            : null),
+      ...(info.warnings || []).map(w => h("div", { style: "color:var(--warn)" }, "! " + w)),
+      ...(info.ignored || []).map(i => h("div", { class: "muted" }, "- 不使用：" + i)),
+      (info.unconfigured || []).length ? h("p", { class: "note err", style: "margin:0" }, "还缺少这些设置：" + info.unconfigured.join(", ")) : null,
+      d.inputs.length ? h("div", { class: "opts" }, ...d.inputs.map(pluginOptionField)) : null);
+  }
+  const foot = h("div", { class: "foot" });
+  if (d.mode === "detail") {
+    if (d.info && (d.info.options || []).length)
+      foot.append(h("button", { class: "btn", onclick: () => openPluginDialog(d.id, "configure") }, "配置"));
+  } else {
+    foot.append(h("button", { class: "btn primary", disabled: d.busy || !d.info, onclick: submitPluginDialog }, d.mode === "configure" ? "保存" : "安装"));
+  }
+  d.modal.replaceChildren(
+    h("div", { class: "head" },
+      h("span", { class: "title" }, title),
+      d.busy ? h("span", { class: "muted" }, "正在处理…") : null,
+      h("span", { style: "flex:1" }),
+      h("button", { class: "btn small", onclick: closePluginDialog }, "关闭")),
+    body, foot);
+}
+
+function pluginOptionField(it) {
+  const opt = it.opt;
+  const input = h("input", { type: opt.sensitive ? "password" : "text", placeholder: it.placeholder, oninput: e => it.value = e.target.value });
+  input.value = it.value;
+  return h("div", {},
+    h("label", {}, (opt.title || opt.key) + "（" + opt.kind + "）"),
+    opt.description ? h("div", { class: "muted", style: "font-size:12px;margin:-2px 0 4px" }, opt.description) : null,
+    input);
+}
+
+function submitPluginDialog() {
+  const d = pluginDlg;
+  if (!d || !d.info || d.busy) return;
+  const options = {}, secrets = {};
+  d.err = "";
+  try {
+    for (const it of d.inputs) {
+      const text = it.value.trim();
+      if (!text) continue;
+      const value = pluginOptionValue(it.opt.kind, text);
+      (it.opt.sensitive ? secrets : options)[it.opt.key] = value;
+    }
+  } catch (e) { d.err = e.message; renderPluginDialog(); return; }
+  d.busy = true;
+  renderPluginDialog();
+  const path = d.mode === "configure" ? "/api/plugins/configure" : "/api/plugins/install";
+  api("POST", path, { id: d.id, options, secrets }).then(out => {
+    closePluginDialog();
+    toast(out.lines && out.lines.length ? out.lines[0] : "已保存");
+    refreshPluginData().then(renderPlugins);
+  }).catch(e => {
+    if (pluginDlg !== d) return;
+    d.busy = false;
+    d.err = e.message;
+    renderPluginDialog();
+  });
+}
+
+// One typed answer as the value the settings hold, as `plugin configure`
+// asks it; a directory or file answer keeps its `~/…` for the server to
+// expand, since the browser cannot.
+function pluginOptionValue(kind, text) {
+  switch (kind) {
+    case "number": {
+      const n = parseFloat(text);
+      if (!isFinite(n)) throw new Error(`"${text}" 不是数字`);
+      return n;
+    }
+    case "boolean": {
+      const t = text.toLowerCase();
+      if (["y", "yes", "true", "1", "on"].includes(t)) return true;
+      if (["n", "no", "false", "0", "off"].includes(t)) return false;
+      throw new Error(`"${text}" 不是 true/false`);
+    }
+    default:
+      return text;
+  }
+}
+
+function pluginValueText(v) {
+  return typeof v === "string" ? v : JSON.stringify(v);
+}
+
+// What one setting's input starts with: nothing for a sensitive answer that
+// is already set (keeping it), the stored value, else the default.
+function pluginPrefill(opt) {
+  if (opt.sensitive && opt.configured) return { value: "", placeholder: "已设置；留空则保持不变" };
+  if (opt.configured && opt.value !== undefined && opt.value !== null) return { value: pluginValueText(opt.value), placeholder: "" };
+  if (opt.default !== undefined && opt.default !== null) return { value: pluginValueText(opt.default), placeholder: "" };
+  return { value: "", placeholder: "" };
+}
+
 // ---------------------------------------------------------------- environment
 async function showEnvPage() {
   try { await loadInfo(); } catch (e) { toast(e.message, true); return; }
@@ -1264,7 +1649,14 @@ async function showEnvPage() {
 }
 
 // ---------------------------------------------------------------- start
-loadInfo().then(showTasksPage).catch(e => toast("无法连接 harness：" + e.message, true));
+// A page address like /plugins opens that page of the UI; anything else
+// lands on the tasks page.
+function initialPage() {
+  const name = location.pathname.replace(/\/+$/, "").split("/").pop() || "";
+  const btn = document.querySelector(`nav button[data-page="${name}"]`);
+  (btn || document.querySelector('nav button[data-page="tasks"]')).click();
+}
+loadInfo().then(initialPage).catch(e => toast("无法连接 harness：" + e.message, true));
 </script>
 </body>
 </html>

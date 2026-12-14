@@ -238,7 +238,7 @@ async fn run_command(command: &str, timeout_ms: u64) -> ToolOutput {
 
 /// Variables holding the harness's own credentials, which the commands the
 /// model runs never see.
-pub const CREDENTIAL_VARS: [&str; 4] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "HARNESS_WEB_TOKEN"];
+pub const CREDENTIAL_VARS: [&str; 5] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "HARNESS_WEB_TOKEN"];
 
 /// The `shell` section of the settings file.
 #[derive(Debug, Default, Deserialize)]

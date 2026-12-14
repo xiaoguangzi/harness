@@ -29,7 +29,7 @@ use crate::tools::{FileTracker, number_lines};
 const MAX_TEXT_LINES: usize = 2000;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 /// The API takes images up to 5 MB in base64.
-const MAX_IMAGE_BYTES: u64 = 3_932_160;
+pub const MAX_IMAGE_BYTES: u64 = 3_932_160;
 const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 500;
 const TRAILING_PUNCTUATION: &[char] = &[',', '.', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '，', '。', '；', '：', '！', '？', '）'];

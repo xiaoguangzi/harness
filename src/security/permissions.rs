@@ -315,7 +315,8 @@ impl Permissions {
         if let Some(rule) = matching(&self.config.ask) {
             return Decision::Ask(format!("the rule `{rule}` asks for it"));
         }
-        let reads = tool.is_some_and(|t| t.read_only());
+        let network = matches!(name, crate::tools::web_fetch::NAME | "deepseek_search" | "deepseek_fetch");
+        let reads = tool.is_some_and(|t| t.read_only()) && !network;
         match hook {
             // In plan mode a hook's allow does nothing for a call that changes things.
             Some(HookDecision::Allow) if reads || self.mode() != Mode::Plan => return Decision::Allow,
@@ -328,8 +329,9 @@ impl Permissions {
         match self.mode() {
             Mode::BypassPermissions => Decision::Allow,
             _ if reads => Decision::Allow,
-            // Research, which plan mode is for; it can send data out, so it asks.
-            Mode::Plan if name == crate::tools::web_fetch::NAME => Decision::Ask("it reaches the network".into()),
+            // Research, which plan mode is for; these can send data out, so they ask.
+            Mode::Plan if network => Decision::Ask("it reaches the network".into()),
+            _ if network => Decision::Ask("it reaches the network".into()),
             Mode::Plan => Decision::Deny(
                 "Plan mode is on: only tools and commands that only read run. Finish researching and present your plan; the user \
                  turns plan mode off to have you carry it out."
@@ -860,6 +862,13 @@ mod tests {
         p.set_mode(Mode::Plan);
         assert!(matches!(decide("https://example.com/"), Decision::Ask(_)), "plan mode asks rather than refuse research");
         assert_eq!(decide("https://docs.rs/"), Decision::Allow);
+        for name in ["deepseek_search", "deepseek_fetch"] {
+            let tool = tools.get(name).map(|t| t.as_ref());
+            assert!(matches!(p.decide(name, tool, &json!({}), None), Decision::Ask(_)), "{name} requires approval");
+            p.set_mode(Mode::Plan);
+            assert!(matches!(p.decide(name, tool, &json!({}), None), Decision::Ask(_)), "{name} asks in plan mode");
+            p.set_mode(Mode::Default);
+        }
     }
 
     #[tokio::test]

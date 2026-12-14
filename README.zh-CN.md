@@ -85,6 +85,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `git_status` | 设为 `false` 时，会话开头不带 [git 快照](#项目说明) |
 | `code_mode` | 设为 `false` 时没有 `code` 工具：[Code mode](#code-mode) |
 | `chrome` | 设为 `true` 时模型获得 `chrome_*` 工具：[Chrome](#chrome) |
+| `deepseek` | `deepseek_search` 和 `deepseek_fetch` 用的 `api_key`：[网页](#网页) |
 | `mcpServers` | [MCP 服务器](#mcp-服务器) |
 | `sandbox` | [沙箱](#沙箱) |
 | `permissions` | 哪些工具调用先询问或被拒绝：[权限](#权限) |
@@ -103,6 +104,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 - 助手文本按 Markdown 流式渲染（代码块、列表、表格、链接）；工具调用的摘要行直接显示它的对象（`bash` 命令、文件路径、`grep` 模式）。切换模型和删除任务放在任务头部的 `⋯` 菜单里。
 - **工具 (Tools)**：列出所有已注册的工具（内置、技能、MCP、`agent`）及其描述和 schema；填入 JSON 输入即可直接调用。
 - **模型配置 (Models)**：当前生效的 provider 和模型，以及配置文件的表单或原始 JSON 编辑器。保存时会先结合环境变量校验，模型配置随即无需重启生效，空闲任务会切换过去（`mcpServers`、`sandbox` 和 `hooks` 的修改在下次启动时生效）。
+- **插件 (Plugins)**：像桌面端一样浏览和管理插件——已安装插件的启停、配置与卸载，市场的添加与移除，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置。改动写入配置文件，在服务器重启后生效。`/plugins` 这样的页面地址会直接打开这一页。
 - **Agents / Skills / MCP**：发现了哪些内容，以及哪些 MCP 服务器已连接。
 
 即使没有可用的 provider，服务器也会启动，因此可以在浏览器里配置第一个模型。该 API 能执行命令，所以做了防护：每个 API 请求都需要 token，绑定回环地址时也不例外（本机其他用户同样能访问回环端口），启动时会打印带有 token 的 URL（`http://HOST:PORT/#token=...`，浏览器会记住它，之后新开的标签页也能用）；绑定回环地址时，请求还必须使用回环主机名（防 DNS rebinding）；改变状态的请求需要 `X-Harness` 请求头（防跨站请求）。UI 保存的配置文件只有其所有者可读。
@@ -112,14 +114,31 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `GET /api/info` | 生效的 provider、配置文件、agents、skills、MCP 状态 |
 | `POST /api/config` `{text}` | 校验、保存并应用配置文件 |
 | `GET /api/tools`、`POST /api/tools/{name}` `{input}` | 列出 / 调用工具 |
-| `GET/POST /api/tasks` `{prompt, agent?, model?, title?}` | 列出 / 创建任务 |
-| `POST /api/tasks/{id}/messages` `{prompt}`、`/model` `{model}`、`/cancel`；`DELETE /api/tasks/{id}` | 驱动任务 |
+| `GET/POST /api/tasks` `{prompt, agent?, model?, effort?, subagent_model?, title?}` | 列出 / 创建任务 |
+| `POST /api/tasks/{id}/messages` `{prompt}`、`/model` `{model}`、`/effort` `{effort}`、`/subagent-model` `{model}`、`/cancel`；`DELETE /api/tasks/{id}` | 驱动任务；`/effort` 与 `/subagent-model` 像 CLI 的 `/model` 一样设置本会话的思考强度和子代理模型（`null` 恢复配置默认）；删除任务时也会删除其已保存的对话 |
 | `GET /api/tasks/{id}/subagents`、`POST /api/tasks/{id}/subagents/{agent_id}/stop` | 列出 / 停止该任务的子代理 |
 | `POST /api/tasks/{id}/permissions/{question}` `{answer, message?}`、`/mode` `{mode}` | 回答 `permission` 事件（`allow`、`always`、`deny`），或设置该任务的[权限模式](#权限) |
 | `POST /api/tasks/{id}/questions/{question}` `{status, index?, text?}` | 回答 `user_question` 事件：`selected` 加从 0 开始的 index，`custom` 加 text，或 `cancelled`；结束后发出 `user_question_answered`，带 `status`（`selected`、`custom`、`cancelled`，调用已不在时为 `dropped`）和 `answer` |
 | `GET /api/tasks/{id}/events` | server-sent events：先回放该任务的日志，再实时推送（可通过 `Last-Event-ID` 恢复）；`reset` 事件表示之前的内容不再显示（回退之后） |
 | `GET /api/tasks/{id}/checkpoints`、`POST /api/tasks/{id}/rewind` `{message, code, conversation}` | 任务可以回到的提示，以及执行回退 |
-| `GET /api/sessions`、`POST /api/sessions/{id}/resume` | 这个目录下保存的会话，以及在任务中继续其中一个 |
+| `GET /api/sessions`、`POST /api/sessions/{id}/resume`、`DELETE /api/sessions/{id}` | 这个目录下保存的会话——与 CLI 的 `/resume` 列出的是同一批——在任务中继续其中一个，以及删除其中一个 |
+| `GET /api/plugins`、`GET /api/plugins/details?id=…`、`GET /api/plugins/marketplaces`、`GET /api/plugins/available` | 已安装插件的详情（各自会加入什么或为何失败、它们的设置及是否已回答——敏感答案的值不会传出）、从市场取回的单个插件详情、已知市场、以及各市场提供的插件 |
+| `POST /api/plugins/install` `{id, options?, secrets?}`、`/uninstall` `{id, keep_data?}`、`/enable` 与 `/disable` `{id, enabled}`、`/configure` `{id, options?, secrets?}`、`/update`；`POST /api/plugins/marketplaces/add` `{source, auto_update?}`、`/remove` `{name}` | `harness plugin …` 做的事，供桌面端和浏览器控制台使用：`options` 与 `secrets` 代替 CLI 的提问回答插件的 `userConfig`，敏感答案写入 `~/.harness/plugins/secrets.json`；改动在下次启动或服务器重启后生效 |
+
+## 桌面端
+
+`desktop/` 是用 Go 和 [MyGo](https://github.com/egoist/mygo) 写的原生桌面客户端，界面由 MyGo 自己绘制，不含 webview，也没有 JavaScript 前端。它会为选中的工作区启动 `harness --web`（或用 `--server` 连接到已运行的服务器），在侧栏列出任务和历史会话，流式显示任务的 Markdown 回复、可折叠的工具卡片、权限按钮和 `ask_user_question` 表单，并能在输入框中开始、继续和停止任务。选择文件夹即可切换工作区；应用保持单实例并带有原生菜单。
+
+终端和浏览器控制台能做的，桌面端都能做：输入框可以选择**模型**、**思考强度**和**子代理模型**（与 CLI 的 `/model` 一致）；`/` 打开命令菜单——内置命令、技能、`/model <模型>` 和 `/effort <级别>`；`@` 按 git 索引补全项目文件——两者都与 CLI 的菜单对齐；**Ctrl+V** 把剪贴板中的图片粘贴进草稿，与 REPL 一致：图片以 `[Image #n]` 占位，随消息发送，只要占位符还在。**文件 → 设置…**（⌘,）在应用内编辑配置文件：供应商与模型、MCP 服务（表单或粘贴 JSON 均可）、插件浏览器——已安装插件的启停、配置与卸载，市场管理，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置——还有服务器报告的 skills、agents 和工具。
+
+```sh
+cargo build --release          # 桌面端会在 target/ 下找到这个程序
+cd desktop
+go run .                       # 工作区：desktop/ 所在的仓库
+go tool mygo build -skip-dmg   # 生成 build/Harness.app
+```
+
+参数、连接已有服务器和打包方式见 [desktop/README.md](desktop/README.md)。
 
 ## LLM 网关
 
@@ -351,6 +370,8 @@ Host *
 - 它只访问公开地址：不访问 `localhost`、不带点的主机名、`.local` 主机名，回环、私有、链路本地和共享（100.64/10）地址，也不访问解析到这些地址的公网域名，每次请求和每次重定向之前都会检查。这让模型无法借它访问本机或局域网中的 web UI 或其他服务，但有两点限制：连接时会再解析一次域名，两次解析之间改变答案的域名能绕过；在自己解析域名的代理之后（TUN 代理的 fake-IP DNS 对所有域名都返回 198.18.x.x），这里看不到真实地址。
 - 它不修改文件，但网址可能把数据带出去，所以不算只读工具：`default` 模式下会询问，只读子代理拿不到它，plan 模式下也是询问（它属于调研），而不是拒绝。规则按域名写，与 Claude Code 一致：`WebFetch(domain:docs.rs)`、`WebFetch(domain:*.github.com)`；在本会话中允许时，建议的规则是该网页的域名。
 - 开启[沙箱](#沙箱)且 `network` 关闭时，它不会获取网页，与命令一样。
+
+`deepseek_search` 和 `deepseek_fetch` 使用 DeepSeek 原生 Search & Fetch API：搜索返回结构化结果，抓取返回 DeepSeek 提取的网页内容。它们是 CLI 和桌面共用的内置工具，不会取代 `web_fetch`。它们的密钥是一项独立配置，与模型供应商无关：配置文件里的 `"deepseek": { "api_key": "…" }`（桌面端在 设置 → DeepSeek 里编辑），可以写 `${VAR}` 引用环境变量；也可以照旧在环境里设置 `DEEPSEEK_API_KEY`，配置文件优先。总之不要把密钥写进模型可见的 shell 命令，这两种方式都不会漏给它。工具 45 秒超时，并遵守沙箱的网络设置。
 
 ## Chrome
 
@@ -773,6 +794,7 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
 - `src/settings.rs` — 配置文件：位置、`--settings`、解析为各个部分、原地修改
 - `src/cli/` — 终端前端：启动与 REPL 主循环（`mod.rs`）、一次性模式（`one_shot.rs`）、内置命令及输入行的解析（`parse.rs`）、运行一轮并在其下保留输入框（`turn.rs`）、选择、恢复（并重新显示其结尾）和保存会话（`sessions.rs`）、命令逐行打印的内容（`print.rs`）、`--output-format json` / `stream-json`（`json.rs`）、`!命令`、`/btw`、`/copy` 和 `/export`（`actions.rs`）、询问工具调用（`approve.rs`）、模型提问面板（`question.rs`）、状态栏（`status_line.rs`）、`/rewind`（`rewind.rs`）、斜杠命令打开的键盘面板（`dialog.rs`）、各个无参数命令在面板中显示的内容及在一轮运行期间执行命令（`commands.rs`）、设置模型和 effort 的 `/model` 面板（`model.rs`）、共享的标准输出句柄，让旋转指示器和输入框始终画在输出下方（`output.rs`）、实时显示一轮的进度（`terminal.rs`）、工具调用及其结果的显示方式（`calls.rs`）、保留工具返回结果（`tool_output.rs`）、可搜索的展开会话视图（`transcript.rs`）、一轮运行期间的输入框：其文本、渲染和排队的消息（`input.rs`）、一轮运行期间读取的按键：Esc 和编辑输入框（`keys.rs`）、在调用下方以带行号的 diff 显示文件改动（`diff.rs`）、流式 Markdown 渲染（`markdown.rs`）、显示宽度辅助（`text.rs`）、着色用的具名颜色与样式（`style.rs`）、提示符下方的菜单：命令、项目文件搜索（`menu.rs`）、共享屏幕布局与原生滚动历史（`screen.rs`）、提示符输入、菜单按键、补全、历史、多行输入、Ctrl+V 粘贴和 Esc Esc（`repl.rs`）、从剪贴板读取图片或复制的文件（`clipboard.rs`）
 - `src/web/` — web 前端（`--web`）：axum 服务器与 JSON/SSE API（`mod.rs`）、后台任务及其事件日志（`tasks.rs`）、单页 UI（`index.html`，内嵌于二进制）
+- `desktop/` — 用 Go 与 MyGo 绘制的原生桌面客户端：服务器的启动与进程管理（`server.go`、`proc_*.go`）、JSON API 与 SSE 读取（`api.go`、`stream.go`）、应用状态与事件处理（`model.go`）、界面（`view.go`）、输入框及其 `/` 命令与 `@` 文件补全菜单（`composer.go`、`completion.go`）、模型与列表对话框（`panels.go`）、设置编辑器（`settings.go`），以及启动、菜单和对话框（`main.go`）；见其 [README](desktop/README.md)
 - `src/agent/` — 代理循环：请求 → 运行工具 → 发送结果 → 循环直到 `end_turn`，以及一轮前后的 hook、失败或取消后对历史的修复 (`mod.rs`)
   - `calls.rs` — 一次响应中的工具调用：PreToolUse hook、权限、并发运行、PostToolUse hook，按调用顺序汇总结果
   - `inbox.rs` — 收件箱，把期间到达的内容（如后台子代理的报告）交给模型

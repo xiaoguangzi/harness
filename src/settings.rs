@@ -7,6 +7,7 @@
 //!   "effort": "high",
 //!   "providers": { "relay-a": { "protocol": "anthropic", "base_url": "...", "api_key": "${RELAY_A_KEY}" } },
 //!   "mcpServers": { "exa": { "url": "https://mcp.exa.ai/mcp" } },
+//!   "deepseek": { "api_key": "${DEEPSEEK_API_KEY}" },
 //!   "sandbox": { "enabled": true, "network": false },
 //!   "hooks": { "PostToolUse": [{ "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "fmt.sh" }] }] },
 //!   "enabledPlugins": { "commit-commands@claude-plugins-official": true }
@@ -59,6 +60,10 @@ pub struct Settings {
     pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default, rename = "mcpServers")]
     pub mcp_servers: BTreeMap<String, mcp::ServerConfig>,
+    /// The DeepSeek web tools' key, on its own: it is not one of the
+    /// model's providers.
+    #[serde(default)]
+    pub deepseek: Option<crate::tools::deepseek::Config>,
     #[serde(default)]
     pub sandbox: sandbox::Config,
     #[serde(default)]
@@ -151,13 +156,15 @@ impl Settings {
     }
 
     /// The variables holding credentials the harness sends: the default
-    /// providers' keys, and the ones the providers' `api_key` and headers
-    /// and the MCP servers' headers refer to, but those `shell.keep_env`
-    /// keeps. The commands the model runs don't get them.
+    /// providers' keys, the DeepSeek tools' key, and the ones the
+    /// providers' `api_key` and headers and the MCP servers' headers refer
+    /// to, but those `shell.keep_env` keeps. The commands the model runs
+    /// don't get them.
     pub fn credential_vars(&self) -> Vec<String> {
         let providers = self.providers.values().flat_map(|p| p.api_key.iter().chain(p.headers.values()));
         let mcp = self.mcp_servers.values().flat_map(|s| s.headers.values());
-        let referred = providers.chain(mcp).flat_map(|v| env_refs(v));
+        let deepseek = self.deepseek.as_ref().into_iter().flat_map(|d| d.api_key.iter());
+        let referred = providers.chain(mcp).chain(deepseek).flat_map(|v| env_refs(v));
         let mut names: Vec<String> = bash::CREDENTIAL_VARS.into_iter().chain(referred).map(String::from).collect();
         names.retain(|n| !self.shell.keep_env.contains(n));
         names.sort();
@@ -241,6 +248,7 @@ mod tests {
                                    "headers": {"X-Team": "${TEAM:-t}"}}},
               "mcpServers": {"exa": {"url": "https://mcp.exa.ai/mcp", "headers": {"Authorization": "Bearer ${EXA_KEY}"}},
                              "gh": {"command": "gh-mcp", "env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"}}},
+              "deepseek": {"api_key": "${DEEPSEEK_KEY}"},
               "shell": {"keep_env": ["OPENAI_API_KEY"]}
             }"#,
         )
@@ -248,7 +256,16 @@ mod tests {
         // Not the URL, nor what MCP servers get in their environment.
         assert_eq!(
             s.credential_vars(),
-            ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "EXA_KEY", "GW_KEY", "HARNESS_WEB_TOKEN", "TEAM"]
+            [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "DEEPSEEK_API_KEY",
+                "DEEPSEEK_KEY",
+                "EXA_KEY",
+                "GW_KEY",
+                "HARNESS_WEB_TOKEN",
+                "TEAM"
+            ]
         );
     }
 
@@ -263,7 +280,8 @@ mod tests {
               "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]},
               "enabledPlugins": {"fmt@team": true, "old@team": false},
               "extraKnownMarketplaces": {"team": {"source": {"source": "github", "repo": "org/plugins"}, "autoUpdate": true}},
-              "pluginConfigs": {"fmt@team": {"options": {"width": 100}}}
+              "pluginConfigs": {"fmt@team": {"options": {"width": 100}}},
+              "deepseek": {"api_key": "${DEEPSEEK_API_KEY}"}
             }"#,
         )
         .unwrap();
@@ -277,10 +295,12 @@ mod tests {
         assert_eq!(s.enabled_plugins.len(), 2);
         assert_eq!(s.extra_known_marketplaces.keys().collect::<Vec<_>>(), ["team"]);
         assert_eq!(s.plugin_configs["fmt@team"].options["width"], 100);
+        assert_eq!(s.deepseek.as_ref().and_then(|d| d.api_key.as_deref()), Some("${DEEPSEEK_API_KEY}"));
 
         assert!(Settings::parse("  ").unwrap().providers.is_empty());
         assert!(Settings::parse(r#"{"default_model": "gw/m"}"#).is_err(), "unknown keys are rejected");
         assert!(Settings::parse(r#"{"sandbox": {"netwrok": true}}"#).is_err());
+        assert!(Settings::parse(r#"{"deepseek": {"apikey": "k"}}"#).is_err());
         assert!(Settings::parse(r#"{"hooks": {"Stop": [{"hooks": [{"type": "command"}]}]}}"#).is_err());
         let market = |source: &str| format!(r#"{{"extraKnownMarketplaces": {{"m": {{"source": {source}}}}}}}"#);
         assert!(Settings::parse(&market(r#"{"source": "git", "url": "u", "ref": "main"}"#)).is_ok());

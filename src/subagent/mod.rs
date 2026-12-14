@@ -892,7 +892,7 @@ mod tests {
     fn read_only_is_the_default() {
         let mut def = explore();
         def.tools = None;
-        assert_eq!(names(&agent_tool(vec![]).registry_for(&def)), vec!["ask_user_question", "glob", "grep", "read"]);
+        assert_eq!(names(&agent_tool(vec![]).registry_for(&def)), vec!["ask_user_question", "deepseek_fetch", "deepseek_search", "glob", "grep", "read"]);
     }
 
     #[test]

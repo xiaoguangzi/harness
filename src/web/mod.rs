@@ -9,6 +9,7 @@
 //! requests must carry an `X-Harness` header, which a cross-site form or
 //! script cannot send without a CORS preflight.
 
+mod plugins;
 mod tasks;
 
 use std::collections::BTreeMap;
@@ -23,15 +24,17 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agent::Agent;
 use crate::extensions::skills::Skill;
-use crate::llm::{Client, Providers};
+use crate::llm::{Client, Effort, Providers};
 use crate::mentions;
 use crate::settings::{self, Settings};
 use crate::subagent::{AgentDef, AgentTool, Forks, MessageAgentTool, Reporter, StopAgentTool};
@@ -147,6 +150,8 @@ pub async fn serve(addr: &str, setup: Setup) -> Result<()> {
         .route("/api/tasks/{id}", get(get_task).delete(delete_task))
         .route("/api/tasks/{id}/messages", post(send_message))
         .route("/api/tasks/{id}/model", post(switch_model))
+        .route("/api/tasks/{id}/effort", post(set_task_effort))
+        .route("/api/tasks/{id}/subagent-model", post(set_task_subagent_model))
         .route("/api/tasks/{id}/cancel", post(cancel_task))
         .route("/api/tasks/{id}/events", get(task_events))
         .route("/api/tasks/{id}/subagents", get(list_subagents))
@@ -156,8 +161,22 @@ pub async fn serve(addr: &str, setup: Setup) -> Result<()> {
         .route("/api/tasks/{id}/checkpoints", get(list_checkpoints))
         .route("/api/tasks/{id}/rewind", post(rewind_task))
         .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/sessions/{id}/resume", post(resume_session))
         .route("/api/tasks/{id}/mode", post(set_mode))
+        .route("/api/plugins", get(plugins::list_plugins))
+        .route("/api/plugins/marketplaces", get(plugins::list_marketplaces))
+        .route("/api/plugins/available", get(plugins::list_available))
+        .route("/api/plugins/details", get(plugins::plugin_details))
+        .route("/api/plugins/install", post(plugins::install_plugin))
+        .route("/api/plugins/uninstall", post(plugins::uninstall_plugin))
+        .route("/api/plugins/enable", post(plugins::set_plugin_enabled))
+        .route("/api/plugins/disable", post(plugins::set_plugin_enabled))
+        .route("/api/plugins/configure", post(plugins::configure_plugin))
+        .route("/api/plugins/update", post(plugins::update_plugins))
+        .route("/api/plugins/marketplaces/add", post(plugins::add_marketplace))
+        .route("/api/plugins/marketplaces/remove", post(plugins::remove_marketplace))
+        .fallback(spa_fallback)
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state.clone());
 
@@ -204,6 +223,19 @@ fn task_tools(live: &Live, def: Option<&AgentDef>, files: &FileTracker) -> ToolR
     };
     tools.track_files(files);
     tools
+}
+
+// ---------------------------------------------------------------------------
+// Single-page fallback
+
+/// Serves the UI's one page for any path but `/api/…`, so page addresses
+/// like `/plugins` open the UI (which then shows that page) instead of a
+/// 404; unknown API paths stay 404s.
+async fn spa_fallback(req: Request) -> Response {
+    if req.uri().path().starts_with("/api/") {
+        return (StatusCode::NOT_FOUND, "404 Not Found").into_response();
+    }
+    Html(INDEX_HTML).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +366,8 @@ async fn info(State(state): State<Shared>) -> Json<Value> {
             "text": text,
             "error": live.model.as_ref().err(),
             "active": live.model.as_ref().ok().map(|(c, _)| providers_json(c.providers())),
+            // The DeepSeek web tools' key, on its own from the providers'.
+            "deepseek": crate::tools::deepseek::active().map(|(source, key)| json!({"source": source, "api_key": mask(&key)})),
         },
         "agents": agents,
         "skills": skills,
@@ -359,6 +393,7 @@ async fn save_config(State(state): State<Shared>, Json(req): Json<SaveConfig>) -
     }
     settings::write_private(path, &req.text).map_err(|e| bad_request(format!("writing {}: {e}", path.display())))?;
     crate::tools::bash::hide_env(settings.credential_vars());
+    crate::tools::deepseek::configure(settings.deepseek.as_ref());
 
     let live = build_live(&state.base_tools, &state.agent_defs, &state.reporter, &state.forks, Ok(providers));
     // Idle tasks move to the new providers, keeping their model if it still
@@ -424,11 +459,46 @@ async fn call_tool(
 // ---------------------------------------------------------------------------
 // Tasks
 
+/// An image pasted into a prompt, standing in for it as `[Image #n]` the
+/// way the CLI's Ctrl+V pastes one: `n` the number the placeholder in the
+/// prompt carries, and `data` the image base64-encoded.
+#[derive(Deserialize)]
+struct PastedImage {
+    n: usize,
+    media_type: String,
+    data: String,
+}
+
+/// The image types the API takes, as the CLI's clipboard reads them.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The pasted images whose `[Image #n]` placeholder `line` still holds,
+/// resolved to their attachments.
+fn pasted_attachments(line: &str, images: &[PastedImage]) -> Result<Vec<mentions::Attachment>> {
+    let mut out = Vec::new();
+    for image in images {
+        if !line.contains(&mentions::image_placeholder(image.n)) {
+            continue;
+        }
+        if !IMAGE_TYPES.contains(&image.media_type.as_str()) {
+            bail!("the pasted image #{} is a {}, not an image the API takes", image.n, image.media_type);
+        }
+        let bytes = BASE64
+            .decode(image.data.as_bytes())
+            .map_err(|e| anyhow!("the pasted image #{}: {e}", image.n))?;
+        if bytes.len() as u64 > mentions::MAX_IMAGE_BYTES {
+            bail!("the pasted image #{} is over the {} limit", image.n, mentions::MAX_IMAGE_BYTES);
+        }
+        out.push(mentions::pasted_image(image.n, &image.media_type, &bytes));
+    }
+    Ok(out)
+}
+
 /// What a task does for `line`: a turn on its message, where `/init` asks
 /// for `AGENTS.md`, `/<skill> args` loads that skill (or runs it in a
-/// subagent first, if it forks) and `@path` mentions are attached. Also
-/// returns the user event for the log.
-async fn user_message(state: &AppState, line: &str, files: &FileTracker) -> ApiResult<(Work, Value)> {
+/// subagent first, if it forks), `@path` mentions are attached and pasted
+/// images resolve. Also returns the user event for the log.
+async fn user_message(state: &AppState, line: &str, files: &FileTracker, images: &[PastedImage]) -> ApiResult<(Work, Value)> {
     let prompt = match line.strip_prefix('/') {
         Some(command) => {
             let (name, args) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
@@ -449,7 +519,8 @@ async fn user_message(state: &AppState, line: &str, files: &FileTracker) -> ApiR
         }
         None => line.to_string(),
     };
-    let expanded = mentions::expand(line, files);
+    let mut expanded = mentions::expand(line, files);
+    expanded.attachments.extend(pasted_attachments(line, images).map_err(bad_request)?);
     let event = json!({
         "type": "user",
         "text": line,
@@ -527,13 +598,15 @@ async fn list_sessions(State(state): State<Shared>) -> ApiResult<Json<Value>> {
     let Some(store) = crate::session::Store::default_location() else { return Ok(Json(json!([]))) };
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
     let open: BTreeMap<String, u64> = state.tasks.lock().unwrap().values().filter_map(|t| Some((t.session_id()?, t.id))).collect();
+    // The same set the CLI's `/resume` lists: every saved conversation in
+    // this directory, newest first; a task holding one open says so.
     let sessions: Vec<Value> = store
         .list(&cwd)
         .into_iter()
-        .filter(|m| m.messages > 0)
         .take(50)
         .map(|m| json!({
-            "id": m.id, "title": m.title, "model": m.model, "messages": m.messages, "updated": m.updated,
+            "id": m.id, "title": m.title, "model": m.model, "messages": m.messages,
+            "created": m.created, "updated": m.updated, "cwd": m.cwd,
             "task": open.get(&m.id),
         }))
         .collect();
@@ -622,6 +695,16 @@ struct NewTask {
     /// `main` (default) or a subagent type.
     agent: Option<String>,
     model: Option<String>,
+    /// A reasoning effort for the session, as `/effort` does; absent or
+    /// empty follows the configuration.
+    effort: Option<String>,
+    /// The subagent model for the session, as `/model`'s subagent tab does;
+    /// absent or empty follows the configuration.
+    subagent_model: Option<String>,
+    /// Images pasted into the prompt, resolving its `[Image #n]`
+    /// placeholders; empty when the prompt carries none.
+    #[serde(default)]
+    images: Vec<PastedImage>,
     title: Option<String>,
 }
 
@@ -646,12 +729,19 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
         let live = state.live.read().unwrap();
         let client = live.client()?;
         // The chosen model, else what the `agent` tool would use.
-        let client = match (req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()), &def, &live.model) {
+        let mut client = match (req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()), &def, &live.model) {
             (Some(spec), _, _) => client.switch(spec),
             (None, Some(def), Ok((_, agent_tool))) => agent_tool.client_for(def),
             _ => Ok(client.clone()),
         }
         .map_err(|e| bad_request(format!("{e:#}")))?;
+        if let Some(effort) = req.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            let effort = Effort::parse(effort).map_err(|e| bad_request(format!("{e:#}")))?;
+            client.set_effort(Some(effort));
+        }
+        if let Some(model) = req.subagent_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            client.set_subagent_model(Some(model)).map_err(|e| bad_request(format!("{e:#}")))?;
+        }
         let tools = task_tools(&live, def.as_ref(), &files);
         let system = match &def {
             Some(def) => crate::prompt::subagent(def),
@@ -661,7 +751,7 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
         agent.set_git_status(true);
         agent
     };
-    let (work, user) = user_message(&state, prompt, &files).await?;
+    let (work, user) = user_message(&state, prompt, &files, &req.images).await?;
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let title = req.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| title_for(prompt));
     let task = Task::new(id, title, def, files, agent, state.forks.clone());
@@ -673,6 +763,10 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
 #[derive(Deserialize)]
 struct NewMessage {
     prompt: String,
+    /// Images pasted into the prompt, resolving its `[Image #n]`
+    /// placeholders; empty when the prompt carries none.
+    #[serde(default)]
+    images: Vec<PastedImage>,
 }
 
 async fn send_message(
@@ -690,7 +784,7 @@ async fn send_message(
             let focus = Some(focus.trim()).filter(|f| !f.is_empty()).map(String::from);
             (Work::Compact(focus), json!({"type": "user", "text": prompt, "attachments": [], "warnings": []}))
         }
-        None => user_message(&state, prompt, &task.files).await?,
+        None => user_message(&state, prompt, &task.files, &req.images).await?,
     };
     task.send(work, user).map_err(|e| api_error(StatusCode::CONFLICT, e))?;
     Ok(Json(task.summary()))
@@ -719,6 +813,56 @@ async fn switch_model(
     Ok(Json(task.summary()))
 }
 
+#[derive(Deserialize)]
+struct SetEffort {
+    /// `low`, `medium`, `high`, `xhigh` or `max`; `null`, empty or `auto`
+    /// restores the configured effort, as `/effort auto` does.
+    effort: Option<String>,
+}
+
+/// Overrides the task's reasoning effort for the session, as the CLI's
+/// `/effort` does; nothing is written to the settings file.
+async fn set_task_effort(
+    State(state): State<Shared>,
+    Path(id): Path<u64>,
+    Json(req): Json<SetEffort>,
+) -> ApiResult<Json<Value>> {
+    let task = find_task(&state, id)?;
+    let effort = match req.effort.as_deref().map(str::trim).filter(|e| !e.is_empty() && *e != "auto" && *e != "default") {
+        Some(level) => Some(Effort::parse(level).map_err(|e| bad_request(format!("{e:#}")))?),
+        None => None,
+    };
+    let mut agent =
+        task.agent.try_lock().map_err(|_| api_error(StatusCode::CONFLICT, "cannot change effort while running"))?;
+    task.set_effort(&mut agent, effort);
+    drop(agent);
+    Ok(Json(task.summary()))
+}
+
+#[derive(Deserialize)]
+struct SetSubagentModel {
+    /// A `provider/model` spec; `null` or empty makes subagents follow the
+    /// main model, as the CLI's `/model` subagent tab does.
+    model: Option<String>,
+}
+
+/// Chooses the subagent model for the task's session, as the CLI's `/model`
+/// does; nothing is written to the settings file.
+async fn set_task_subagent_model(
+    State(state): State<Shared>,
+    Path(id): Path<u64>,
+    Json(req): Json<SetSubagentModel>,
+) -> ApiResult<Json<Value>> {
+    let task = find_task(&state, id)?;
+    let model = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let mut agent = task.agent.try_lock().map_err(|_| {
+        api_error(StatusCode::CONFLICT, "cannot change the subagent model while running")
+    })?;
+    task.set_subagent_model(&mut agent, model).map_err(|e| bad_request(format!("{e:#}")))?;
+    drop(agent);
+    Ok(Json(task.summary()))
+}
+
 async fn cancel_task(State(state): State<Shared>, Path(id): Path<u64>) -> ApiResult<Json<Value>> {
     let task = find_task(&state, id)?;
     if !task.cancel() {
@@ -733,11 +877,48 @@ async fn delete_task(State(state): State<Shared>, Path(id): Path<u64>) -> ApiRes
     // Open event streams may keep the task alive for a while; its subagents
     // stop now.
     task.subagents.reset();
-    // Once the cancelled turn lets go of the agent.
+    let session = task.session_id();
+    // Once the cancelled turn lets go of the agent — after its last autosave —
+    // the conversation goes with the task.
     tokio::spawn(async move {
         task.agent.lock().await.end_session("other").await;
+        drop_session(session.as_deref());
     });
     Ok(Json(json!({"deleted": id})))
+}
+
+/// Removes a saved session's file and its checkpoints.
+fn drop_session(id: Option<&str>) {
+    let Some(id) = id else { return };
+    if let Some(store) = crate::session::Store::default_location() {
+        let _ = store.remove(id);
+    }
+    if let Some(dir) = crate::session::checkpoint::session_dir(id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+async fn delete_session(State(state): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let open = state
+        .tasks
+        .lock()
+        .unwrap()
+        .values()
+        .any(|t| t.session_id().as_deref() == Some(id.as_str()));
+    if open {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "the session is open in a task; delete that task instead",
+        ));
+    }
+    let store =
+        crate::session::Store::default_location().ok_or_else(|| bad_request("no home directory to find saved sessions in"))?;
+    let (meta, _) = store.load(&id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    store.remove(&meta.id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    if let Some(dir) = crate::session::checkpoint::session_dir(&meta.id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(Json(json!({"deleted": meta.id})))
 }
 
 #[derive(Deserialize)]
@@ -810,5 +991,27 @@ mod tests {
     fn titles() {
         assert_eq!(title_for("fix the bug\nmore"), "fix the bug");
         assert_eq!(title_for(&"字".repeat(70)).chars().count(), 61);
+    }
+
+    #[test]
+    fn pasted_images_attach() {
+        let images = vec![
+            PastedImage { n: 1, media_type: "image/png".into(), data: BASE64.encode(b"hi") },
+            PastedImage { n: 2, media_type: "image/png".into(), data: BASE64.encode(b"gone") },
+        ];
+        let out = pasted_attachments("look: [Image #1]", &images).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].label, "[Image #1] (image, 2 B)");
+        assert_eq!(out[0].blocks[0]["text"].as_str(), Some("[Image #1]:"));
+        assert_eq!(out[0].blocks[1]["source"]["data"].as_str(), Some(BASE64.encode(b"hi").as_str()));
+        // An image whose placeholder the prompt dropped is not attached.
+        assert!(pasted_attachments("nothing here", &images).unwrap().is_empty());
+        // The API takes image types only, under its limit, base64 and all.
+        let tiff = PastedImage { n: 1, media_type: "image/tiff".into(), data: "aGk=".into() };
+        assert!(pasted_attachments("[Image #1]", &[tiff]).is_err());
+        let huge = PastedImage { n: 1, media_type: "image/png".into(), data: BASE64.encode(vec![0u8; 4_000_000]) };
+        assert!(pasted_attachments("[Image #1]", &[huge]).is_err());
+        let broken = PastedImage { n: 1, media_type: "image/png".into(), data: "!!".into() };
+        assert!(pasted_attachments("[Image #1]", &[broken]).is_err());
     }
 }

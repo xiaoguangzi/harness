@@ -129,6 +129,12 @@ impl Store {
         }
     }
 
+    /// Deletes a saved session's file.
+    pub fn remove(&self, id: &str) -> Result<()> {
+        let path = self.find(id)?;
+        std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))
+    }
+
     /// Reads a session back: its header and its history.
     pub fn load(&self, id: &str) -> Result<(Meta, Vec<Message>)> {
         let path = self.find(id)?;
@@ -453,6 +459,21 @@ mod tests {
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
         let id = new_id();
         assert_eq!(id.len(), 20, "{id}");
+    }
+
+    #[test]
+    fn removes_saved_sessions() {
+        let dir = std::env::temp_dir().join(format!("harness-session-test-{}", new_id()));
+        let store = Store::new(&dir);
+        let messages = vec![Message::user(vec![json!({"type": "text", "text": "hi"})])];
+        store.save(&meta("abc123", "/tmp", 2), &messages).unwrap();
+        assert!(store.find("abc123").is_ok());
+        assert_eq!(store.list("/tmp").len(), 1);
+        store.remove("abc123").unwrap();
+        assert!(store.find("abc123").is_err());
+        assert!(store.list("/tmp").is_empty());
+        assert!(store.remove("abc123").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
