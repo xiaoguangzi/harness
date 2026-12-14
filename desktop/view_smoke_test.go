@@ -16,6 +16,7 @@ func TestViewRendersEveryCard(t *testing.T) {
 	// A workspace, a connected server, models to pick from.
 	a.phase.Set("ready")
 	a.workspace.Set("/Users/dev/demo")
+	a.git.Set(gitState{Branch: "main", Sha: "1a2b3c4"})
 	a.models.Set([]string{"openai/gpt-5-codex", "anthropic/claude-sonnet-4"})
 	a.modelChoice.Set("openai/gpt-5-codex")
 	a.modeChoice.Set("default")
@@ -50,7 +51,8 @@ func TestViewRendersEveryCard(t *testing.T) {
 		"tool": "grep", "input": map[string]any{"pattern": "pay"}})
 	a.applyEvent(0, map[string]any{"type": "subagent_status", "id": "a1", "label": "探索支付流程",
 		"agent_type": "explore", "model": "anthropic/claude-sonnet-4", "status": "running",
-		"tool_calls": 4, "seconds": 12, "background": true, "last_call": "grep pay"})
+		"tool_calls": 4, "seconds": 12, "background": true, "last_call": "grep pay",
+		"worktree": map[string]any{"branch": "harness/pay", "dir": "/tmp/harness-501/worktrees/demo-pay"}})
 	a.applyEvent(0, map[string]any{"type": "tool_call", "id": "e1", "name": "edit",
 		"input": map[string]any{"path": "/repo/src/pay.rs",
 			"old_string": "fn pay() {\n    old_pay()\n}\n",
@@ -90,6 +92,7 @@ func TestViewRendersEveryCard(t *testing.T) {
 	for _, want := range []string{
 		"Harness", "新对话", "重构支付模块", "运行中", "搜索",
 		"默认", "gpt-5-codex", "引用文件…", "正在发送…", "停止",
+		"main", // the sidebar's branch chip
 	} {
 		if !tt.HasText(want) {
 			t.Errorf("missing text %q; have %v", want, tt.Texts())
@@ -103,6 +106,7 @@ func TestViewRendersEveryCard(t *testing.T) {
 		"需要你的回答",         // question card
 		"需要许可",           // permission card
 		"探索支付流程",         // subagent card
+		"分支 harness/pay", // its worktree's branch, on the card
 		"正在压缩会话",         // note
 		"+1",             // edit diff addition count
 		"new_pay()",      // edit diff addition

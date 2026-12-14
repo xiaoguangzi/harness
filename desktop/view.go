@@ -45,6 +45,10 @@ var (
 		s.Hover(s.Background(s.Palette.SurfaceHover)),
 	)
 
+	// branchChipStyle is the branch switcher under the workspace chip,
+	// its sibling: same look, showing the checkout's branch.
+	branchChipStyle = workspaceChipStyle
+
 	sidebarPadStyle = s.Of(s.Padding(8, 12, 6, 12), s.Gap(8))
 
 	sectionStyle = s.Of(
@@ -313,6 +317,27 @@ func (a *app) sidebarPane() {
 					return name
 				}).Style(smallStyle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 				ui.Icon(iconChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
+			})
+		})
+		// The branch chip: where the checkout stands now — and so where
+		// the AI's changes land — with a picker to switch branches. It
+		// stays hidden outside a git repository.
+		ui.Show(func() bool { return a.git.Get().Branch != "" || a.git.Get().Sha != "" }, func() {
+			ui.Row().Style(s.Padding(0, 12, 4, 12)).Children(func() {
+				ui.Button("").Label("切换分支").Style(quietButtonStyle, branchChipStyle, s.Width(s.Fill), s.Justify(s.Start)).
+					Tooltip(func() string {
+						g := a.git.Get()
+						if g.Dirty {
+							return "当前分支有未提交的改动，点击切换"
+						}
+						return "点击切换分支"
+					}).
+					OnClick(a.openBranchPicker).Children(func() {
+					ui.Icon(iconBranch).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+					ui.Text(func() string { return a.git.Get().label() }).
+						Style(smallStyle, s.SingleLine(true), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
+					ui.Icon(iconChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
+				})
 			})
 		})
 		ui.Column().Style(sidebarPadStyle).Children(func() {

@@ -490,6 +490,15 @@ func (a *app) subagentRow(it *chatItem) {
 					ui.Text(func() string { return shortModel(it.Sub.Get().Model) }).
 						Style(pillStyle, tinyStyle, s.SingleLine(true))
 				})
+				// An isolated subagent's changes live on its worktree's
+				// branch, not in the checkout: name where they are.
+				ui.Show(func() bool { return it.Sub.Get().WorktreeBranch != "" }, func() {
+					ui.Text(func() string { return "分支 " + it.Sub.Get().WorktreeBranch }).
+						Style(pillStyle, tinyStyle, s.SingleLine(true)).
+						Tooltip(func() string {
+							return "它的改动在 git worktree 里：" + it.Sub.Get().WorktreeDir
+						})
+				})
 				ui.Show(func() bool { return it.Sub.Get().Background }, func() {
 					ui.Text("后台").Style(pillStyle, tinyStyle)
 				})

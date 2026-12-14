@@ -1126,6 +1126,13 @@ mod tests {
         assert!(!repo.path().join("made.txt").exists(), "the main checkout is untouched");
         let dir = report.split("own, ").nth(1).unwrap().split(", on branch").next().unwrap();
         assert_eq!(std::fs::read_to_string(std::path::Path::new(dir).join("made.txt")).unwrap(), "x");
+        // The listing names where its changes live, so a frontend can point
+        // the user at the worktree's branch.
+        let snaps = parent.subagents().list();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0]["worktree"]["dir"], json!(dir), "{:?}", snaps[0]["worktree"]);
+        let branch = snaps[0]["worktree"]["branch"].as_str().unwrap_or_default();
+        assert!(branch.starts_with("harness/"), "its branch: {branch}");
         std::process::Command::new("git").arg("-C").arg(repo.path()).args(["worktree", "remove", "--force", dir]).output().unwrap();
     }
 

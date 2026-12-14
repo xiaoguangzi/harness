@@ -355,6 +355,14 @@ func (a *app) openSubagentList() {
 			if snap.Background {
 				detail += " · 后台"
 			}
+			if snap.Worktree != nil {
+				// Where its changes live: a worktree of its own, on a
+				// branch of its own, kept after the run.
+				detail += " · 分支 " + snap.Worktree.Branch
+				if snap.Worktree.Dir != "" {
+					detail += "（" + truncate(snap.Worktree.Dir, 48) + "）"
+				}
+			}
 			rows = append(rows, dialogRow{Label: label, Detail: detail})
 		}
 		if len(rows) == 0 {

@@ -992,6 +992,9 @@ function renderEvent(ev) {
           if (card.runs++ > 0) card.body.append(h("div", { class: "sub" }, "— 继续 —"));
         } else {
           card.body.append(h("div", { class: "sub" }, `${label} · ${ev.model} · ${ev.tool_calls} 次工具调用 · ${ev.seconds}s`));
+          // An isolated subagent's changes live in its own worktree, on a
+          // branch of its own: say where they are.
+          if (ev.worktree) card.body.append(h("div", { class: "sub" }, `它的改动在 git worktree ${ev.worktree.dir}（分支 ${ev.worktree.branch}）`));
           if (ev.report) card.body.append(h("pre", {}, ev.report));
         }
         break;

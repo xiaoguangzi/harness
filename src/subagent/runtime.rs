@@ -506,6 +506,13 @@ impl Child {
             "tool_calls": self.tool_calls.load(Ordering::Relaxed),
             "last_call": *self.last_call.lock().unwrap(),
             "seconds": took.as_secs(),
+            // Where an isolated subagent's changes live, so a frontend can
+            // point the user at its branch; null for one working in the
+            // conversation's own checkout.
+            "worktree": self.worktree.as_ref().map(|w| json!({
+                "branch": w.branch,
+                "dir": w.dir.display().to_string(),
+            })),
         })
     }
 

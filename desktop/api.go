@@ -123,16 +123,24 @@ type ToolInfo struct {
 
 // SubagentSnapshot is what the harness says about one subagent of a task.
 type SubagentSnapshot struct {
-	ID          string  `json:"id"`
-	AgentType   string  `json:"agent_type"`
-	Description string  `json:"description"`
-	Label       string  `json:"label"`
-	Model       string  `json:"model"`
-	Status      string  `json:"status"`
-	Background  bool    `json:"background"`
-	ToolCalls   int     `json:"tool_calls"`
-	LastCall    *string `json:"last_call"`
-	Seconds     int64   `json:"seconds"`
+	ID          string            `json:"id"`
+	AgentType   string            `json:"agent_type"`
+	Description string            `json:"description"`
+	Label       string            `json:"label"`
+	Model       string            `json:"model"`
+	Status      string            `json:"status"`
+	Background  bool              `json:"background"`
+	ToolCalls   int               `json:"tool_calls"`
+	LastCall    *string           `json:"last_call"`
+	Seconds     int64             `json:"seconds"`
+	Worktree    *SubagentWorktree `json:"worktree"`
+}
+
+// SubagentWorktree is where an isolated subagent's changes live: the git
+// worktree it works in, on a branch of its own.
+type SubagentWorktree struct {
+	Branch string `json:"branch"`
+	Dir    string `json:"dir"`
 }
 
 // Checkpoint is a prompt a conversation can be rewound back to.

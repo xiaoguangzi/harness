@@ -66,6 +66,10 @@ type subagentState struct {
 	Running     bool
 	Background  bool
 	Description string
+	// Where an isolated subagent's changes live: its worktree's branch
+	// and directory, "" for one working in the conversation's checkout.
+	WorktreeBranch string
+	WorktreeDir    string
 }
 
 // chatItem is one row of the transcript. Its text, result and state are
@@ -154,6 +158,7 @@ type app struct {
 	configErr    *ui.Signal[string]
 	configPath   *ui.Signal[string]
 	workspace    *ui.Signal[string]
+	git          *ui.Signal[gitState] // the workspace's checkout, for the sidebar's branch chip
 	query        *ui.Signal[string]   // the sidebar's search
 	sidebarOpen  *ui.Signal[bool]     // whether the sidebar shows
 	sidebarWidth *ui.Signal[float32]  // the split's first pane
@@ -342,6 +347,7 @@ func newApp(opts backendOptions) *app {
 		configErr:        ui.NewSignal(""),
 		configPath:       ui.NewSignal(""),
 		workspace:        ui.NewSignal(opts.Workspace),
+		git:              ui.NewSignal(gitState{}),
 		query:            ui.NewSignal(""),
 		sidebarOpen:      ui.NewSignal(true),
 		sidebarWidth:     ui.NewSignal(float32(272)),
@@ -640,6 +646,30 @@ func (a *app) startServer(workspace string) {
 		})
 		a.refresh()
 		a.refreshGitIndex()
+		a.refreshGit()
+	}()
+}
+
+// refreshGit reads the workspace's checkout for the sidebar's branch
+// chip. The AI may check out or commit while a turn runs, so the poll
+// loop keeps it current; a directory that is no longer a repository
+// (or not one yet) simply shows no chip.
+func (a *app) refreshGit() {
+	go func() {
+		dir := a.workspace.Peek()
+		if dir == "" {
+			return
+		}
+		g, err := readGitState(dir)
+		a.post(func() {
+			if a.workspace.Peek() != dir {
+				return
+			}
+			if err != nil {
+				g = gitState{}
+			}
+			a.git.Set(g)
+		})
 	}()
 }
 
@@ -651,6 +681,7 @@ func (a *app) restartBackend(workspace string) {
 	a.tasks.Set(nil)
 	a.sessions.Set(nil)
 	a.gitIndex.Set(nil)
+	a.git.Set(gitState{})
 	a.query.Set("")
 	a.phase.Set("starting")
 	a.banner.Set("")
@@ -674,6 +705,7 @@ func (a *app) pollLoop() {
 	for range t.C {
 		if a.client() != nil {
 			a.refresh()
+			a.refreshGit()
 		}
 	}
 }
@@ -1362,6 +1394,11 @@ func (a *app) fillSubagent(it *chatItem, ev map[string]any) {
 	}
 	st.Seconds = asInt64(ev["seconds"])
 	st.Background = asBool(ev["background"])
+	// An isolated subagent names the worktree its changes live in.
+	if wt, ok := ev["worktree"].(map[string]any); ok {
+		st.WorktreeBranch = asString(wt["branch"])
+		st.WorktreeDir = asString(wt["dir"])
+	}
 	it.Sub.Set(st)
 }
 
@@ -1379,6 +1416,9 @@ func (a *app) applySubagent(snap SubagentSnapshot) {
 	}
 	if snap.LastCall != nil {
 		ev["last_call"] = *snap.LastCall
+	}
+	if snap.Worktree != nil {
+		ev["worktree"] = map[string]any{"branch": snap.Worktree.Branch, "dir": snap.Worktree.Dir}
 	}
 	it := a.subagentCard(snap.ID, snap.Label)
 	a.fillSubagent(it, ev)
