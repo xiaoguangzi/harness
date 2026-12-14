@@ -61,7 +61,7 @@ func groupChanges(changes []*chatItem) []reviewFile {
 
 func (a *app) reviewButton() {
 	ui.Show(func() bool { return len(a.changes.Get()) != 0 }, func() {
-		ui.Button("").Label("审阅文件改动").Style(pickerStyle, s.Gap(6), s.Align(s.Center)).OnClick(func() {
+		ui.Button("").Label("审阅文件改动").Style(pickerStyle, softChipStyle, s.Gap(6), s.Align(s.Center)).OnClick(func() {
 			changes := a.changes.Peek()
 			if len(changes) > 0 {
 				a.review.Set(changes[len(changes)-1])
@@ -88,9 +88,11 @@ func (a *app) reviewDialog() {
 		selected := ui.NewSignal(initial)
 		split := ui.NewSignal(false)
 		panel.Style(s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(1350), s.MaxHeight(960), s.Padding(0), s.Radius(16), s.Gap(0), s.Overflow(s.Clip))
-		ui.Row().Style(s.Align(s.Center), s.Padding(12, 16), s.Gap(10)).Children(func() {
-			ui.Icon(iconCode).Style(s.Width(18), s.Height(18), s.TextColor(s.Palette.Accent))
-			ui.Text("文件改动").Style(titleStyle)
+		ui.Row().Style(s.Align(s.Center), s.Padding(14, 16), s.Gap(10)).Children(func() {
+			ui.Row().Style(iconBadgeStyle).Children(func() {
+				ui.Icon(iconCode).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Accent))
+			})
+			ui.Text("文件改动").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 			ui.Text(func() string {
 				changes := a.changes.Get()
 				return fmt.Sprintf("%d 个文件 · %d 次操作", len(groupChanges(changes)), len(changes))
@@ -99,8 +101,8 @@ func (a *app) reviewDialog() {
 		})
 		ui.Box().Style(dividerStyle)
 		ui.Row().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.ScrollView().Style(s.Width(214), s.Height(s.Fill), s.Background(s.Palette.SurfaceHover), s.Padding(10, 8),
-				s.BorderWidth(0, 1, 0, 0), s.BorderColor(s.Palette.Border)).Children(func() {
+			ui.ScrollView().Style(s.Width(222), s.Height(s.Fill), s.Background(sidebarBg), s.Padding(10, 8),
+				s.BorderWidth(0, 1, 0, 0), s.BorderColor(hairline)).Children(func() {
 				ui.Column().Style(s.Gap(8)).Children(func() {
 					ui.Dynamic(func() {
 						for _, file := range groupChanges(a.changes.Get()) {
@@ -153,7 +155,7 @@ func (a *app) reviewDetail(it *chatItem, split *ui.Signal[bool]) {
 					return "统一视图"
 				}
 				return "左右对照"
-			}).Style(pickerStyle).OnClick(func() { split.Set(!split.Peek()) })
+			}).Style(pickerStyle, softChipStyle).OnClick(func() { split.Set(!split.Peek()) })
 		}
 	})
 	ui.Box().Style(dividerStyle)

@@ -35,6 +35,9 @@ func awaitPreview(t *testing.T, tt *ui.Tester, label string, count int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
+		// FollowEnd animates; move the test clock so the list settles on
+		// the new attachments within the deadline.
+		tt.Advance(20 * time.Millisecond)
 		tt.Frame()
 		seen := 0
 		for _, text := range tt.Texts() {
@@ -43,6 +46,10 @@ func awaitPreview(t *testing.T, tt *ui.Tester, label string, count int) {
 			}
 		}
 		if seen >= count {
+			// Let a smooth follow-end settle before the test reaches for
+			// one of the rows it may still be gliding into view.
+			tt.Advance(300 * time.Millisecond)
+			tt.Frame()
 			return
 		}
 		time.Sleep(5 * time.Millisecond)

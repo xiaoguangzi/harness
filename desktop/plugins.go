@@ -653,7 +653,7 @@ func (a *app) pluginDiscoverSection() {
 	ui.Column().Style(s.Gap(4)).Children(func() {
 		ui.Text("发现").Style(sectionStyle, s.Padding(0))
 		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-			ui.Select(a.pluginAvailMarket, marketplaceNames(a.pluginAvailable.Get())).Style(s.FontSize(12), s.Width(240))
+			ui.Select(a.pluginAvailMarket, a.pluginMarketNames).Style(s.FontSize(12), s.Width(240))
 			ui.TextInput(a.pluginSearch).Placeholder("搜索插件").Style(s.FontSize(12), s.Grow(1))
 		})
 		ui.Show(func() bool { return a.selectedMarketErr() != "" }, func() {
@@ -737,7 +737,7 @@ func (a *app) pluginDiscoverRow(p AvailablePlugin) {
 // with the settings form its userConfig builds.
 func (a *app) pluginDialog() {
 	ui.Dialog(a.pluginAsk, func(panel ui.Element) {
-		panel.Style(s.Width(560), s.MaxWidth(640), s.MaxHeight(700), s.Padding(16), s.Gap(10))
+		panel.Style(s.Width(560), s.MaxWidth(640), s.MaxHeight(700), dialogPanelStyle)
 		panel.Children(func() { a.pluginDialogPane() })
 	})
 }
@@ -754,7 +754,7 @@ func (a *app) pluginDialogPane() {
 				default:
 					return "插件详情"
 				}
-			}).Style(s.FontSize(15), s.FontWeight(s.Bold))
+			}).Style(s.FontSize(16), s.FontWeight(s.Semibold))
 			ui.Show(func() bool { return a.pluginBusy.Get() }, func() { ui.Spinner() })
 			ui.Box().Style(s.Grow(1))
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).

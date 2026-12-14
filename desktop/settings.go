@@ -509,16 +509,22 @@ func (a *app) settingsDialog() {
 		// The panel fills the window up to a cap, so the panes' fields
 		// stay inside the dialog however the window is sized.
 		panel.Style(s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(920), s.MaxHeight(700),
-			s.Padding(16), s.Gap(10))
+			dialogPanelStyle)
 		panel.Children(func() { a.settingsPane() })
 	})
 }
 
 func (a *app) settingsPane() {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(8)).Children(func() {
-		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text("设置").Style(s.FontSize(16), s.FontWeight(s.Bold))
-			ui.Text(func() string { return a.configPath.Get() }).Style(tinyStyle, s.Grow(1), s.SingleLine(true))
+		ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(iconBadgeStyle).Children(func() {
+				ui.Icon(iconSettings).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Accent))
+			})
+			ui.Column().Style(s.Grow(1), s.Gap(1), s.MinWidth(0)).Children(func() {
+				ui.Text("设置").Style(s.FontSize(17), s.FontWeight(s.Semibold))
+				ui.Text(func() string { return a.configPath.Get() }).
+					Style(tinyStyle, s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()
+			})
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).OnClick(func() { a.settingsAsk.Set(false) })
 		})
 		ui.Tabs(a.settingsTab, "模型配置", "MCP 服务", "插件", "技能", "Agents", "工具", "DeepSeek", "JSON")
@@ -547,7 +553,7 @@ func (a *app) settingsPane() {
 // empty, a card's 编辑 opens it with the provider's current configuration.
 func (a *app) providerDialog() {
 	ui.Dialog(a.providerAsk, func(panel ui.Element) {
-		panel.Style(s.Width(560), s.MaxWidth(600), s.Padding(16), s.Gap(10))
+		panel.Style(s.Width(560), s.MaxWidth(600), dialogPanelStyle)
 		panel.Children(func() { a.providerDialogPane() })
 	})
 }
@@ -560,7 +566,7 @@ func (a *app) providerDialogPane() {
 					return "编辑供应商"
 				}
 				return "添加供应商"
-			}).Style(s.FontSize(15), s.FontWeight(s.Bold), s.Grow(1))
+			}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).
 				OnClick(func() { a.providerAsk.Set(false) })
 		})
@@ -619,7 +625,7 @@ func (a *app) dialogField(label string, value *ui.Signal[string], hint string, p
 // import stays for whole configs.
 func (a *app) mcpAddDialog() {
 	ui.Dialog(a.mcpAddAsk, func(panel ui.Element) {
-		panel.Style(s.Width(560), s.MaxWidth(600), s.MaxHeight(700), s.Padding(16), s.Gap(10))
+		panel.Style(s.Width(560), s.MaxWidth(600), s.MaxHeight(700), dialogPanelStyle)
 		panel.Children(func() { a.mcpAddPane() })
 	})
 }
@@ -627,7 +633,7 @@ func (a *app) mcpAddDialog() {
 func (a *app) mcpAddPane() {
 	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(10)).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text("添加 MCP 服务").Style(s.FontSize(15), s.FontWeight(s.Bold), s.Grow(1))
+			ui.Text("添加 MCP 服务").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).
 				OnClick(func() { a.mcpAddAsk.Set(false) })
 		})
@@ -730,7 +736,7 @@ func (a *app) addMcpForm() {
 // server's config takes the dialog's name field.
 func (a *app) mcpImportDialog() {
 	ui.Dialog(a.mcpAsk, func(panel ui.Element) {
-		panel.Style(s.Width(560), s.MaxWidth(600), s.Padding(16), s.Gap(10))
+		panel.Style(s.Width(560), s.MaxWidth(600), dialogPanelStyle)
 		panel.Children(func() { a.mcpImportPane() })
 	})
 }
@@ -738,7 +744,7 @@ func (a *app) mcpImportDialog() {
 func (a *app) mcpImportPane() {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text("导入 MCP 服务").Style(s.FontSize(15), s.FontWeight(s.Bold), s.Grow(1))
+			ui.Text("导入 MCP 服务").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).
 				OnClick(func() { a.mcpAsk.Set(false) })
 		})

@@ -90,9 +90,9 @@ func (a *app) chatRow(it *chatItem) {
 }
 
 func (a *app) userRow(it *chatItem) {
-	chatRowWrap(20, 6, func() {
+	chatRowWrap(22, 6, func() {
 		ui.Column().Style(userBubbleStyle, s.AlignSelf(s.End), s.MaxWidth(580)).Children(func() {
-			ui.Text(it.UserText).Style(s.FontSize(15))
+			ui.Text(it.UserText).Style(s.FontSize(15), s.LineHeight(1.5))
 			if it.Meta != "" {
 				ui.Text(it.Meta).Style(smallStyle).Unselectable()
 			}
@@ -101,7 +101,7 @@ func (a *app) userRow(it *chatItem) {
 }
 
 func (a *app) assistantRow(it *chatItem) {
-	chatRowWrap(10, 6, func() {
+	chatRowWrap(12, 8, func() {
 		markdown.Stream(it.Text, it.Done, &a.md).Style(s.MinWidth(0))
 	})
 }
@@ -119,7 +119,9 @@ func (a *app) activityRow(it *chatItem) {
 	chatRowWrap(4, 4, func() {
 		ui.Column().Style(s.MinWidth(0), s.Gap(4)).Children(func() {
 			ui.Button("").Label("执行记录").Style(quietButtonStyle, s.Width(s.Fill),
-				s.Justify(s.Start), s.Align(s.Center), s.Gap(8), s.Padding(6, 8)).
+				s.Justify(s.Start), s.Align(s.Center), s.Gap(8), s.Padding(5, 8), s.Radius(8),
+				s.BorderWidth(1), s.BorderColor(hairline), s.Background(s.Palette.Surface),
+				s.Hover(s.Background(s.Palette.SurfaceHover))).
 				OnClick(func() {
 					a.holdTranscript()
 					it.ActivityOpen.Update(func(open bool) bool { return !open })
@@ -131,7 +133,7 @@ func (a *app) activityRow(it *chatItem) {
 			a.attachmentStrip(it)
 			ui.Show(it.ActivityOpen.Get, func() {
 				ui.ScrollView().Style(s.MaxHeight(340), s.BorderWidth(0, 0, 0, 1),
-					s.BorderColor(s.Palette.Border), s.Padding(0, 6, 0, 10), s.MarginLeft(14)).Children(func() {
+					s.BorderColor(hairline), s.Padding(0, 6, 0, 10), s.MarginLeft(14)).Children(func() {
 					ui.For(it.Activity, func(tool *chatItem) string { return tool.ID }, func(tool *chatItem) {
 						a.toolCard(tool)
 					})
@@ -182,9 +184,9 @@ func (a *app) holdTranscript() {
 func toolIconChipTint(state string) s.Attr {
 	switch state {
 	case "pending":
-		return s.Of(s.Background(s.Palette.Accent.Alpha(0.12)), s.BorderColor(s.Palette.Accent.Alpha(0.3)))
+		return s.Of(s.Background(accentSoft))
 	case "error":
-		return s.Of(s.Background(s.Palette.Danger.Alpha(0.1)), s.BorderColor(s.Palette.Danger.Alpha(0.3)))
+		return s.Of(s.Background(dangerSoft))
 	}
 	return s.Of()
 }
@@ -200,8 +202,19 @@ func toolIconColor(state string) s.Color {
 }
 
 func (a *app) toolCard(it *chatItem) {
-	ui.Column().Style(s.MinWidth(0)).Children(func() {
-		ui.Button("").Label(toolVerb(it.ToolName)).Style(quietButtonStyle, toolHeadStyle, s.Width(s.Fill)).OnClick(func() {
+	fileChange := it.ToolName == "edit" || it.ToolName == "write"
+	outer := s.Of(s.MinWidth(0))
+	head := toolHeadStyle
+	body := toolBodyStyle
+	if fileChange {
+		// A file change is one card: its header and diff share the same
+		// surface, so it reads as a review item rather than a tool call.
+		outer = fileCardStyle
+		head = fileCardHeadStyle
+		body = fileCardBodyStyle
+	}
+	ui.Column().Style(outer).Children(func() {
+		ui.Button("").Label(toolVerb(it.ToolName)).Style(quietButtonStyle, head, s.Width(s.Fill)).OnClick(func() {
 			a.holdTranscript()
 			it.Open.Update(func(v bool) bool { return !v })
 		}).Children(func() {
@@ -213,7 +226,7 @@ func (a *app) toolCard(it *chatItem) {
 						return s.Of(s.TextColor(toolIconColor(it.ToolState.Get())))
 					}))
 			})
-			ui.Text(toolVerb(it.ToolName)).Style(s.FontSize(13), s.FontWeight(s.Bold), s.SingleLine(true))
+			ui.Text(toolVerb(it.ToolName)).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.SingleLine(true))
 			summary := it.Summary
 			if summary == "" {
 				summary = it.ToolInput
@@ -234,7 +247,7 @@ func (a *app) toolCard(it *chatItem) {
 			ui.Icon(iconChevron).Style(s.Width(13), s.Height(13), mutedStyle, disclosureStyle(it.Open))
 		})
 		ui.Show(func() bool { return it.Open.Get() }, func() {
-			ui.Column().Style(toolBodyStyle).Children(func() {
+			ui.Column().Style(body).Children(func() {
 				if it.ToolName == "edit" || it.ToolName == "write" {
 					// File changes show the CLI's diff; a failed one shows
 					// the error the tool reported, in red.
@@ -286,9 +299,9 @@ func toolStateLabel(state string) string {
 func (a *app) permissionCard(it *chatItem) {
 	chatRowWrap(4, 4, func() {
 		ui.Column().Style(
-			s.Padding(12, 14), s.Radius(12), s.Gap(8), s.MinWidth(0),
-			s.Background(s.Palette.Warning.Alpha(0.08)),
-			s.BorderWidth(1), s.BorderColor(s.Palette.Warning.Alpha(0.45)),
+			s.Padding(13, 14), s.Radius(12), s.Gap(8), s.MinWidth(0),
+			s.Background(warningSoft),
+			s.BorderWidth(1), s.BorderColor(s.Palette.Warning.Alpha(0.32)),
 		).Children(func() {
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				ui.Icon(iconShield).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Warning))
@@ -315,15 +328,15 @@ func (a *app) permissionCard(it *chatItem) {
 			ui.Show(func() bool { return !it.Perm.Get().Done }, func() {
 				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 					busy := func() bool { return it.Perm.Get().Busy }
-					ui.PrimaryButton("允许").Disabled(busy).OnClick(func() {
+					ui.PrimaryButton("允许").Style(s.FontSize(12)).Disabled(busy).OnClick(func() {
 						a.answerPermission(it, "allow")
 					})
 					if it.Suggestion != "" {
-						ui.Button("本会话都允许").Disabled(busy).OnClick(func() {
+						ui.Button("本会话都允许").Style(s.FontSize(12)).Disabled(busy).OnClick(func() {
 							a.answerPermission(it, "always")
 						})
 					}
-					ui.Button("拒绝").Style(s.TextColor(s.Palette.Danger)).Disabled(busy).OnClick(func() {
+					ui.Button("拒绝").Style(s.FontSize(12), s.TextColor(s.Palette.Danger)).Disabled(busy).OnClick(func() {
 						a.answerPermission(it, "deny")
 					})
 				})
@@ -355,9 +368,9 @@ func permissionAnswerLabel(answer string) string {
 func (a *app) questionCard(it *chatItem) {
 	chatRowWrap(4, 4, func() {
 		ui.Column().Style(
-			s.Padding(12, 14), s.Radius(12), s.Gap(8), s.MinWidth(0),
-			s.Background(s.Palette.Accent.Alpha(0.06)),
-			s.BorderWidth(1), s.BorderColor(s.Palette.Accent.Alpha(0.4)),
+			s.Padding(13, 14), s.Radius(12), s.Gap(8), s.MinWidth(0),
+			s.Background(accentSoft),
+			s.BorderWidth(1), s.BorderColor(s.Palette.Accent.Alpha(0.3)),
 		).Children(func() {
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				ui.Icon(iconQuestion).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
@@ -373,7 +386,7 @@ func (a *app) questionCard(it *chatItem) {
 				ui.Box().Style(s.Grow(1))
 				ui.Show(func() bool { return it.QState.Get().Busy }, func() { ui.Spinner() })
 			})
-			ui.Text(it.Question).Style(s.FontSize(14), s.FontWeight(s.Bold)).Selectable()
+			ui.Text(it.Question).Style(s.FontSize(14), s.FontWeight(s.Semibold)).Selectable()
 			ui.Show(func() bool { return !it.QState.Get().Done }, func() {
 				ui.Show(func() bool { return it.QState.Get().Status == "pending" }, func() {
 					a.questionForm(it)
@@ -395,8 +408,8 @@ func (a *app) questionForm(it *chatItem) {
 			ui.Row().Style(optionStyle, s.Gap(10)).OnClick(func() {
 				a.answerQuestion(it, map[string]any{"status": "selected", "index": index})
 			}).Children(func() {
-				ui.Row().Style(s.Width(22), s.Height(22), s.Radius(7), s.BorderWidth(1),
-					s.BorderColor(s.Palette.Border), s.Background(s.Palette.Surface), flexCenter).Children(func() {
+				ui.Row().Style(s.Width(22), s.Height(22), s.Radius(11), s.BorderWidth(1),
+					s.BorderColor(hairline), s.Background(s.Palette.Surface), flexCenter).Children(func() {
 					ui.Text(fmt.Sprint(index+1)).Style(tinyStyle, s.FontWeight(s.Bold))
 				})
 				ui.Column().Style(s.Grow(1), s.Gap(1), s.MinWidth(0)).Children(func() {
@@ -409,9 +422,9 @@ func (a *app) questionForm(it *chatItem) {
 		}
 		ui.TextArea(it.Custom).Lines(1, 4).
 			Placeholder("也可以自己填写回答…").
-			Style(s.Width(s.Fill))
+			Style(s.Width(s.Fill), s.MinHeight(40))
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.PrimaryButton("提交").Disabled(func() bool {
+			ui.PrimaryButton("提交").Style(s.FontSize(12)).Disabled(func() bool {
 				return it.QState.Get().Busy || strings.TrimSpace(it.Custom.Get()) == ""
 			}).OnClick(func() {
 				text := strings.TrimSpace(it.Custom.Peek())
@@ -420,7 +433,7 @@ func (a *app) questionForm(it *chatItem) {
 				}
 				a.answerQuestion(it, map[string]any{"status": "custom", "text": text})
 			})
-			ui.Button("取消").OnClick(func() {
+			ui.Button("取消").Style(s.FontSize(12)).OnClick(func() {
 				a.answerQuestion(it, map[string]any{"status": "cancelled"})
 			})
 		})
@@ -452,7 +465,7 @@ func (a *app) subagentRow(it *chatItem) {
 		ui.Column().Style(cardStyle).Children(func() {
 			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 				ui.Row().Style(s.Width(24), s.Height(24), s.Radius(7),
-					s.Background(s.Palette.Accent.Alpha(0.1)), flexCenter).Children(func() {
+					s.Background(accentSoft), flexCenter).Children(func() {
 					ui.Icon(iconAgent).Style(s.Width(14), s.Height(14), s.Dynamic(func() s.Attr {
 						if it.Sub.Get().Running {
 							return s.Of(s.TextColor(s.Palette.Accent))

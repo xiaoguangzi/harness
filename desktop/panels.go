@@ -27,7 +27,7 @@ type dialogRow struct {
 func (a *app) listDialog() {
 	ui.Dialog(a.listAsk, func(panel ui.Element) {
 		// The pane fills the panel, so its rows stay inside the dialog.
-		panel.Style(s.Width(600), s.MaxWidth(640), s.Padding(16), s.Gap(10))
+		panel.Style(s.Width(600), s.MaxWidth(640), dialogPanelStyle)
 		panel.Children(func() { a.listPane() })
 	})
 }
@@ -35,7 +35,7 @@ func (a *app) listDialog() {
 func (a *app) listPane() {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text(func() string { return a.listTitle.Get() }).Style(s.FontSize(15), s.FontWeight(s.Bold), s.Grow(1))
+			ui.Text(func() string { return a.listTitle.Get() }).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).OnClick(func() { a.listAsk.Set(false) })
 		})
 		ui.Box().Style(dividerStyle)
@@ -89,7 +89,7 @@ func (a *app) modelDialog() {
 	ui.Dialog(a.modelAsk, func(panel ui.Element) {
 		// The panel is wider than its default cap and the pane fills it,
 		// so the rows stay inside the dialog however many models there are.
-		panel.Style(s.Width(640), s.MaxWidth(680), s.Padding(16), s.Gap(10))
+		panel.Style(s.Width(640), s.MaxWidth(680), dialogPanelStyle)
 		panel.Children(func() { a.modelPane() })
 	})
 }
@@ -98,13 +98,14 @@ func (a *app) modelPane() {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 			ui.Row().Style(iconBadgeStyle).Children(func() {
-				ui.Icon(iconSparkles).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
+				ui.Icon(iconModel).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
 			})
-			ui.Text("模型").Style(s.FontSize(15), s.FontWeight(s.Bold), s.Grow(1))
+			ui.Text("模型").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).OnClick(func() { a.modelAsk.Set(false) })
 		})
 		ui.Text("和 CLI 的 /model 一致：主模型、思考强度与子代理模型。已有任务立即切换，新对话在发送时生效。").Style(smallStyle)
-		ui.SearchField(a.modelFilter).Placeholder("搜索模型或供应商…").Label("搜索模型").Style(s.FontSize(12))
+		ui.SearchField(a.modelFilter).Placeholder("搜索模型或供应商…").Label("搜索模型").
+			Style(s.FontSize(12.5), s.MinHeight(34), s.BorderColor(hairline))
 		ui.Box().Style(dividerStyle)
 		ui.ScrollView().Style(s.MaxHeight(460)).Children(func() {
 			ui.Column().Style(s.Gap(4), s.MinWidth(0)).Children(func() {
@@ -147,7 +148,7 @@ func (a *app) modelSection(title string, checked func() string, pick func(string
 		if g.Provider != "" {
 			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Padding(6, 10, 0, 10), s.MinWidth(0)).Children(func() {
 				ui.Box().Style(providerDotStyle, s.Background(providerColor(g.Provider)))
-				ui.Text(g.Provider).Style(tinyStyle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+				ui.Text(g.Provider).Style(tinyStyle, s.FontWeight(s.Medium), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 				ui.Text(fmt.Sprintf("%d 个模型", len(g.Models))).Style(tinyStyle)
 			})
 		}

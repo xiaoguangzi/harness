@@ -218,6 +218,7 @@ type app struct {
 	pluginMarkets      *ui.Signal[[]MarketplaceInfo]
 	pluginAvailable    *ui.Signal[[]AvailableMarketplace]
 	pluginAvailItems   *ui.Memo[[]AvailablePlugin]
+	pluginMarketNames  *ui.Memo[[]string]
 	pluginAvailMarket  *ui.Signal[string]
 	pluginSearch       *ui.Signal[string]
 	pluginBusy         *ui.Signal[bool]
@@ -494,6 +495,9 @@ func newApp(opts backendOptions) *app {
 		}
 		return out
 	}, availableEqual)
+	a.pluginMarketNames = ui.NewMemoFunc(func() []string {
+		return marketplaceNames(a.pluginAvailable.Get())
+	}, slices.Equal[[]string])
 	a.skillItems = ui.NewMemoFunc(func() []SkillInfo {
 		if info := a.info.Get(); info != nil {
 			return info.Skills

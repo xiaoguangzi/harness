@@ -12,37 +12,45 @@ import (
 var (
 	pageStyle = s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background))
 
-	wordmarkStyle = s.Of(s.FontSize(14), s.FontWeight(s.Bold))
+	wordmarkStyle = s.Of(s.FontSize(14), s.FontWeight(s.Semibold), s.LetterSpacing(-0.2))
 	mutedStyle    = s.TextColor(s.Palette.TextMuted)
 	smallStyle    = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 	tinyStyle     = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 	noteStyle     = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 	monoStyle     = s.Of(s.Font("monospace"), s.FontSize(12))
-	boldStyle     = s.Of(s.FontWeight(s.Bold))
-	titleStyle    = s.Of(s.FontSize(15), s.FontWeight(s.Bold), s.SingleLine(true), s.MinWidth(0))
+	boldStyle     = s.Of(s.FontWeight(s.Semibold))
+	titleStyle    = s.Of(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0))
 
 	quietButtonStyle = s.Of(s.Background(s.RGBA(0, 0, 0, 0)), s.BorderWidth(0),
 		s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.SurfaceHover)))
-	keycapStyle = s.Of(tinyStyle, s.Padding(2, 5), s.Radius(5),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.SingleLine(true))
+	keycapStyle = s.Of(tinyStyle, s.Padding(2, 5), s.Radius(6),
+		s.BorderWidth(1), s.BorderColor(hairline), s.SingleLine(true))
 
-	pillStyle = s.Of(s.Padding(2, 8), s.Radius(9), s.Background(s.Palette.Surface))
+	// pillStyle is a tag on a card: quietly tinted, never a second border.
+	pillStyle = s.Of(s.Padding(2, 7), s.Radius(6), s.Background(s.Palette.SurfaceHover))
 
-	// brandMarkStyle is the logo tile: the accent square with the mark in
-	// the sidebar's header, as the chat apps put their brand there.
+	// brandMarkStyle and heroMarkStyle are the logo tile: a warm gradient
+	// square carrying the monogram, small in the sidebar and large on the
+	// welcome screen, where it also glows.
 	brandMarkStyle = s.Of(
-		s.Width(26), s.Height(26), s.Radius(8),
-		s.Background(s.Palette.Accent), s.Align(s.Center), s.Justify(s.Center),
+		s.Width(28), s.Height(28), s.Radius(9), flexCenter,
+		ui.GradientFill(brandGradient),
+		s.Shadow(s.BoxShadow{Y: 2, Blur: 7, Color: emberGlow}),
+	)
+	heroMarkStyle = s.Of(
+		s.Width(60), s.Height(60), s.Radius(18), flexCenter,
+		ui.GradientFill(brandGradient),
+		s.Shadow(s.BoxShadow{Y: 10, Blur: 30, Color: emberGlow}),
 	)
 
-	sidebarHeadStyle = s.Of(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center), s.Padding(0, 10, 0, 14), s.MinHeight(56))
+	sidebarHeadStyle = s.Of(s.Direction(s.Horizontal), s.Gap(9), s.Align(s.Center), s.Padding(0, 10, 0, 14), s.MinHeight(56))
 
 	// workspaceChipStyle is the workspace switcher under the sidebar's
 	// header, a full-width row that reads as a button.
 	workspaceChipStyle = s.Of(
-		s.Direction(s.Horizontal), s.Gap(6), s.Align(s.Center),
+		s.Direction(s.Horizontal), s.Gap(7), s.Align(s.Center),
 		s.Padding(6, 10), s.Radius(9), s.Cursor(s.CursorPointer),
-		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Hover(s.Background(sidebarHover)),
 	)
 
 	// branchChipStyle is the branch switcher under the workspace chip,
@@ -52,39 +60,39 @@ var (
 	sidebarPadStyle = s.Of(s.Padding(8, 12, 6, 12), s.Gap(8))
 
 	sectionStyle = s.Of(
-		s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted),
-		s.Padding(12, 10, 2, 10), s.SingleLine(true),
+		s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+		s.Padding(14, 10, 4, 10), s.SingleLine(true), s.LetterSpacing(0.3),
 	)
 
 	// groupStyle is a date group's header inside 历史会话.
 	groupStyle = s.Of(
 		s.FontSize(10.5), s.TextColor(s.Palette.TextMuted),
-		s.Padding(8, 10, 2, 10), s.SingleLine(true),
+		s.Padding(8, 10, 3, 10), s.SingleLine(true),
 	)
 
 	rowStyle = s.Of(
-		s.Padding(7, 10), s.Radius(9), s.Cursor(s.CursorPointer), s.Gap(3),
-		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Padding(6, 8), s.Radius(9), s.Cursor(s.CursorPointer), s.Gap(6),
+		s.Hover(s.Background(sidebarHover)),
 	)
 
 	// rowActiveStyle tints the open row in the accent, so the selection
 	// reads at a glance.
-	rowActiveStyle = s.Of(s.Background(s.Palette.Accent.Alpha(0.12)))
+	rowActiveStyle = s.Of(s.Background(selectionBg))
 
 	cardStyle = s.Of(
-		s.Padding(10, 12), s.Radius(12), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Padding(10, 12), s.Radius(12), s.BorderWidth(1), s.BorderColor(hairline),
 		s.Background(s.Palette.Surface), s.Gap(6),
 	)
 
 	userBubbleStyle = s.Of(
-		s.Padding(12, 16), s.Radius(16, 16, 5, 16), s.MinWidth(0),
-		s.Background(s.Palette.SurfaceHover), s.Gap(6),
+		s.Padding(10, 15), s.Radius(16, 16, 6, 16), s.MinWidth(0),
+		s.Background(bubbleBg), s.Gap(6),
 	)
 
 	taskHeadStyle = s.Of(
-		s.Direction(s.Horizontal), s.Gap(10), s.Align(s.Center),
-		s.Padding(0, 16, 0, 18), s.MinHeight(56),
-		s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+		s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center),
+		s.Padding(0, 14, 0, 18), s.MinHeight(54),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(hairline),
 	)
 
 	// composerCardStyle is the message box: one raised card around the
@@ -92,21 +100,21 @@ var (
 	// ringing in the accent while typed in.
 	composerCardStyle = s.Of(
 		s.Width(s.Fill), s.MaxWidth(chatMaxWidth), s.Gap(8),
-		s.Padding(12, 12, 9, 12), s.Radius(18),
+		s.Padding(14, 14, 10, 14), s.Radius(16),
 		s.Background(s.Palette.Surface),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-		s.Shadow(s.BoxShadow{Y: 2, Blur: 12, Color: s.RGBA(0, 0, 0, 0.07)}),
+		s.BorderWidth(1), s.BorderColor(hairline),
+		s.Shadow(s.BoxShadow{Y: 3, Blur: 16, Color: shadowSmall}),
 		s.FocusWithin(
-			s.Shadow(s.BoxShadow{Y: 5, Blur: 18, Color: s.RGBA(0, 0, 0, 0.12)}),
-			s.BorderColor(s.Palette.Accent.Alpha(0.45)),
+			s.Shadow(s.BoxShadow{Y: 5, Blur: 20, Color: shadowMedium}),
+			s.BorderColor(s.Palette.Accent.Alpha(0.5)),
 		),
 	)
 
 	composerStyle = s.Of(
-		s.Align(s.Center), s.Gap(7), s.Padding(10, chatGutter, 12, chatGutter),
+		s.Align(s.Center), s.Gap(8), s.Padding(12, chatGutter, 14, chatGutter),
 	)
 
-	dividerStyle = s.Of(s.Height(1), s.Background(s.Palette.Border))
+	dividerStyle = s.Of(s.Height(1), s.Background(hairline))
 
 	bannerStyle = s.Of(
 		s.Direction(s.Horizontal), s.Gap(10), s.Align(s.Center), s.Padding(9, 16),
@@ -114,8 +122,9 @@ var (
 	)
 
 	optionStyle = s.Of(
-		s.Padding(8, 10), s.Radius(9), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-		s.Cursor(s.CursorPointer), s.Gap(2), s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Padding(8, 10), s.Radius(10), s.BorderWidth(1), s.BorderColor(hairline),
+		s.Background(s.Palette.Surface), s.Cursor(s.CursorPointer), s.Gap(2),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
 	)
 
 	toolHeadStyle = s.Of(
@@ -128,55 +137,69 @@ var (
 	// tinted by the call's state.
 	toolIconChipStyle = s.Of(
 		s.Width(24), s.Height(24), s.Radius(7), flexCenter,
-		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Background(s.Palette.SurfaceHover),
 	)
 
 	// toolBodyStyle is the panel a tool call opens into: input and result
 	// on the surface, inset from the row.
 	toolBodyStyle = s.Of(
-		s.MarginTop(2), s.Padding(10, 12), s.Radius(10), s.Gap(8), s.MinWidth(0),
-		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.MarginTop(2), s.Padding(10, 12), s.Radius(12), s.Gap(8), s.MinWidth(0),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline),
+	)
+
+	// fileCardStyle makes an edit or write one card: a quiet header over
+	// its diff, instead of a header row with a separate panel under it.
+	fileCardStyle = s.Of(
+		s.Width(s.Fill), s.Gap(0), s.Radius(12), s.Overflow(s.Clip),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline),
+	)
+	fileCardHeadStyle = s.Of(toolHeadStyle, s.Padding(8, 10), s.Radius(0))
+	fileCardBodyStyle = s.Of(
+		s.Padding(10, 12), s.Gap(8), s.MinWidth(0),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(hairline),
 	)
 
 	chipStyle = s.Of(
-		s.Padding(6, 12), s.Radius(999), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Padding(5, 11), s.Radius(999), s.BorderWidth(1), s.BorderColor(hairline),
 		s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.SurfaceHover)),
 		s.FontSize(12), s.TextColor(s.Palette.TextMuted),
 	)
 
 	pickerStyle = s.Of(
-		s.FontSize(12), s.Padding(3, 8), s.Radius(8),
+		s.FontSize(12), s.Padding(4, 8), s.Radius(8),
 		s.Cursor(s.CursorPointer), s.SingleLine(true),
+		s.Background(s.RGBA(0, 0, 0, 0)), s.BorderWidth(0),
 		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
 	)
 
 	// roundBtnStyle is the composer's round send and stop buttons.
 	roundBtnStyle = s.Of(
-		s.Width(32), s.Height(32), s.Radius(16), s.Padding(0),
+		s.Width(34), s.Height(34), s.Radius(17), s.Padding(0),
 		s.Justify(s.Center), s.Align(s.Center), s.Cursor(s.CursorPointer),
 	)
 
 	rewindRowStyle = s.Of(
-		s.Padding(8, 10), s.Radius(8), s.Gap(8), s.Align(s.Center),
+		s.Padding(8, 10), s.Radius(9), s.Gap(8), s.Align(s.Center),
 		s.Hover(s.Background(s.Palette.SurfaceHover)),
 	)
 
 	// The composer's completion menu and the dialogs' rows.
 	compMenuStyle = s.Of(
-		s.Gap(1), s.Padding(5), s.Radius(12),
-		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-		s.Shadow(s.BoxShadow{Y: 4, Blur: 16, Color: s.RGBA(0, 0, 0, 0.12)}),
+		s.Gap(1), s.Padding(6), s.Radius(14),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline),
+		s.Shadow(s.BoxShadow{Y: 4, Blur: 18, Color: shadowMedium}),
 	)
 
 	compRowStyle = s.Of(
-		s.Padding(5, 8), s.Radius(6), s.Gap(6), s.Align(s.Center), s.MinWidth(0),
+		s.Padding(6, 8), s.Radius(8), s.Gap(8), s.Align(s.Center), s.MinWidth(0),
 		s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.SurfaceHover)),
 	)
 
-	compSelStyle = s.Of(s.Background(s.Palette.Accent.Alpha(0.13)))
+	compSelStyle = s.Of(s.Background(selectionBg))
 
 	listRowStyle = s.Of(
-		s.Padding(8, 10), s.Radius(8), s.Gap(8), s.Align(s.Center), s.MinWidth(0),
+		s.Padding(9, 10), s.Radius(9), s.Gap(8), s.Align(s.Center), s.MinWidth(0),
 		s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.SurfaceHover)),
 	)
 
@@ -187,11 +210,11 @@ var (
 
 	// pickRowSelStyle tints the picked row in the accent, so the choice
 	// reads at a glance instead of a grey band.
-	pickRowSelStyle = s.Of(s.Background(s.Palette.Accent.Alpha(0.1)))
+	pickRowSelStyle = s.Of(s.Background(selectionBg))
 
 	chipSelStyle = s.Of(
-		s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.TextColor(s.Palette.Accent),
-		s.Background(s.Palette.Accent.Alpha(0.1)),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Accent.Alpha(0.55)), s.TextColor(s.Palette.Accent),
+		s.Background(accentSoft),
 	)
 
 	// providerDotStyle is the colored dot naming a provider.
@@ -199,7 +222,7 @@ var (
 
 	// iconBadgeStyle is a dialog title's icon in a tinted rounded square.
 	iconBadgeStyle = s.Of(
-		s.Padding(5), s.Radius(8), s.Background(s.Palette.Accent.Alpha(0.12)),
+		s.Padding(6), s.Radius(9), s.Background(accentSoft),
 		s.Align(s.Center), s.Justify(s.Center),
 	)
 
@@ -207,15 +230,30 @@ var (
 	flexCenter = s.Of(s.Align(s.Center), s.Justify(s.Center))
 
 	suggestionStyle = s.Of(quietButtonStyle,
-		s.Padding(7, 10), s.Radius(999), s.Gap(7), s.Justify(s.Start), s.Align(s.Center),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Background(s.Palette.Surface),
+		s.Padding(9, 12), s.Radius(12), s.Gap(9), s.Justify(s.Start), s.Align(s.Center),
+		s.BorderWidth(1), s.BorderColor(hairline), s.Background(s.Palette.Surface),
+	)
+
+	// softChipStyle is a quiet bordered button in a header or a card.
+	softChipStyle = s.Of(
+		s.Padding(5, 10), s.Radius(999), s.BorderWidth(1), s.BorderColor(hairline),
+		s.Background(s.Palette.Surface), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(s.Palette.SurfaceHover)), s.SingleLine(true),
+	)
+
+	// dialogPanelStyle is the chrome of the dialogs: roomier than the
+	// framework's default, squared off less hard, and quiet in its rule.
+	dialogPanelStyle = s.Of(
+		s.Padding(20), s.Gap(12), s.Radius(16),
+		s.BorderWidth(1), s.BorderColor(hairline),
+		s.Shadow(s.BoxShadow{Y: 14, Blur: 44, Color: shadowMedium}),
 	)
 )
 
 // warningTint and dangerTint wash a banner in its color without shouting.
 var (
-	warningTint = s.Background(s.Palette.Warning.Alpha(0.12))
-	dangerTint  = s.Background(s.Palette.Danger.Alpha(0.1))
+	warningTint = s.Background(warningSoft)
+	dangerTint  = s.Background(dangerSoft)
 )
 
 func stateColor(status string) s.Color {
@@ -253,9 +291,9 @@ func (a *app) view() {
 // header and the composer's controls.
 func (a *app) iconButton(svg *ui.SVG, tip string, onClick func()) ui.Element {
 	return ui.Button("").Label(tip).Tooltip(tip).OnClick(onClick).
-		Style(quietButtonStyle, s.Width(28), s.Height(28), s.Padding(0), s.Radius(8), flexCenter).
+		Style(quietButtonStyle, s.Width(30), s.Height(30), s.Padding(0), s.Radius(9), flexCenter).
 		Children(func() {
-			ui.Icon(svg).Style(s.Width(15), s.Height(15))
+			ui.Icon(svg).Style(s.Width(16), s.Height(16))
 		})
 }
 
@@ -293,37 +331,37 @@ func (a *app) sidebarPane() {
 		return groupSessionsByDate(sessions.Get())
 	}, sessionGroupsEqual)
 	bar := ui.Current().TitleBar()
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Background(s.Palette.SurfaceHover)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Background(sidebarBg)).Children(func() {
 		ui.Row().DragWindow().Style(sidebarHeadStyle, s.Dynamic(func() s.Attr {
 			b := bar.Get()
 			return s.Of(s.PaddingLeft(max(14, b.Left+8)), s.MinHeight(max(56, b.Bottom+8)))
 		})).Children(func() {
 			ui.Row().Style(brandMarkStyle).Children(func() {
-				ui.Icon(iconSparkles).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.AccentText))
+				ui.Icon(iconBrand).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.AccentText))
 			})
 			ui.Text("Harness").Style(wordmarkStyle, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 			a.iconButton(iconPanel, "收起侧栏", func() { a.sidebarOpen.Set(false) })
 		})
-		ui.Row().Style(s.Padding(0, 12, 2, 12)).Children(func() {
+		// The workspace and branch sit together as the sidebar's context:
+		// where the next prompt runs and where its changes land.
+		ui.Column().Style(s.Padding(0, 10, 2, 10), s.Gap(1)).Children(func() {
 			ui.Button("").Label("切换工作区").Style(quietButtonStyle, workspaceChipStyle, s.Width(s.Fill), s.Justify(s.Start)).
 				Tooltip(func() string { return a.workspace.Get() }).
 				OnClick(a.chooseWorkspace).Children(func() {
-				ui.Icon(iconFolder).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+				ui.Icon(iconFolder).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
 				ui.Text(func() string {
 					name := workspaceName(a.workspace.Get())
 					if name == "" {
 						return "选择工作区"
 					}
 					return name
-				}).Style(smallStyle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+				}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 				ui.Icon(iconChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
 			})
-		})
-		// The branch chip: where the checkout stands now — and so where
-		// the AI's changes land — with a picker to switch branches. It
-		// stays hidden outside a git repository.
-		ui.Show(func() bool { return a.git.Get().Branch != "" || a.git.Get().Sha != "" }, func() {
-			ui.Row().Style(s.Padding(0, 12, 4, 12)).Children(func() {
+			// The branch chip: where the checkout stands now — and so where
+			// the AI's changes land — with a picker to switch branches. It
+			// stays hidden outside a git repository.
+			ui.Show(func() bool { return a.git.Get().Branch != "" || a.git.Get().Sha != "" }, func() {
 				ui.Button("").Label("切换分支").Style(quietButtonStyle, branchChipStyle, s.Width(s.Fill), s.Justify(s.Start)).
 					Tooltip(func() string {
 						g := a.git.Get()
@@ -333,30 +371,32 @@ func (a *app) sidebarPane() {
 						return "点击切换分支"
 					}).
 					OnClick(a.openBranchPicker).Children(func() {
-					ui.Icon(iconBranch).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+					ui.Icon(iconBranch).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
 					ui.Text(func() string { return a.git.Get().label() }).
-						Style(smallStyle, s.SingleLine(true), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
+						Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Grow(1), s.MinWidth(0)).TooltipTruncated()
 					ui.Icon(iconChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
 				})
 			})
 		})
 		ui.Column().Style(sidebarPadStyle).Children(func() {
-			ui.Button("").Label("新对话").Style(s.Width(s.Fill), s.MinHeight(35), s.Padding(5, 9),
-				s.Justify(s.Start), s.Gap(8), s.Background(s.Palette.Surface), s.BorderColor(s.Palette.Border)).
+			ui.Button("").Label("新对话").Style(s.Width(s.Fill), s.MinHeight(36), s.Padding(6, 10),
+				s.Radius(10), s.Justify(s.Start), s.Gap(8), s.Background(accentSoft),
+				s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.Accent.Alpha(0.16)))).
 				OnClick(a.startConversation).Children(func() {
 				ui.Icon(iconPencil).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
-				ui.Text("新对话").Style(s.Grow(1), s.FontSize(13), s.FontWeight(s.Bold))
+				ui.Text("新对话").Style(s.Grow(1), s.FontSize(13), s.FontWeight(s.Semibold))
 				ui.Text(shortcutLabel("N")).Style(keycapStyle)
 			})
 			a.searchEl = ui.SearchField(a.query).Placeholder("搜索任务与会话").Label("搜索").
-				Tooltip("搜索会话（" + shortcutLabel("K") + "）").Style(s.FontSize(12))
+				Tooltip("搜索会话（"+shortcutLabel("K")+"）").
+				Style(s.FontSize(12.5), s.MinHeight(34), s.Background(s.Palette.Surface), s.BorderColor(hairline))
 			if a.focusSearchOnMount {
 				a.focusSearchOnMount = false
 				a.searchEl.AutoFocus()
 			}
 		})
 		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Padding(2, 6, 12, 6), s.Gap(1)).Children(func() {
+			ui.Column().Style(s.Padding(2, 4, 12, 4), s.Gap(1)).Children(func() {
 				ui.Show(func() bool { return len(tasks.Get()) > 0 }, func() {
 					ui.Text("任务").Style(sectionStyle)
 					ui.For(tasks, func(t TaskSummary) int64 { return t.ID }, func(t TaskSummary) {
@@ -388,7 +428,7 @@ func (a *app) sidebarPane() {
 
 func (a *app) sidebarFooter() {
 	ui.Row().Style(s.Padding(8, 10, 8, 14), s.Align(s.Center), s.Gap(7),
-		s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border)).Children(func() {
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(hairline)).Children(func() {
 		ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(func() s.Color {
 			switch a.phase.Get() {
 			case "ready":
@@ -412,38 +452,47 @@ func (a *app) sidebarFooter() {
 }
 
 func (a *app) taskRow(t TaskSummary) {
-	row := ui.Column().Style(rowStyle, s.Dynamic(func() s.Attr {
-		if a.selected.Get() == t.ID {
+	active := func() bool { return a.selected.Get() == t.ID }
+	row := ui.Row().Style(rowStyle, s.Dynamic(func() s.Attr {
+		if active() {
 			return rowActiveStyle
 		}
 		return s.Of()
 	})).OnClick(func() { a.openTask(t.ID) }).Children(func() {
-		ui.Row().Style(s.Gap(7), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-			ui.Show(func() bool { return taskActive(t) }, func() {
-				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(stateColor(t.Status)))
-			})
-			title := t.Title
-			if title == "" {
-				title = "未命名任务"
+		ui.Box().Style(s.Width(2), s.Height(28), s.Radius(1), s.Dynamic(func() s.Attr {
+			if active() {
+				return s.Background(s.Palette.Accent)
 			}
-			ui.Text(title).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
-			ui.Text(relativeTime(t.Created)).Style(tinyStyle)
-		})
-		ui.Row().Style(s.Gap(5), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-			ui.Show(func() bool { return taskActive(t) }, func() {
-				ui.Text(statusLabel(t.Status)).Style(tinyStyle, s.TextColor(stateColor(t.Status)))
-			})
-			ui.Show(func() bool { return t.Model != "" }, func() {
-				ui.Row().Style(s.Gap(4), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-					ui.Box().Style(providerDotStyle, s.Width(6), s.Height(6),
-						s.Background(providerColor(providerOf(t.Model))))
-					ui.Text(shortModel(t.Model)).Style(tinyStyle, s.SingleLine(true), s.Grow(1))
+			return s.Background(s.Transparent)
+		}))
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+				ui.Show(func() bool { return taskActive(t) }, func() {
+					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(stateColor(t.Status)))
 				})
-			}, func() {
-				ui.Box().Style(s.Grow(1))
+				title := t.Title
+				if title == "" {
+					title = "未命名任务"
+				}
+				ui.Text(title).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
+				ui.Text(relativeTime(t.Created)).Style(tinyStyle)
 			})
-			ui.Show(func() bool { return t.Agent != "" }, func() {
-				ui.Text(t.Agent).Style(tinyStyle, s.SingleLine(true))
+			ui.Row().Style(s.Gap(5), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+				ui.Show(func() bool { return taskActive(t) }, func() {
+					ui.Text(statusLabel(t.Status)).Style(tinyStyle, s.TextColor(stateColor(t.Status)))
+				})
+				ui.Show(func() bool { return t.Model != "" }, func() {
+					ui.Row().Style(s.Gap(4), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+						ui.Box().Style(providerDotStyle, s.Width(6), s.Height(6),
+							s.Background(providerColor(providerOf(t.Model))))
+						ui.Text(shortModel(t.Model)).Style(tinyStyle, s.SingleLine(true), s.Grow(1))
+					})
+				}, func() {
+					ui.Box().Style(s.Grow(1))
+				})
+				ui.Show(func() bool { return t.Agent != "" }, func() {
+					ui.Text(t.Agent).Style(tinyStyle, s.SingleLine(true))
+				})
 			})
 		})
 	})
@@ -455,30 +504,44 @@ func (a *app) taskRow(t TaskSummary) {
 }
 
 func (a *app) sessionRow(x SessionSummary) {
-	row := ui.Column().Style(rowStyle, s.Dynamic(func() s.Attr {
-		if a.status.Get().SessionID == x.ID || (x.Task != nil && *x.Task == a.selected.Get()) {
+	active := func() bool {
+		return a.status.Get().SessionID == x.ID || (x.Task != nil && *x.Task == a.selected.Get())
+	}
+	row := ui.Row().Style(rowStyle, s.Dynamic(func() s.Attr {
+		if active() {
 			return rowActiveStyle
 		}
 		return s.Of()
 	})).OnClick(func() { a.resumeSession(x.ID) }).Children(func() {
-		ui.Row().Style(s.Gap(7), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-			ui.Icon(iconMessage).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
-			title := x.Title
-			if title == "" {
-				title = "未命名会话"
+		ui.Box().Style(s.Width(2), s.Height(28), s.Radius(1), s.Dynamic(func() s.Attr {
+			if active() {
+				return s.Background(s.Palette.Accent)
 			}
-			ui.Text(title).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
-			ui.Text(relativeTime(x.Updated)).Style(tinyStyle)
-		})
-		ui.Row().Style(s.Gap(4), s.MinWidth(0)).Children(func() {
-			ui.Show(func() bool { return x.Model != "" }, func() {
-				ui.Text(shortModel(x.Model)).Style(tinyStyle, s.SingleLine(true), s.Grow(1))
-			}, func() {
-				ui.Box().Style(s.Grow(1))
+			return s.Background(s.Transparent)
+		}))
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+				title := x.Title
+				if title == "" {
+					title = "未命名会话"
+				}
+				ui.Text(title).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
+				ui.Text(relativeTime(x.Updated)).Style(tinyStyle)
 			})
-			if x.Messages > 0 {
-				ui.Text(fmt.Sprintf("%d 条消息", x.Messages)).Style(tinyStyle)
-			}
+			ui.Row().Style(s.Gap(5), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+				ui.Show(func() bool { return x.Model != "" }, func() {
+					ui.Row().Style(s.Gap(4), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+						ui.Box().Style(providerDotStyle, s.Width(6), s.Height(6),
+							s.Background(providerColor(providerOf(x.Model))))
+						ui.Text(shortModel(x.Model)).Style(tinyStyle, s.SingleLine(true), s.Grow(1))
+					})
+				}, func() {
+					ui.Box().Style(s.Grow(1))
+				})
+				if x.Messages > 0 {
+					ui.Text(fmt.Sprintf("%d 条消息", x.Messages)).Style(tinyStyle)
+				}
+			})
 		})
 	})
 	row.ContextMenu(func(m *ui.Menu) {
@@ -538,82 +601,101 @@ func (a *app) isWelcome() bool {
 func (a *app) taskHeader() {
 	bar := ui.Current().TitleBar()
 	ui.Row().DragWindow().Style(taskHeadStyle, s.Dynamic(func() s.Attr {
-		if a.sidebarOpen.Get() {
-			return s.Of()
+		attrs := []s.Attr{s.BorderColor(hairline)}
+		if a.isWelcome() {
+			// The welcome screen is its own page: no title or rule repeats
+			// what the centered hero already says.
+			attrs = append(attrs, s.BorderWidth(0), s.MinHeight(40), s.Padding(0, 10, 0, 10))
+		} else {
+			attrs = append(attrs, s.BorderWidth(0, 0, 1, 0))
 		}
-		b := bar.Get()
-		return s.Of(s.PaddingLeft(max(14, b.Left+8)), s.MinHeight(max(56, b.Bottom+8)))
+		if !a.sidebarOpen.Get() {
+			b := bar.Get()
+			attrs = append(attrs, s.PaddingLeft(max(14, b.Left+8)), s.MinHeight(max(52, b.Bottom+8)))
+		}
+		return s.Of(attrs...)
 	})).Children(func() {
 		ui.Show(func() bool { return !a.sidebarOpen.Get() }, func() {
 			a.iconButton(iconPanel, "显示侧栏", func() { a.sidebarOpen.Set(true) })
 			a.iconButton(iconPencil, "新对话", a.startConversation)
 		})
-		ui.Column().Style(s.Grow(1), s.Gap(3), s.MinWidth(0)).Children(func() {
-			ui.Text(func() string {
-				if a.selected.Get() == 0 {
-					return "新对话"
-				}
-				return orDefault(a.status.Get().Title, "未命名对话")
-			}).Style(titleStyle).TooltipTruncated()
-			ui.Show(func() bool { return a.selected.Get() != 0 }, func() {
-				ui.Row().Style(s.Gap(7), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3),
-						s.Background(func() s.Color { return stateColor(a.status.Get().Status) }))
-					ui.Text(func() string {
-						if a.loadingChat.Get() {
-							return "正在读取"
-						}
-						return statusLabel(a.status.Get().Status)
-					}).Style(tinyStyle, s.SingleLine(true))
-					ui.Text(func() string {
-						st := a.status.Get()
-						var meta []string
-						if st.Model != "" {
-							meta = append(meta, shortModel(st.Model))
-						}
-						if st.Effort != "" {
-							meta = append(meta, effortLabel(st.Effort))
-						}
-						if st.SubagentModel != "" {
-							meta = append(meta, "子代理 "+shortModel(st.SubagentModel))
-						}
-						if st.Agent != "" && st.Agent != "main" {
-							meta = append(meta, st.Agent)
-						}
-						if st.Pending > 0 {
-							meta = append(meta, fmt.Sprintf("%d 个后台任务", st.Pending))
-						}
-						return strings.Join(meta, " · ")
-					}).Style(tinyStyle, s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()
+		ui.Show(func() bool { return !a.isWelcome() }, func() {
+			ui.Column().Style(s.Grow(1), s.Gap(3), s.MinWidth(0)).Children(func() {
+				ui.Text(func() string {
+					if a.selected.Get() == 0 {
+						return "新对话"
+					}
+					return orDefault(a.status.Get().Title, "未命名对话")
+				}).Style(titleStyle).TooltipTruncated()
+				ui.Show(func() bool { return a.selected.Get() != 0 }, func() {
+					ui.Row().Style(s.Gap(7), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+						ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3),
+							s.Background(func() s.Color { return stateColor(a.status.Get().Status) }))
+						ui.Text(func() string {
+							if a.loadingChat.Get() {
+								return "正在读取"
+							}
+							return statusLabel(a.status.Get().Status)
+						}).Style(tinyStyle, s.SingleLine(true))
+						ui.Text(func() string {
+							st := a.status.Get()
+							var meta []string
+							if st.Model != "" {
+								meta = append(meta, shortModel(st.Model))
+							}
+							if st.Effort != "" {
+								meta = append(meta, effortLabel(st.Effort))
+							}
+							if st.SubagentModel != "" {
+								meta = append(meta, "子代理 "+shortModel(st.SubagentModel))
+							}
+							if st.Agent != "" && st.Agent != "main" {
+								meta = append(meta, st.Agent)
+							}
+							if st.Pending > 0 {
+								meta = append(meta, fmt.Sprintf("%d 个后台任务", st.Pending))
+							}
+							return strings.Join(meta, " · ")
+						}).Style(tinyStyle, s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()
+					})
 				})
 			})
 		})
+		ui.Show(a.isWelcome, func() { ui.Box().Style(s.Grow(1)) })
 		ui.Show(a.opening.Get, func() { ui.Spinner() })
-		a.reviewButton()
-		ui.Show(func() bool { return a.selected.Get() != 0 }, func() {
-			ui.PopoverMenuButton("⋯", func(m *ui.Menu) {
-				m.Item("回退到检查点…").OnClick(a.openRewind)
-				m.Item("删除任务…").Danger().OnClick(a.askDeleteSelected)
-				m.Separator()
-				m.Item("设置…").OnClick(a.openSettings)
-			}).Style(quietButtonStyle).Tooltip("对话操作")
+		ui.Show(func() bool { return !a.isWelcome() }, func() {
+			a.reviewButton()
+			ui.Show(func() bool { return a.selected.Get() != 0 }, func() {
+				ui.Button("").Label("对话操作").Tooltip("对话操作").
+					Style(quietButtonStyle, s.Width(30), s.Height(30), s.Padding(0), s.Radius(9), flexCenter).
+					Children(func() {
+						ui.Icon(iconMore).Style(s.Width(16), s.Height(16), mutedStyle)
+					}).
+					PopoverMenuButton(func(m *ui.Menu) {
+						m.Item("回退到检查点…").OnClick(a.openRewind)
+						m.Item("删除任务…").Danger().OnClick(a.askDeleteSelected)
+						m.Separator()
+						m.Item("设置…").OnClick(a.openSettings)
+					}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Align: s.End}})
+			})
 		})
 	})
 }
 
 func (a *app) emptyState() {
-	ui.Column().Style(s.Align(s.Center), s.Padding(10, chatGutter, 12, chatGutter)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(520), s.Align(s.Center), s.Gap(10)).Children(func() {
-			ui.Row().Style(s.Width(48), s.Height(48), s.Radius(14), s.Background(s.Palette.Accent.Alpha(0.13)), flexCenter).Children(func() {
-				ui.Icon(iconSparkles).Style(s.Width(24), s.Height(24), s.TextColor(s.Palette.Accent))
+	ui.Column().Style(s.Align(s.Center), s.Padding(6, chatGutter, 0, chatGutter)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(560), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(heroMarkStyle).Children(func() {
+				ui.Icon(iconBrand).Style(s.Width(30), s.Height(30), s.TextColor(s.Palette.AccentText))
 			})
-			ui.Text("今天想一起做什么？").Style(s.FontSize(30), s.FontWeight(s.Bold), s.TextAlign(s.Center))
+			ui.Text("今天想一起做什么？").Style(s.FontSize(32), s.FontWeight(s.Semibold),
+				s.TextAlign(s.Center), s.LetterSpacing(-0.4), s.MarginTop(22))
 			ui.Text(func() string {
 				return "你的编程代理 · " + orDefault(workspaceName(a.workspace.Get()), "当前工作区")
-			}).Style(mutedStyle, s.FontSize(14), s.SingleLine(true), s.MaxWidth(440)).TooltipTruncated()
+			}).Style(mutedStyle, s.FontSize(14), s.SingleLine(true), s.MaxWidth(440), s.MarginTop(6)).TooltipTruncated()
 			ui.Show(func() bool { return a.configErr.Get() != "" }, func() {
-				ui.Text("配置模型后即可开始。").Style(smallStyle)
-				ui.PrimaryButton("打开设置").OnClick(a.openSettings)
+				ui.Text("配置模型后即可开始。").Style(smallStyle, s.MarginTop(12))
+				ui.PrimaryButton("打开设置").Style(s.MarginTop(8)).OnClick(a.openSettings)
 			})
 		})
 	})
@@ -622,12 +704,12 @@ func (a *app) emptyState() {
 func (a *app) suggestions() {
 	ui.Row().Style(s.Wrap(true), s.Justify(s.Center), s.Gap(8), s.Padding(2, chatGutter, 0, chatGutter)).Children(func() {
 		for _, suggestion := range []struct {
-			Icon          *ui.SVG
-			Title, Prompt string
+			Icon                   *ui.SVG
+			Title, Caption, Prompt string
 		}{
-			{iconFile, "了解代码库", "解释这个代码库的结构，指出主要入口和关键模块。"},
-			{iconTerminal, "排查测试失败", "找出并修复失败的测试，说明根因并验证改动。"},
-			{iconPencil, "补充项目文档", "检查项目文档，补充缺失的运行步骤或使用示例。"},
+			{iconFile, "了解代码库", "解释结构与入口", "解释这个代码库的结构，指出主要入口和关键模块。"},
+			{iconTerminal, "排查测试失败", "定位根因并修复", "找出并修复失败的测试，说明根因并验证改动。"},
+			{iconPencil, "补充项目文档", "补齐运行步骤", "检查项目文档，补充缺失的运行步骤或使用示例。"},
 		} {
 			ui.Button("").Label(suggestion.Title).Style(suggestionStyle).OnClick(func() {
 				if strings.TrimSpace(a.draft.Peek()) == "" {
@@ -635,8 +717,13 @@ func (a *app) suggestions() {
 				}
 				a.focusComposer()
 			}).Children(func() {
-				ui.Icon(suggestion.Icon).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent))
-				ui.Text(suggestion.Title).Style(s.FontSize(13), s.SingleLine(true))
+				ui.Row().Style(s.Width(28), s.Height(28), s.Radius(9), s.Background(accentSoft), flexCenter).Children(func() {
+					ui.Icon(suggestion.Icon).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
+				})
+				ui.Column().Style(s.Gap(1), s.Align(s.Start)).Children(func() {
+					ui.Text(suggestion.Title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.SingleLine(true))
+					ui.Text(suggestion.Caption).Style(tinyStyle, s.SingleLine(true))
+				})
 			})
 		}
 	})

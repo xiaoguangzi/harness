@@ -18,16 +18,23 @@ type codeSnippet struct {
 
 func (a *app) configureMarkdown() {
 	a.md.Theme = &markdown.Theme{
-		FontSize: 15, LineHeight: 1.65, BlockSpacing: 0.86,
+		FontSize: 15, LineHeight: 1.72, BlockSpacing: 0.9,
+		Text: s.Palette.Text, Muted: s.Palette.TextMuted, Strong: s.Palette.Text,
+		Link: s.Palette.Accent, StrongWeight: s.Semibold,
+		Code: s.Palette.Text, CodeBackground: codeBg, CodeSize: 0.875, InlineCodeSize: 0.92,
+		ItemSpacing: 0.3,
 		Headings: [6]markdown.HeadingStyle{
-			{Size: 1.48, Weight: s.Bold, Top: 1.2, Bottom: 0.55},
-			{Size: 1.28, Weight: s.Bold, Top: 1.1, Bottom: 0.5},
-			{Size: 1.12, Weight: s.Bold, Top: 1, Bottom: 0.45},
+			{Size: 1.44, Weight: s.Semibold, Top: 1.35, Bottom: 0.6},
+			{Size: 1.26, Weight: s.Semibold, Top: 1.2, Bottom: 0.5},
+			{Size: 1.1, Weight: s.Semibold, Top: 1.05, Bottom: 0.45},
+			{Size: 1, Weight: s.Semibold, Top: 1, Bottom: 0.4},
 		},
-		CodeLineHeight: 1.5, CodeBlockPadding: 0.95,
-		CodeBackground: s.Palette.Accent.Alpha(0.09),
-		TableHeader:    s.Palette.SurfaceHover, TableStripe: s.Palette.Text.Alpha(0.025),
-		TableCellPadding: [2]float32{0.8, 0.48}, QuoteBar: s.Palette.Accent.Alpha(0.55),
+		CodeLineHeight: 1.55, CodeBlockPadding: 0.95,
+		CodeBlockBackground: s.Palette.Surface, CodeBlockBorder: hairline, CodeBlockRadius: 12,
+		TableHeader: s.Palette.SurfaceHover, TableStripe: s.Palette.Text.Alpha(0.025),
+		TableBorder: hairline, TableCellPadding: [2]float32{0.85, 0.5},
+		QuoteBar: s.Palette.Accent.Alpha(0.55), QuoteText: s.Palette.TextMuted,
+		Rule: hairline,
 	}
 	a.md.ShareSelection = true
 	a.md.Reveal = &markdown.Reveal{Unit: markdown.ByWord, CatchUp: 140 * time.Millisecond, Fade: 120 * time.Millisecond}
@@ -55,14 +62,14 @@ func (a *app) codeBlock(block *markdown.CodeBlockView) {
 	open := ui.NewSignal(true)
 	name := languageLabel(block.Language)
 	ui.Column().Role(ui.RoleGroup).Label("代码块 · "+name).Style(s.MinWidth(0), s.Radius(12),
-		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Overflow(s.Clip)).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Padding(4, 8), s.Gap(6), s.Background(s.Palette.SurfaceHover)).Children(func() {
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline), s.Overflow(s.Clip)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Padding(5, 10), s.Gap(6), s.Background(codeBg)).Children(func() {
 			ui.Button("").Label("展开或折叠代码").Tooltip("展开或折叠代码").Style(quietButtonStyle, s.Padding(4), s.Gap(6), s.MinWidth(0)).OnClick(func() {
 				a.holdTranscript()
 				open.Set(!open.Peek())
 			}).Children(func() {
 				ui.Icon(iconChevron).Style(s.Width(12), s.Height(12), mutedStyle, disclosureStyle(open))
-				ui.Text(name).Style(s.FontSize(12), boldStyle, s.SingleLine(true), s.MaxWidth(140)).Unselectable()
+				ui.Text(name).Style(s.FontSize(12), s.FontWeight(s.Medium), s.SingleLine(true), s.MaxWidth(140)).Unselectable()
 			})
 			ui.Text(func() string { return codeLines(block.Code()) }).Style(tinyStyle, s.SingleLine(true)).Unselectable()
 			ui.Spacer()

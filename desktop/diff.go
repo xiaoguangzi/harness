@@ -367,7 +367,7 @@ func (a *app) fileDiffBody(it *chatItem) {
 				ui.Text(fmt.Sprintf("−%d", d.Removed)).Style(monoStyle, s.TextColor(s.Palette.Danger), s.FontWeight(s.Bold))
 			}
 		})
-		ui.Box().Style(s.Height(1), s.Background(s.Palette.Border))
+		ui.Box().Style(s.Height(1), s.Background(hairline))
 		ui.ScrollView().Style(s.MaxHeight(340)).Children(func() {
 			ui.Column().Style(s.Gap(0), s.MinWidth(0)).Children(func() {
 				for _, r := range d.Rows {
@@ -400,10 +400,10 @@ func (a *app) diffRowView(r diffRow, width int) {
 	switch r.Kind {
 	case diffRowRemoved:
 		mark, color = "−", s.Palette.Danger
-		style = s.Of(monoStyle, s.TextColor(color), s.Background(color.Alpha(0.1)), s.SingleLine(true))
+		style = s.Of(monoStyle, s.TextColor(color), s.Background(dangerSoft), s.SingleLine(true))
 	case diffRowAdded:
 		mark, color = "+", s.Palette.Success
-		style = s.Of(monoStyle, s.TextColor(color), s.Background(color.Alpha(0.1)), s.SingleLine(true))
+		style = s.Of(monoStyle, s.TextColor(color), s.Background(successSoft), s.SingleLine(true))
 	}
 	ui.Text(fmt.Sprintf("%s %s %s %s", oldNum, newNum, mark, r.Text)).
 		Style(style).TooltipTruncated()

@@ -15,6 +15,12 @@ native traffic lights. The sidebar opens with ⌘B; ⌘K opens it and focuses
 session search, and ⌘N returns to the new-chat composer. The welcome screen
 centers the input and offers prompts that fill it without sending.
 
+The app's own look is warm paper with a single ember accent, in light and
+dark alike: the sidebar sits on its own paper, the Harness mark is a gradient
+monogram, secondary actions are quiet text buttons, and the welcome screen
+drops the conversation header in favor of a centered hero with the three
+prompts as small cards. The sidebar's open row carries an accent rail.
+
 The transcript and composer share a centered reading column in both light
 and dark mode. Consecutive tool calls collapse into **执行记录**, which shows
 how many calls are running or failed. Expand it to inspect individual calls
@@ -190,10 +196,10 @@ HARNESS_TEST_BIN=$PWD/../target/release/harness go test -run TestBackendWithHarn
 It sets `HARNESS_SANDBOX=0` because a test process may itself run inside a
 sandbox, where harness cannot start its own.
 
-To render light and dark welcome and chat previews with sample data, set
-`HARNESS_DESKTOP_PREVIEW_DIR` to an existing directory and run
-`go test -run TestDesktopPreview -count=1`. This does not read your chats or
-start a server.
+To render light and dark welcome, chat, card, dialog and settings previews
+with sample data, set `HARNESS_DESKTOP_PREVIEW_DIR` to an existing directory
+and run `go test -run TestDesktopPreview -count=1`. This does not read your
+chats or start a server.
 
 ## Settings
 

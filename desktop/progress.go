@@ -70,13 +70,20 @@ func (a *app) currentActivity() turnActivity {
 func (a *app) turnProgress() {
 	activity := ui.NewMemo(a.currentActivity)
 	ui.Show(func() bool { return activity.Get().label != "" }, func() {
-		ui.Row().Style(s.Width(s.Fill), s.MaxWidth(chatMaxWidth), s.Align(s.Center), s.Gap(8), s.Padding(0, 6), s.MinHeight(26)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.MaxWidth(chatMaxWidth), s.Align(s.Center), s.Gap(8),
+			s.Padding(4, 8), s.MinHeight(28), s.Radius(9),
+			s.Dynamic(func() s.Attr {
+				if activity.Get().prompt != nil {
+					return s.Background(warningSoft)
+				}
+				return s.Of()
+			})).Children(func() {
 			ui.Show(func() bool { return activity.Get().prompt != nil }, func() {
 				ui.Icon(iconQuestion).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Warning))
 			}, func() { ui.Spinner().Style(s.Width(14), s.Height(14)) })
 			ui.Text(func() string { return activity.Get().label }).Style(smallStyle, s.Grow(1), s.MinWidth(0), s.SingleLine(true)).TooltipTruncated()
 			ui.Show(func() bool { return activity.Get().prompt != nil }, func() {
-				ui.Button("前往处理").Style(pickerStyle).OnClick(func() {
+				ui.Button("前往处理").Style(pickerStyle, softChipStyle).OnClick(func() {
 					if i := slices.Index(a.transcript.Peek(), activity.Peek().prompt); i >= 0 && a.chatList != nil {
 						a.chatList.ScrollTo(i, s.Start, ui.Smooth)
 					}

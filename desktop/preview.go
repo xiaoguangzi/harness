@@ -139,8 +139,9 @@ func (a *app) attachmentStrip(group *chatItem) {
 				label := fmt.Sprintf("预览图片 %d", i+1)
 				ui.Button("").Label(label).Tooltip(orDefault(item.title, label)).Style(
 					s.Direction(s.Vertical), flexCenter, s.Width(0), s.Grow(1), s.MaxWidth(220), s.MinWidth(0),
-					s.Height(126), s.Padding(5), s.Radius(10), s.Cursor(s.CursorPointer),
-					s.Background(s.Palette.Surface), s.Hover(s.BorderColor(s.Palette.Accent)),
+					s.Height(132), s.Padding(6), s.Radius(12), s.Cursor(s.CursorPointer),
+					s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline),
+					s.Hover(s.BorderColor(s.Palette.Accent.Alpha(0.55)), s.Background(s.Palette.SurfaceHover)),
 				).OnClick(func() { a.gallery.Set(&imageGallery{images, i}) }).Children(func() {
 					previewImage(item, 480)
 				})
@@ -167,7 +168,7 @@ func (a *app) imageDialog() {
 			}
 			ui.Button("关闭").Label("关闭图片预览").Style(pickerStyle).OnClick(func() { a.gallery.Set(nil) })
 		})
-		ui.Column().Style(s.Grow(1), s.MinHeight(0), flexCenter, s.Background(s.Palette.SurfaceHover), s.Radius(8)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinHeight(0), flexCenter, s.Background(s.Palette.SurfaceHover), s.Radius(10)).Children(func() {
 			ui.DynamicOn(index.Get, func(i int) { previewImage(g.images[i], 3200) })
 		})
 	})

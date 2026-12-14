@@ -69,13 +69,13 @@ func effortLabel(effort string) string {
 }
 
 // effortColors give each level its own color, so the meter reads as an
-// intensity: calm green at low, the brand blurple at high, hot red at max.
+// intensity: calm green at low, the brand ember at high, hot red at max.
 var effortColors = map[string]s.Color{
-	"low":    s.Hex("#10b981"),
-	"medium": s.Hex("#0ea5e9"),
-	"high":   s.Hex("#c2603f"),
-	"xhigh":  s.Hex("#f59e0b"),
-	"max":    s.Hex("#ef4444"),
+	"low":    s.LightDark(s.Hex("#10b981"), s.Hex("#34d399")),
+	"medium": s.LightDark(s.Hex("#0ea5e9"), s.Hex("#38bdf8")),
+	"high":   s.LightDark(s.Hex("#b4542f"), s.Hex("#e1865a")),
+	"xhigh":  s.LightDark(s.Hex("#d98a0b"), s.Hex("#f5b942")),
+	"max":    s.LightDark(s.Hex("#dc3b3b"), s.Hex("#f87171")),
 }
 
 // effortMeter draws the effort as a signal-strength meter: five bars,

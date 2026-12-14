@@ -35,7 +35,8 @@ func (a *app) composer() {
 				ui.Show(a.canStop, func() {
 					ui.Button("").Label("停止").Tooltip("停止任务").
 						Style(roundBtnStyle, s.TextColor(s.Palette.Danger),
-							s.BorderWidth(1), s.BorderColor(s.Palette.Danger.Alpha(0.4))).
+							s.Background(dangerSoft), s.BorderWidth(1), s.BorderColor(s.Palette.Danger.Alpha(0.28)),
+							s.Hover(s.Background(s.Palette.Danger.Alpha(0.16)))).
 						OnClick(a.stopTask).Children(func() {
 						ui.Icon(iconStop).Style(s.Width(13), s.Height(13))
 					})
@@ -197,7 +198,8 @@ func (a *app) modelPicker() ui.Element {
 		Style(pickerStyle, quietButtonStyle, s.Gap(6), s.MaxWidth(225), s.MinWidth(0)).
 		OnClick(a.openModelPicker).
 		Children(func() {
-			ui.Icon(iconSparkles).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.Accent))
+			ui.Box().Style(providerDotStyle, s.Width(7), s.Height(7),
+				s.Background(func() s.Color { return providerColor(providerOf(a.modelChoice.Get())) }))
 			ui.Text(func() string {
 				if model := a.modelChoice.Get(); model != "" {
 					return truncate(shortModel(model), 26)
@@ -220,17 +222,22 @@ func orDefault(value, fallback string) string {
 
 // modePicker shows the permission mode and switches it.
 func (a *app) modePicker() ui.Element {
-	btn := ui.Button(func() string {
-		return permissionModeLabel(a.modeChoice.Get())
-	}).Style(pickerStyle, quietButtonStyle, s.Dynamic(func() s.Attr {
+	color := func() s.Color {
 		switch a.modeChoice.Get() {
 		case "plan":
-			return s.TextColor(s.Palette.Accent)
+			return s.Palette.Accent
 		case "bypassPermissions":
-			return s.TextColor(s.Palette.Warning)
+			return s.Palette.Warning
 		}
-		return s.TextColor(s.Palette.TextMuted)
-	})).Tooltip("权限模式")
+		return s.Palette.TextMuted
+	}
+	btn := ui.Button("").Label("权限模式").Tooltip("权限模式").
+		Style(pickerStyle, quietButtonStyle, s.Gap(5)).
+		Children(func() {
+			ui.Icon(iconShield).Style(s.Width(12), s.Height(12), s.TextColor(color))
+			ui.Text(func() string { return permissionModeLabel(a.modeChoice.Get()) }).
+				Style(s.FontSize(12), s.SingleLine(true), s.TextColor(color))
+		})
 	btn.PopoverMenu(func(m *ui.Menu) {
 		for _, mode := range permissionModes {
 			mode := mode
@@ -260,7 +267,7 @@ func (a *app) dialogs() {
 		ui.AlertButton{Label: "删除", Destructive: true, OnClick: a.deleteSession},
 	)
 	ui.Dialog(a.rewindAsk, func(panel ui.Element) {
-		panel.Style(s.Width(620), s.MaxWidth(660), s.Padding(16), s.Gap(10))
+		panel.Style(s.Width(620), s.MaxWidth(660), dialogPanelStyle)
 		panel.Children(func() { a.rewindPane() })
 	})
 	a.reviewDialog()
@@ -283,7 +290,7 @@ func (a *app) rewindPane() {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 			ui.Icon(iconRewind).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Accent))
-			ui.Text("回退到之前的消息").Style(s.FontSize(15), s.FontWeight(s.Bold))
+			ui.Text("回退到之前的消息").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 		})
 		ui.Text("把代码和对话回退到某条消息之前。任务需要处于空闲状态。").Style(smallStyle)
 		ui.Box().Style(dividerStyle)
