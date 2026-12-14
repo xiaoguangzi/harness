@@ -360,6 +360,8 @@ impl Providers {
             max_tokens,
             context_window: settings.context_window,
         };
+        // A configured subagent model names a model on a provider, so a bare
+        // name goes to the same provider the default model resolves on.
         let requested = env("HARNESS_MODEL").or(settings.model.clone()).or_else(|| this.fallback_default());
         let requested = requested.ok_or_else(|| {
             anyhow!("no default model: set one with `harness provider default <provider>/<model>`, or HARNESS_MODEL")

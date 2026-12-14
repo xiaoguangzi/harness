@@ -699,7 +699,8 @@ struct NewTask {
     /// empty follows the configuration.
     effort: Option<String>,
     /// The subagent model for the session, as `/model`'s subagent tab does;
-    /// absent or empty follows the configuration.
+    /// absent or empty follows the configuration. A task dispatched to a
+    /// subagent type carries no subagents, so it is ignored there.
     subagent_model: Option<String>,
     /// Images pasted into the prompt, resolving its `[Image #n]`
     /// placeholders; empty when the prompt carries none.
@@ -739,8 +740,12 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
             let effort = Effort::parse(effort).map_err(|e| bad_request(format!("{e:#}")))?;
             client.set_effort(Some(effort));
         }
-        if let Some(model) = req.subagent_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            client.set_subagent_model(Some(model)).map_err(|e| bad_request(format!("{e:#}")))?;
+        // A subagent type dispatch carries no subagents: only a main-agent
+        // task has a subagent model to choose.
+        if def.is_none() {
+            if let Some(model) = req.subagent_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                client.set_subagent_model(Some(model)).map_err(|e| bad_request(format!("{e:#}")))?;
+            }
         }
         let tools = task_tools(&live, def.as_ref(), &files);
         let system = match &def {

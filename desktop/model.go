@@ -629,6 +629,11 @@ func (a *app) startServer(workspace string) {
 				if a.modelChoice.Peek() == "" && active.DefaultModel != "" {
 					a.modelChoice.Set(active.DefaultModel)
 				}
+				// With no task open, the composer follows the configured
+				// subagent model; an open task keeps its own.
+				if a.selected.Peek() == 0 {
+					a.subagentChoice.Set(active.SubagentModel)
+				}
 			}
 			a.phase.Set("ready")
 			a.banner.Set("")
@@ -717,6 +722,12 @@ func (a *app) refresh() {
 }
 
 func (a *app) newConversation() {
+	// The composer falls back to the configured subagent model; a task
+	// opened keeps its own, set in openTaskSummary.
+	configured := ""
+	if info := a.info.Peek(); info != nil && info.Config.Active != nil {
+		configured = info.Config.Active.SubagentModel
+	}
 	a.navigateSeq++
 	a.opening.Set(false)
 	if a.selected.Peek() != 0 {
@@ -731,7 +742,7 @@ func (a *app) newConversation() {
 	a.resetTranscript()
 	a.modeChoice.Set("default")
 	a.effortChoice.Set("")
-	a.subagentChoice.Set("")
+	a.subagentChoice.Set(configured)
 }
 
 func (a *app) resetWorkspaceConversation() {

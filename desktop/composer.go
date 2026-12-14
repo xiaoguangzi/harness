@@ -189,6 +189,8 @@ func (a *app) modelPicker() ui.Element {
 			label += " · 思考强度 " + effortLabel(a.effortChoice.Peek())
 			if sub := a.subagentChoice.Peek(); sub != "" {
 				label += " · 子代理 " + shortModel(sub)
+			} else {
+				label += " · 子代理跟随主模型"
 			}
 			return label + "（点击更改）"
 		}).

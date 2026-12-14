@@ -230,6 +230,50 @@ func TestSidebarSplitsTasksFromHistory(t *testing.T) {
 	}
 }
 
+// TestNewConversationFallsBackToConfiguredSubagentModel checks a new
+// conversation picks up the configured subagent model from /api/info
+// instead of resetting to "", which would show "follows the main model"
+// while the server still runs the configured one.
+func TestNewConversationFallsBackToConfiguredSubagentModel(t *testing.T) {
+	a := testApp()
+	info := &Info{}
+	info.Config.Active = &ActiveConfig{SubagentModel: "deepseek/deepseek-v4.1-flash"}
+	a.info.Set(info)
+	a.subagentChoice.Set("openai/gpt-5-codex")
+	a.newConversation()
+	if got := a.subagentChoice.Peek(); got != "deepseek/deepseek-v4.1-flash" {
+		t.Errorf("subagent choice %q after new conversation, want the configured model", got)
+	}
+
+	// With no info yet (or none active), "" stands for following config.
+	b := testApp()
+	b.subagentChoice.Set("openai/gpt-5-codex")
+	b.newConversation()
+	if got := b.subagentChoice.Peek(); got != "" {
+		t.Errorf("subagent choice %q without config, want empty (follows)", got)
+	}
+	c := testApp()
+	c.info.Set(&Info{})
+	c.subagentChoice.Set("openai/gpt-5-codex")
+	c.newConversation()
+	if got := c.subagentChoice.Peek(); got != "" {
+		t.Errorf("subagent choice %q with no active config, want empty", got)
+	}
+
+	// Leaving a selected task also falls back to the configured model.
+	d := testApp()
+	info2 := &Info{}
+	info2.Config.Active = &ActiveConfig{SubagentModel: "anthropic/claude-sonnet-4"}
+	d.info.Set(info2)
+	d.selected.Set(3)
+	d.status.Set(statusInfo{ID: 3, SubagentModel: "openai/gpt-5-codex"})
+	d.subagentChoice.Set("openai/gpt-5-codex")
+	d.newConversation()
+	if d.selected.Peek() != 0 || d.subagentChoice.Peek() != "anthropic/claude-sonnet-4" {
+		t.Errorf("after leaving task: selected %d, subagent choice %q", d.selected.Peek(), d.subagentChoice.Peek())
+	}
+}
+
 // TestAskDeleteHeldSession checks deleting a session a task holds offers
 // to delete that task, titled after the task when the app knows it.
 func TestAskDeleteHeldSession(t *testing.T) {

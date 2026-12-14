@@ -723,6 +723,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subagent_model_shows_in_summary_and_follows_choices() {
+        let config = file(json!({"model": "mock/main", "subagent_model": "mock/fast", "providers": {
+            "mock": {"protocol": "anthropic", "base_url": "http://127.0.0.1:1", "api_key": "test",
+                     "models": {"main": {}, "fast": {}, "slow": {}}}
+        }}));
+        let client = Client::new(Providers::from_parts(&config, &no_env).unwrap()).unwrap();
+        let agent = Agent::new(client, ToolRegistry::new(), "sys");
+        let task = Task::new(1, "test".into(), None, FileTracker::default(), agent, Forks::default());
+        // With no session override, the configured model shows in the summary.
+        assert_eq!(task.summary()["subagent_model"], json!("mock/fast"));
+
+        // A session override wins over the configured one.
+        let mut agent = task.agent.lock().await;
+        task.set_subagent_model(&mut agent, Some("mock/slow")).unwrap();
+        drop(agent);
+        assert_eq!(task.summary()["subagent_model"], json!("mock/slow"));
+
+        // `None` follows the main model: no subagent model at all.
+        let mut agent = task.agent.lock().await;
+        task.set_subagent_model(&mut agent, None).unwrap();
+        drop(agent);
+        assert_eq!(task.summary()["subagent_model"], json!(null));
+    }
+
+    #[tokio::test]
     async fn a_report_for_an_idle_task_starts_a_turn() {
         // A gateway that refuses every request, so the turn ends at once.
         let app = axum::Router::new().route("/v1/messages", axum::routing::post(|| async { (axum::http::StatusCode::BAD_REQUEST, "no") }));
