@@ -788,6 +788,9 @@ function subagentCard(ev) {
   const el = h("details", { class: "tool subagent" },
     h("summary", {}, h("span", { class: "name" }, ev.label),
       h("span", { class: "args" }, ev.id + (ev.background ? " · 后台" : "")), badge, stop), body);
+  const colors = { red:"#d75555", blue:"#4784dd", green:"#319266", yellow:"#b89920",
+    purple:"#945bc4", orange:"#c87530", pink:"#ce608d", cyan:"#258e9e" };
+  if (Object.hasOwn(colors, ev.color)) el.style.borderLeftColor = colors[ev.color];
   card = { el, body, badge, stop, runs: 0 };
   subagents.set(ev.id, card);
   transcript.append(el);
@@ -1555,10 +1558,13 @@ function renderPluginDialog() {
 
 function pluginOptionField(it) {
   const opt = it.opt;
-  const input = h("input", { type: opt.sensitive ? "password" : "text", placeholder: it.placeholder, oninput: e => it.value = e.target.value });
+  const attrs = { placeholder: it.placeholder, oninput: e => it.value = e.target.value };
+  const input = opt.options
+    ? h("select", attrs, h("option", { value: "" }, "请选择"), ...opt.options.map(v => h("option", { value: v }, v)))
+    : h("input", { ...attrs, type: opt.sensitive ? "password" : "text" });
   input.value = it.value;
   return h("div", {},
-    h("label", {}, (opt.title || opt.key) + "（" + opt.kind + "）"),
+    h("label", {}, (opt.title || opt.key) + "（" + opt.kind + (opt.multiple ? " 数组，JSON 格式" : "") + "）"),
     opt.description ? h("div", { class: "muted", style: "font-size:12px;margin:-2px 0 4px" }, opt.description) : null,
     input);
 }
@@ -1572,7 +1578,11 @@ function submitPluginDialog() {
     for (const it of d.inputs) {
       const text = it.value.trim();
       if (!text) continue;
-      const value = pluginOptionValue(it.opt.kind, text);
+      const value = it.opt.multiple ? JSON.parse(text) : pluginOptionValue(it.opt.kind, text);
+      if (it.opt.multiple && (!Array.isArray(value) || value.some(v => typeof v !== "string")))
+        throw new Error(it.opt.key + " 需要字符串数组");
+      if (it.opt.min != null && value < it.opt.min) throw new Error(it.opt.key + " 最小值为 " + it.opt.min);
+      if (it.opt.max != null && value > it.opt.max) throw new Error(it.opt.key + " 最大值为 " + it.opt.max);
       (it.opt.sensitive ? secrets : options)[it.opt.key] = value;
     }
   } catch (e) { d.err = e.message; renderPluginDialog(); return; }
@@ -1597,7 +1607,7 @@ function submitPluginDialog() {
 function pluginOptionValue(kind, text) {
   switch (kind) {
     case "number": {
-      const n = parseFloat(text);
+      const n = Number(text);
       if (!isFinite(n)) throw new Error(`"${text}" 不是数字`);
       return n;
     }

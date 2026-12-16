@@ -93,6 +93,7 @@ pub struct Subagents {
 pub struct Child {
     pub id: String,
     pub agent_type: String,
+    color: Option<String>,
     pub description: String,
     pub model: String,
     agent: tokio::sync::Mutex<Agent>,
@@ -221,6 +222,7 @@ impl Subagents {
         let child = Arc::new(Child {
             id,
             agent_type: agent_type.to_string(),
+            color: agent.color.clone(),
             description: description.to_string(),
             model: agent.model().to_string(),
             worktree,
@@ -402,7 +404,7 @@ impl Child {
     async fn run(self: Arc<Self>, run: u64, prompt: String, parent: Arc<Inbox>, done: oneshot::Sender<ToolOutput>) {
         let mut agent = self.agent.lock().await;
         // A stopped run leaves the history to repair before counting it.
-        agent.settle();
+        agent.finish_cancelled().await;
         let start = agent.messages().len();
         let mut observer = SubObserver { child: &self };
         let mut content = vec![json!({"type": "text", "text": prompt})];
@@ -517,6 +519,7 @@ impl Child {
         json!({
             "id": self.id,
             "agent_type": self.agent_type,
+            "color": self.color,
             "description": self.description,
             "label": self.label(),
             "model": self.model,
@@ -585,6 +588,7 @@ impl Observer for SubObserver<'_> {
             "type": "subagent",
             "id": child.id,
             "label": child.label(),
+            "color": child.color,
             "background": child.background.load(Ordering::Relaxed),
             "tool": name,
             "input": input,

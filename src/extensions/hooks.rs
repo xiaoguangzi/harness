@@ -19,6 +19,8 @@
 //! `Edit|Write`), hooks see them under those names, and the file tools'
 //! `path` also comes as `file_path`.
 
+mod actions;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -72,6 +74,15 @@ pub enum Event {
     SessionEnd,
     Notification,
     PermissionRequest,
+    UserPromptExpansion,
+    PostToolBatch,
+    StopFailure,
+    Interrupt,
+    PreModelRequest,
+    PostModelRequest,
+    PermissionDenied,
+    InstructionsLoaded,
+    PreSkillShellCommand,
 }
 
 impl Event {
@@ -90,6 +101,15 @@ impl Event {
             Event::SessionEnd => "SessionEnd",
             Event::Notification => "Notification",
             Event::PermissionRequest => "PermissionRequest",
+            Event::UserPromptExpansion => "UserPromptExpansion",
+            Event::PostToolBatch => "PostToolBatch",
+            Event::StopFailure => "StopFailure",
+            Event::Interrupt => "Interrupt",
+            Event::PreModelRequest => "PreModelRequest",
+            Event::PostModelRequest => "PostModelRequest",
+            Event::PermissionDenied => "PermissionDenied",
+            Event::InstructionsLoaded => "InstructionsLoaded",
+            Event::PreSkillShellCommand => "PreSkillShellCommand",
         }
     }
 
@@ -101,7 +121,8 @@ impl Event {
 
     /// Whether groups are filtered by their `matcher`.
     fn uses_matcher(self) -> bool {
-        !matches!(self, Event::UserPromptSubmit | Event::Stop)
+        !matches!(self, Event::UserPromptSubmit | Event::Stop | Event::PostToolBatch
+            | Event::PreModelRequest | Event::PostModelRequest | Event::Interrupt)
     }
 }
 
@@ -116,10 +137,15 @@ pub struct Group {
     hooks: Vec<Handler>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawHandler")]
 struct Handler {
     action: Action,
+    once: bool,
+    status: Option<String>,
+    shell: Option<String>,
+    summary: Option<String>,
+    cursor: bool,
     /// `if`: the tool calls it runs for, past the group's matcher.
     condition: Option<Condition>,
     mode: Mode,
@@ -146,7 +172,7 @@ impl Handler {
 fn block_on_failure(value: Option<&str>, action: &Action) -> Result<bool, String> {
     match (value, action) {
         (None | Some("continue"), _) => Ok(false),
-        (Some("block"), Action::Command { .. }) => Ok(true),
+        (Some("block"), Action::Command { .. } | Action::Http { .. } | Action::Mcp { .. }) => Ok(true),
         (Some("block"), Action::Prompt { .. }) => Err("`onFailure` is for command hooks".into()),
         (Some(other), _) => Err(format!("`onFailure` is `continue` or `block`, not `{other}`")),
     }
@@ -196,9 +222,21 @@ struct RawHandler {
     rewake_message: Option<String>,
     #[serde(rename = "onFailure")]
     on_failure: Option<String>,
-    /// Claude Code's line for its UI; unused.
     #[serde(rename = "rewakeSummary")]
-    _rewake_summary: Option<String>,
+    rewake_summary: Option<String>,
+    #[serde(rename = "statusMessage")]
+    status: Option<String>,
+    #[serde(default)]
+    once: bool,
+    shell: Option<String>,
+    url: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default, rename = "allowedEnvVars")]
+    allowed_env: Vec<String>,
+    server: Option<String>,
+    tool: Option<String>,
+    input: Option<Value>,
 }
 
 /// An `if` rule, in Claude Code's permission syntax: `Bash(git commit:*)`,
@@ -312,7 +350,7 @@ fn lexical(path: &str) -> String {
 /// A rule's pattern as a regular expression for a whole command (`*` is
 /// anything; `prefix:*` and a trailing ` *` take any arguments, or none) or
 /// a whole path (`*` stays within a directory, `**` does not).
-fn rule_regex(pattern: &str, command: bool) -> Result<Regex, String> {
+pub(crate) fn rule_regex(pattern: &str, command: bool) -> Result<Regex, String> {
     let (body, args) = match pattern.strip_suffix(":*").or_else(|| pattern.strip_suffix(" *")) {
         Some(body) if command => (body, r"(\s.*)?"),
         _ => (pattern, ""),
@@ -343,44 +381,68 @@ enum Action {
     Command { command: String, args: Option<Vec<String>> },
     /// A question for the model (`model`, else the conversation's), with
     /// the event's input in place of `$ARGUMENTS`.
-    Prompt { prompt: String, model: Option<String> },
+    Prompt { prompt: String, model: Option<String>, agent: bool },
+    Http { url: String, headers: BTreeMap<String, String>, allowed_env: Vec<String> },
+    Mcp { server: String, tool: String, input: Value },
 }
 
 impl TryFrom<RawHandler> for Handler {
     type Error = String;
 
     fn try_from(raw: RawHandler) -> Result<Self, String> {
-        let action = Action::new(&raw.kind, raw.command, raw.args, raw.prompt, raw.model)?;
+        let nonempty = |v: Option<String>, key| v.filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("a {} hook needs `{key}`", raw.kind));
+        if raw.kind != "command" && (raw.command.is_some() || raw.args.is_some() || raw.shell.is_some()) {
+            return Err("`command`, `args` and `shell` are for command hooks".into());
+        }
+        if !matches!(raw.kind.as_str(), "prompt" | "agent") && (raw.prompt.is_some() || raw.model.is_some()) {
+            return Err("`prompt` and `model` are for prompt or agent hooks".into());
+        }
+        if raw.kind != "http" && (raw.url.is_some() || !raw.headers.is_empty() || !raw.allowed_env.is_empty()) {
+            return Err("`url` and headers are for http hooks".into());
+        }
+        if raw.kind != "mcp_tool" && (raw.server.is_some() || raw.tool.is_some() || raw.input.is_some()) {
+            return Err("`server`, `tool` and `input` are for mcp_tool hooks".into());
+        }
+        if !matches!(raw.shell.as_deref(), None | Some("bash" | "sh" | "powershell")) {
+            return Err("unknown hook shell".into());
+        }
+        let action = match raw.kind.as_str() {
+            "command" => Action::Command { command: nonempty(raw.command, "command")?, args: raw.args },
+            "prompt" | "agent" => Action::Prompt {
+                prompt: nonempty(raw.prompt, "prompt")?, model: raw.model, agent: raw.kind == "agent",
+            },
+            "http" => {
+                let url = nonempty(raw.url, "url")?;
+                actions::validate_url(&url)?;
+                Action::Http { url, headers: raw.headers, allowed_env: raw.allowed_env }
+            }
+            "mcp_tool" => {
+                let input = raw.input.unwrap_or_else(|| json!({}));
+                if !input.is_object() { return Err("mcp_tool input must be an object".into()); }
+                Action::Mcp { server: nonempty(raw.server, "server")?, tool: nonempty(raw.tool, "tool")?, input }
+            }
+            other => return Err(format!("hook type `{other}` is not supported")),
+        };
         let condition = raw.condition.as_deref().map(Condition::parse).transpose()?;
         let mode = Mode::new(raw.background, raw.rewake, raw.rewake_message);
         let block_on_failure = block_on_failure(raw.on_failure.as_deref(), &action)?;
-        Ok(Handler { action, condition, mode, timeout: raw.timeout, block_on_failure, env: Vec::new(), label: None })
+        Ok(Handler {
+            action, condition, mode, timeout: raw.timeout, block_on_failure, env: Vec::new(), label: None,
+            once: raw.once, shell: raw.shell, summary: raw.rewake_summary, status: raw.status, cursor: false,
+        })
     }
 }
 
 impl Action {
-    fn new(
-        kind: &str,
-        command: Option<String>,
-        args: Option<Vec<String>>,
-        prompt: Option<String>,
-        model: Option<String>,
-    ) -> Result<Self, String> {
-        match kind {
-            "command" if prompt.is_some() || model.is_some() => Err("`prompt` and `model` are for prompt hooks".into()),
-            "command" => Ok(Action::Command { command: command.ok_or("a command hook needs `command`")?, args }),
-            "prompt" if command.is_some() || args.is_some() => Err("`command` and `args` are for command hooks".into()),
-            "prompt" => Ok(Action::Prompt { prompt: prompt.ok_or("a prompt hook needs `prompt`")?, model }),
-            other => Err(format!("hook type `{other}` is not supported (only `command` and `prompt`)")),
-        }
-    }
-
     /// The hook, for messages.
     fn label(&self) -> String {
         match self {
             Action::Command { command, args: None } => command.clone(),
             Action::Command { command, args: Some(args) } => format!("{command} {}", args.join(" ")),
             Action::Prompt { prompt, .. } => format!("prompt: {prompt}"),
+            Action::Http { .. } => "HTTP POST".into(),
+            Action::Mcp { server, tool, .. } => format!("MCP {server}/{tool}"),
         }
     }
 }
@@ -446,8 +508,22 @@ pub(crate) const ALIASES: &[(&str, &[&str])] = &[
     ("write", &["Write"]),
 ];
 
-/// Tools whose `path` is Claude Code's `file_path`.
-const FILE_TOOLS: &[&str] = &["read", "edit", "write"];
+/// Aliases supplement native keys for existing harness scripts. On the way
+/// back the hook's spelling wins if both are present.
+fn field_names(tool: &str) -> &'static [(&'static str, &'static str)] {
+    match tool {
+        "read" | "write" | "edit" => &[("path", "file_path")],
+        "skill" => &[("name", "skill"), ("arguments", "args")],
+        "agent" => &[("agent_type", "subagent_type")],
+        "bash" => &[("timeout_ms", "timeout")],
+        "bash_output" => &[("shell_id", "bash_id")],
+        "grep" => &[("case_insensitive", "-i"), ("context", "-C")],
+        "lsp" => &[("path", "filePath")],
+        "message_agent" => &[("agent_id", "to")],
+        "stop_agent" => &[("agent_id", "task_id")],
+        _ => &[],
+    }
+}
 
 /// The tool Claude Code calls `alias` (`Bash` is `bash`).
 pub fn tool_named(alias: &str) -> Option<&'static str> {
@@ -468,27 +544,25 @@ pub(crate) fn hook_tool_name(tool: &str) -> &str {
     aliases(tool).first().copied().unwrap_or(tool)
 }
 
-/// The tool input as hooks see it: the file tools' `path` also as
-/// `file_path`.
 pub(crate) fn input_for_hook(tool: &str, input: &Value) -> Value {
     let mut input = input.clone();
-    if FILE_TOOLS.contains(&tool)
-        && let Some(object) = input.as_object_mut()
-        && let Some(path) = object.get("path").cloned()
-    {
-        object.insert("file_path".into(), path);
+    if let Some(object) = input.as_object_mut() {
+        for &(from, to) in field_names(tool) {
+            if let Some(value) = object.get(from).cloned() {
+                object.insert(to.into(), value);
+            }
+        }
     }
     input
 }
 
-/// An `updatedInput` from a hook as the tool takes it: `file_path` becomes
-/// `path` again.
 fn input_from_hook(tool: &str, mut input: Value) -> Value {
-    if FILE_TOOLS.contains(&tool)
-        && let Some(object) = input.as_object_mut()
-        && let Some(path) = object.remove("file_path")
-    {
-        object.insert("path".into(), path);
+    if let Some(object) = input.as_object_mut() {
+        for &(to, from) in field_names(tool) {
+            if let Some(value) = object.remove(from) {
+                object.insert(to.into(), value);
+            }
+        }
     }
     input
 }
@@ -505,19 +579,44 @@ pub fn feedback(event: Event, text: &str) -> String {
 /// run (another event, another type of hook) is left out with a warning
 /// rather than failing the plugin, which is not the user's to fix; fields
 /// it does not know are ignored.
+#[cfg(test)]
 pub fn plugin_config(events: &Value, plugin: &PluginDirs, warnings: &mut Vec<String>) -> Config {
+    plugin_hooks(events, plugin, None, warnings)
+}
+
+pub fn plugin_hooks(events: &Value, plugin: &PluginDirs, namespace: Option<&str>, warnings: &mut Vec<String>) -> Config {
     let mut config = Config::new();
     let Some(events) = events.as_object() else {
         warnings.push("hooks: expected an object of events".into());
         return config;
     };
     for (name, groups) in events {
-        let Ok(event) = serde_json::from_value::<Event>(Value::String(name.clone())) else {
+        let cursor = name.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+        let (canonical, tool) = match name.as_str() {
+            "sessionStart" => ("SessionStart", None),
+            "sessionEnd" => ("SessionEnd", None),
+            "beforeSubmitPrompt" => ("UserPromptSubmit", None),
+            "beforeShellExecution" => ("PreToolUse", Some("Bash")),
+            "afterShellExecution" => ("PostToolUse", Some("Bash")),
+            "beforeReadFile" => ("PreToolUse", Some("Read")),
+            "afterFileEdit" => ("PostToolUse", Some("Edit|Write")),
+            "beforeMCPExecution" => ("PreToolUse", Some("^mcp__")),
+            "afterMCPExecution" => ("PostToolUse", Some("^mcp__")),
+            "preToolUse" => ("PreToolUse", None),
+            "postToolUse" => ("PostToolUse", None),
+            "postToolUseFailure" => ("PostToolUseFailure", None),
+            "subagentStart" => ("SubagentStart", None),
+            "subagentStop" => ("SubagentStop", None),
+            "preCompact" => ("PreCompact", None),
+            "stop" => ("Stop", None),
+            _ => (name.as_str(), None),
+        };
+        let Ok(event) = serde_json::from_value::<Event>(Value::String(canonical.into())) else {
             warnings.push(format!("hook event `{name}` is not supported; its hooks are left out"));
             continue;
         };
         for group in groups.as_array().into_iter().flatten() {
-            let matcher = match Matcher::try_from(group["matcher"].as_str().unwrap_or_default().to_string()) {
+            let matcher = match Matcher::try_from(tool.or(group["matcher"].as_str()).unwrap_or_default().to_string()) {
                 Ok(matcher) => matcher,
                 Err(e) => {
                     warnings.push(format!("{name} hook matcher: {e}"));
@@ -525,46 +624,48 @@ pub fn plugin_config(events: &Value, plugin: &PluginDirs, warnings: &mut Vec<Str
                 }
             };
             let mut hooks = Vec::new();
-            for handler in group["hooks"].as_array().into_iter().flatten() {
-                let text = |key: &str| handler[key].as_str().map(String::from);
-                let args_with = |expand: &dyn Fn(&str) -> String| -> Option<Vec<String>> {
-                    let args = handler["args"].as_array()?;
-                    Some(args.iter().map(|a| expand(a.as_str().map_or(&a.to_string(), |a| a))).collect())
-                };
-                let args = args_with(&|a| plugin.expand(a));
-                let kind = handler["type"].as_str().unwrap_or_default();
-                let mut label = None;
-                let action = match Action::new(kind, text("command"), args, text("prompt"), text("model")) {
-                    Ok(Action::Command { command, args }) => {
-                        let shown_args = args_with(&|a| plugin.expand_prompt(a));
-                        label = Some(Action::Command { command: plugin.expand_prompt(&command), args: shown_args }.label());
-                        Action::Command { command: plugin.expand(&command), args }
+            let flat = cursor && group["command"].is_string();
+            let list = if flat { std::slice::from_ref(group) } else {
+                group["hooks"].as_array().map_or(&[][..], Vec::as_slice)
+            };
+            for handler in list {
+                let mut raw = handler.clone();
+                if let Some(obj) = raw.as_object_mut() {
+                    obj.retain(|k, _| matches!(k.as_str(), "type" | "command" | "args" | "prompt" | "model" | "timeout"
+                        | "if" | "async" | "asyncRewake" | "rewakeMessage" | "rewakeSummary" | "onFailure" | "statusMessage"
+                        | "once" | "shell" | "url" | "headers" | "allowedEnvVars" | "server" | "tool" | "input"));
+                }
+                if flat { raw["type"] = json!("command"); }
+                if let Some(args) = raw["args"].as_array_mut() {
+                    for arg in args {
+                        if !arg.is_string() { *arg = json!(arg.to_string()); }
                     }
-                    Ok(Action::Prompt { prompt, model }) => Action::Prompt { prompt: plugin.expand_prompt(&prompt), model },
-                    Err(e) => {
-                        warnings.push(format!("{name} hook: {e}; left out"));
-                        continue;
+                }
+                match serde_json::from_value::<Handler>(raw) {
+                    Ok(mut h) => {
+                        h.env = plugin.env();
+                        h.cursor = cursor;
+                        h.label = Some(plugin.expand_prompt(&h.action.label()));
+                        match &mut h.action {
+                            Action::Command { command, args } => {
+                                *command = plugin.expand(command);
+                                for arg in args.iter_mut().flatten() { *arg = plugin.expand(arg); }
+                            }
+                            Action::Prompt { prompt, .. } => *prompt = plugin.expand_prompt(prompt),
+                            Action::Http { url, headers, .. } => {
+                                *url = plugin.expand(url);
+                                for value in headers.values_mut() { *value = plugin.expand(value); }
+                            }
+                            Action::Mcp { server, .. } => {
+                                if let Some(plugin) = namespace && !server.starts_with("plugin:") {
+                                    *server = format!("plugin:{plugin}:{server}");
+                                }
+                            }
+                        }
+                        hooks.push(h);
                     }
-                };
-                // A hook whose `if` cannot be read would run for more than it
-                // should; it is left out.
-                let condition = match text("if").as_deref().map(Condition::parse).transpose() {
-                    Ok(condition) => condition,
-                    Err(e) => {
-                        warnings.push(format!("{name} hook: {e}; left out"));
-                        continue;
-                    }
-                };
-                let mode = Mode::new(handler["async"] == true, handler["asyncRewake"] == true, text("rewakeMessage"));
-                let block_on_failure = match block_on_failure(text("onFailure").as_deref(), &action) {
-                    Ok(block) => block,
-                    Err(e) => {
-                        warnings.push(format!("{name} hook: {e}; left out"));
-                        continue;
-                    }
-                };
-                let timeout = handler["timeout"].as_u64();
-                hooks.push(Handler { action, condition, mode, timeout, block_on_failure, env: plugin.env(), label });
+                    Err(e) => warnings.push(format!("{name} hook: {e}; left out")),
+                }
             }
             if !hooks.is_empty() {
                 config.entry(event).or_default().push(Group { matcher, hooks });
@@ -582,15 +683,20 @@ pub fn set(config: Arc<Config>) {
     *CONFIG.write().unwrap() = Some(config);
 }
 
+#[derive(Default)]
 struct Session {
     id: String,
     transcript: Option<PathBuf>,
+    env: BTreeMap<String, String>,
+    ran: Vec<(Event, Action)>,
 }
 
 /// The hooks one conversation runs, and what they are told about it.
 /// Subagents share their parent's session.
 #[derive(Clone)]
 pub struct Hooks {
+    mcp: Arc<crate::tools::ToolRegistry>,
+    turn_id: String,
     config: Arc<Config>,
     session: Arc<Mutex<Session>>,
     /// The subagent's id and type, for a subagent's hooks.
@@ -641,8 +747,8 @@ struct Reply {
 
 impl Hooks {
     pub fn with_config(config: Arc<Config>) -> Self {
-        let session = Session { id: crate::session::new_id(), transcript: None };
-        Self { config, session: Arc::new(Mutex::new(session)), subagent: None, client: None, inbox: None, permissions: None }
+        let session = Session { id: crate::session::new_id(), ..Session::default() };
+        Self { turn_id: String::new(), mcp: Arc::new(crate::tools::ToolRegistry::new()), config, session: Arc::new(Mutex::new(session)), subagent: None, client: None, inbox: None, permissions: None }
     }
 
     /// Tells hooks the permission mode of `permissions`, the conversation's.
@@ -662,7 +768,19 @@ impl Hooks {
 
     /// Tells the hooks which saved conversation they run for.
     pub fn set_session(&self, id: &str, transcript: Option<PathBuf>) {
-        *self.session.lock().unwrap() = Session { id: id.to_string(), transcript };
+        let mut session = self.session.lock().unwrap();
+        if session.id != id {
+            *session = Session { id: id.to_string(), ..Session::default() };
+        }
+        session.transcript = transcript;
+    }
+
+    pub fn start_turn(&mut self) {
+        self.turn_id = crate::session::new_id();
+    }
+
+    pub fn environment(&self) -> BTreeMap<String, String> {
+        self.session.lock().unwrap().env.clone()
     }
 
     /// The session's id, which subagents share.
@@ -693,13 +811,29 @@ impl Hooks {
         if self.is_subagent() { Event::SubagentStop } else { Event::Stop }
     }
 
+    pub fn set_tools(&mut self, tools: &crate::tools::ToolRegistry) {
+        let mut mcp = crate::tools::ToolRegistry::new();
+        for name in tools.names().filter(|name| name.starts_with("mcp__") || actions::is_reader(name)) {
+            mcp.register_arc(tools.get(name).unwrap().clone());
+        }
+        self.mcp = Arc::new(mcp);
+    }
+
+    pub(crate) fn names<'a>(&'a self, tool: &'a str) -> Vec<&'a str> {
+        let mut names = tool_names(tool);
+        if let Some(t) = self.mcp.get(tool) && t.full_name() != tool {
+            names.push(t.full_name());
+        }
+        names
+    }
+
     pub async fn pre_tool_use(&self, tool: &str, id: &str, input: &Value, model: &str) -> Outcome {
         let fields = json!({
             "tool_name": hook_tool_name(tool),
             "tool_use_id": id,
             "tool_input": input_for_hook(tool, input),
         });
-        let mut outcome = self.run(Event::PreToolUse, &tool_names(tool), fields, model).await;
+        let mut outcome = self.run(Event::PreToolUse, &self.names(tool), fields, model).await;
         outcome.updated_input = outcome.updated_input.map(|input| input_from_hook(tool, input));
         outcome
     }
@@ -716,7 +850,7 @@ impl Hooks {
             "tool_input": input_for_hook(tool, input),
             "permission_suggestions": offered,
         });
-        self.run(Event::PermissionRequest, &tool_names(tool), fields, model).await
+        self.run(Event::PermissionRequest, &self.names(tool), fields, model).await
     }
 
     /// `PostToolUse` after a call that succeeded, `PostToolUseFailure`
@@ -737,7 +871,7 @@ impl Hooks {
             "tool_input": input_for_hook(tool, input),
             key: output.content,
         });
-        self.run(event, &tool_names(tool), fields, model).await
+        self.run(event, &self.names(tool), fields, model).await
     }
 
     pub async fn user_prompt_submit(&self, prompt: &str, model: &str) -> Outcome {
@@ -779,6 +913,7 @@ impl Hooks {
     /// Whether any hook runs for `event`.
     pub fn has(&self, event: Event) -> bool {
         self.config.get(&event).is_some_and(|groups| !groups.is_empty())
+            || crate::extensions::skills::active_hooks().iter().any(|c| c.contains_key(&event))
     }
 
     /// A subagent starts its first run.
@@ -803,18 +938,24 @@ impl Hooks {
     /// Runs the hooks of `event` whose matcher matches one of `names`, all
     /// at once (a command listed twice runs once), with the common fields
     /// and `fields` as input.
-    async fn run(&self, event: Event, names: &[&str], fields: Value, model: &str) -> Outcome {
+    pub(crate) async fn run(&self, event: Event, names: &[&str], fields: Value, model: &str) -> Outcome {
         let mut handlers: Vec<&Handler> = Vec::new();
-        let groups = self.config.get(&event).map_or(&[][..], Vec::as_slice);
+        let extra = crate::extensions::skills::active_hooks();
+        let groups = std::iter::once(&self.config).chain(extra.iter()).filter_map(|config| config.get(&event)).flatten();
         // `if` rules only apply to tool calls.
         let tool_input = fields.get("tool_input");
-        for group in groups.iter().filter(|g| !event.uses_matcher() || g.matcher.matches(names)) {
+        for group in groups.filter(|g| !event.uses_matcher() || g.matcher.matches(names)) {
             for handler in &group.hooks {
                 let applies = match (&handler.condition, tool_input) {
                     (Some(condition), Some(input)) => condition.matches(names, input),
                     _ => true,
                 };
                 if applies && !handlers.iter().any(|h| h.action == handler.action) {
+                    if handler.once {
+                        let mut session = self.session.lock().unwrap();
+                        if session.ran.iter().any(|(e, a)| *e == event && *a == handler.action) { continue; }
+                        session.ran.push((event, handler.action.clone()));
+                    }
                     handlers.push(handler);
                 }
             }
@@ -823,6 +964,7 @@ impl Hooks {
         if handlers.is_empty() {
             return outcome;
         }
+        outcome.notices.extend(handlers.iter().filter_map(|h| h.status.clone()));
         let input = self.input(event, fields, model).to_string();
         // Background hooks report on their own.
         let (background, handlers): (Vec<&Handler>, Vec<&Handler>) =
@@ -841,24 +983,41 @@ impl Hooks {
     /// Runs one hook with `input` and returns its answer.
     async fn call(&self, event: Event, h: &Handler, input: &str) -> Result<Reply, String> {
         let default = match &h.action {
-            Action::Prompt { .. } => PROMPT_TIMEOUT,
-            Action::Command { .. } => DEFAULT_TIMEOUT,
+            Action::Prompt { agent: false, .. } | Action::Http { .. } => PROMPT_TIMEOUT,
+            Action::Prompt { agent: true, .. } => Duration::from_secs(60),
+            _ => DEFAULT_TIMEOUT,
         };
         let timeout = match event {
             Event::SessionEnd => h.timeout.map_or(SESSION_END_TIMEOUT, Duration::from_secs).min(MAX_SESSION_END_TIMEOUT),
             _ => h.timeout.map_or(default, Duration::from_secs),
         };
-        match &h.action {
-            Action::Command { command, args } => run_command(command, args.as_deref(), &h.env, input, timeout).await,
-            Action::Prompt { prompt, model } => match &self.client {
-                Some(client) => {
-                    let asked = ask_model(client, prompt, model.as_deref(), input);
-                    let timed_out = || format!("timed out after {:.1}s", timeout.as_secs_f64());
-                    tokio::time::timeout(timeout, asked).await.unwrap_or_else(|_| Err(timed_out()))
+        let call = async {
+            match &h.action {
+                Action::Command { command, args } => {
+                    let mut env = h.env.clone();
+                    let mut file = None;
+                    if event == Event::SessionStart {
+                        let tmp = tempfile::NamedTempFile::new().map_err(|e| format!("creating CLAUDE_ENV_FILE: {e}"))?;
+                        env.push(("CLAUDE_ENV_FILE".into(), tmp.path().to_string_lossy().into_owned()));
+                        file = Some(tmp);
+                    }
+                    let reply = run_command(command, args.as_deref(), h.shell.as_deref(), &env, input).await?;
+                    if reply.code == Some(0) && let Some(mut file) = file {
+                        let env = actions::exports(file.as_file_mut())?;
+                        self.session.lock().unwrap().env.extend(env);
+                    }
+                    Ok(reply)
                 }
-                None => Err("there is no model to ask here".into()),
-            },
-        }
+                Action::Prompt { prompt, model, agent } => {
+                    let client = self.client.as_ref().ok_or("there is no model to ask here")?;
+                    ask_model(self, client, prompt, model.as_deref(), input, *agent).await
+                }
+                Action::Http { url, headers, allowed_env } => actions::post(url, headers, allowed_env, input).await,
+                Action::Mcp { server, tool, input: template } => self.mcp_action(server, tool, template.clone(), input).await,
+            }
+        };
+        tokio::time::timeout(timeout, Box::pin(call)).await
+            .unwrap_or_else(|_| Err(format!("timed out after {:.1}s", timeout.as_secs_f64())))
     }
 
     /// Runs `handler` without waiting for it. When it ends, what it has for
@@ -866,26 +1025,18 @@ impl Hooks {
     /// `asyncRewake` hook that blocked (exit code 2), in a turn of its own.
     fn run_in_background(&self, event: Event, handler: &Handler, input: String) {
         let hooks = self.clone();
-        let handler = Handler {
-            action: handler.action.clone(),
-            condition: None,
-            mode: handler.mode.clone(),
-            timeout: handler.timeout,
-            block_on_failure: handler.block_on_failure,
-            env: handler.env.clone(),
-            label: handler.label.clone(),
-        };
+        let handler = handler.clone();
         // In the working directory of the call that started it.
         let dir = crate::tools::workdir::current();
         tokio::spawn(crate::tools::workdir::scope(dir, async move {
-            let reply = hooks.call(event, &handler, &input).await;
+            let reply = Box::pin(hooks.call(event, &handler, &input)).await;
             let mut outcome = Outcome::default();
             outcome.add(event, &handler, reply);
             let Some(inbox) = &hooks.inbox else { return };
             let mut texts: Vec<String> = outcome.context;
             let wake = match (&handler.mode, outcome.block) {
                 (Mode::Rewake(message), Some(reason)) => {
-                    texts.push(match message {
+                    texts.push(match message.as_ref().or(handler.summary.as_ref()) {
                         Some(message) => format!("{message}\n\n{reason}"),
                         None => reason,
                     });
@@ -908,6 +1059,9 @@ impl Hooks {
         let cwd = crate::tools::workdir::get().display().to_string();
         let mut input = json!({
             "session_id": session.id,
+            "turn_id": self.turn_id,
+            "conversation_id": session.id,
+            "workspace_roots": [cwd.clone()],
             "transcript_path": session.transcript.as_ref().map(|p| p.display().to_string()),
             "cwd": cwd,
             "hook_event_name": event.as_str(),
@@ -966,6 +1120,17 @@ impl Outcome {
             Ok(output) => output,
             Err(e) => return failed(self, format!("{name} printed invalid JSON: {e}")),
         };
+        if handler.cursor {
+            if let Some(context) = output["additional_context"].as_str().or_else(|| output["followup_message"].as_str()) {
+                self.context.push(crate::tools::truncate(context, MAX_CONTEXT_BYTES));
+            }
+            if output["permission"] == "deny" || output["decision"] == "deny" {
+                self.block(output["agent_message"].as_str().unwrap_or("denied by a hook"));
+            } else if output["permission"] == "ask" {
+                self.permission = Some(HookDecision::Ask("a Cursor hook asks for it".into()));
+            }
+            if let Some(message) = output["user_message"].as_str() { self.notices.push(message.into()); }
+        }
         if output["continue"] == false && self.halt.is_none() {
             self.halt = Some(output["stopReason"].as_str().unwrap_or_default().to_string());
         }
@@ -1027,15 +1192,13 @@ impl Outcome {
 /// Asks `client`'s model (or `model`, if it resolves) whether to go ahead,
 /// with the hook's `input` in place of `$ARGUMENTS` in `prompt`; its answer
 /// as a command hook's: `ok: false` as exit code 2, other JSON as output.
-async fn ask_model(client: &Client, prompt: &str, model: Option<&str>, input: &str) -> Result<Reply, String> {
+async fn ask_model(hooks: &Hooks, client: &Client, prompt: &str, model: Option<&str>, input: &str, agent: bool) -> Result<Reply, String> {
     let client = model.and_then(|m| client.switch(m).ok()).unwrap_or_else(|| client.clone()).without_advisor();
     let text = match prompt.contains("$ARGUMENTS") {
         true => prompt.replace("$ARGUMENTS", input),
         false => format!("{prompt}\n\nThe input of the event:\n{input}"),
     };
-    let messages = [Message::user(vec![json!({"type": "text", "text": text})])];
-    let response = client.create(PROMPT_SYSTEM, &[], &messages, &mut |_| {}).await.map_err(|e| format!("{e:#}"))?;
-    let answer: String = response.content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    let answer = hooks.review(&client, text, agent).await?;
     let json = match (answer.find('{'), answer.rfind('}')) {
         (Some(start), Some(end)) if start < end => serde_json::from_str::<Value>(&answer[start..=end]).ok(),
         _ => None,
@@ -1055,9 +1218,9 @@ async fn ask_model(client: &Client, prompt: &str, model: Option<&str>, input: &s
 async fn run_command(
     command: &str,
     args: Option<&[String]>,
+    shell: Option<&str>,
     env: &[(String, String)],
     input: &str,
-    timeout: Duration,
 ) -> Result<Reply, String> {
     let mut cmd = match args {
         Some(args) => {
@@ -1065,8 +1228,13 @@ async fn run_command(
             cmd.args(args);
             cmd
         }
+        None if shell == Some("powershell") => {
+            let mut cmd = Command::new("pwsh");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            cmd
+        }
         None => {
-            let mut cmd = Command::new("sh");
+            let mut cmd = Command::new(shell.unwrap_or("sh"));
             cmd.arg("-c").arg(command);
             cmd
         }
@@ -1095,11 +1263,7 @@ async fn run_command(
             let _ = stdin.write_all(input.as_bytes()).await;
         }
     };
-    let output = match tokio::time::timeout(timeout, async { tokio::join!(write, child.wait_with_output()).1 }).await {
-        Err(_) => return Err(format!("timed out after {:.1}s", timeout.as_secs_f64())),
-        Ok(Err(e)) => return Err(e.to_string()),
-        Ok(Ok(output)) => output,
-    };
+    let output = tokio::join!(write, child.wait_with_output()).1.map_err(|e| e.to_string())?;
     // It exited; what it left running in the background may go on.
     group.0 = None;
     Ok(Reply {
@@ -1154,10 +1318,10 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(config.len(), 2);
         let bad = [
-            json!({"PreCompact": [{"hooks": [{"type": "command", "command": "y", "statusMessage": "z"}]}]}),
+            json!({"PreCompact": [{"hooks": [{"type": "command", "command": "y", "statusMessage": 7}]}]}),
             json!({"Stop": [{"hooks": [{"type": "prompt", "command": "y"}]}]}),
             json!({"Stop": [{"hooks": [{"type": "http", "url": "y"}]}]}),
-            json!({"Stop": [{"hooks": [{"type": "command", "command": "y", "once": true}]}]}),
+            json!({"Stop": [{"hooks": [{"type": "command", "command": "y", "once": "wrong"}]}]}),
             json!({"PreToolUse": [{"hooks": [{"type": "command", "command": "y", "if": "Bash(git"}]}]}),
             json!({"PreToolUse": [{"matcher": "(", "hooks": []}]}),
             json!({"Stop": [{"hooks": [{"type": "command", "command": "y", "onFailure": "stop"}]}]}),
@@ -1181,6 +1345,80 @@ pub(crate) mod tests {
         assert!(m("mcp__fs__.*").matches(&tool_names("mcp__fs__read")));
         assert!(m("^Ta").matches(&tool_names("agent")));
         assert!(!m("^Bash$").matches(&tool_names("bash_output")));
+    }
+
+    #[test]
+    fn hook_parameters_round_trip() {
+        let mut input = input_for_hook("skill", &json!({"name":"books", "arguments":"one"}));
+        assert_eq!(input["skill"], "books");
+        assert_eq!(input["args"], "one");
+        input["args"] = json!("two");
+        assert_eq!(input_from_hook("skill", input), json!({"name":"books","arguments":"two"}));
+        for (name, _) in ALIASES {
+            for &(native, external) in field_names(name) {
+                let value = json!({native: 7});
+                let alias = input_for_hook(name, &value);
+                assert_eq!(alias[external], 7, "{name}: {alias}");
+                assert_eq!(input_from_hook(name, alias), value);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn once_and_exports_belong_to_one_session() {
+        let _guard = crate::util::lock_cwd();
+        let h = hooks(json!({"SessionStart":[{"hooks":[{
+            "type":"command", "once":true, "shell":"bash", "statusMessage":"preparing",
+            "command": "echo 'export HARNESS_TEST_HOOK=\"one two\"' >> \"$CLAUDE_ENV_FILE\"; echo started"
+        }]}]}));
+        let a = h.session_start("startup", "m").await;
+        assert_eq!(a.context, ["started"]);
+        assert_eq!(a.notices, ["preparing"]);
+        assert_eq!(h.environment()["HARNESS_TEST_HOOK"], "one two");
+        h.set_session(&h.session_id(), None);
+        assert!(h.session_start("compact", "m").await.context.is_empty());
+        h.set_session("another", None);
+        assert!(h.environment().is_empty());
+        assert_eq!(h.session_start("startup", "m").await.context, ["started"]);
+    }
+
+    #[tokio::test]
+    async fn http_hook_receives_the_event_and_can_deny() {
+        let app = axum::Router::new().route("/", axum::routing::post(
+            |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(headers["x-test"], "value");
+                assert_eq!(body["tool_input"]["skill"], "greet");
+                axum::Json(json!({"decision":"block","reason":"no greetings"}))
+            }
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let h = hooks(json!({"PreToolUse":[{"hooks":[{"type":"http","url":url,"headers":{"x-test":"value"}}]}]}));
+        let result = h.pre_tool_use("skill", "t", &json!({"name":"greet"}), "m").await;
+        assert_eq!(result.block.as_deref(), Some("no greetings"), "{result:?}");
+        fixture.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_hook_can_use_only_available_read_tools() {
+        use crate::agent::mock::gateway;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "fixture content").unwrap();
+        let path = file.path().to_owned();
+        let (client, mut requests) = gateway(move |n| match n {
+            0 => (vec![json!({"type":"tool_use","id":"r","name":"read","input":{"path":path}})], "tool_use", 8),
+            _ => (vec![json!({"type":"text","text":"{\"ok\":false,\"reason\":\"missing tests\"}"})], "end_turn", 10),
+        }).await;
+        let mut h = hooks(json!({"Stop":[{"hooks":[{"type":"agent","prompt":"check"}]}]}));
+        h.set_client(client);
+        h.set_tools(&crate::tools::ToolRegistry::with_defaults(Default::default()));
+        let outcome = h.stop(false, "done", "m").await;
+        assert_eq!(outcome.block.as_deref(), Some("missing tests"), "{outcome:?}");
+        let first = requests.recv().await.unwrap();
+        assert!(first["tools"].as_array().unwrap().iter().all(|v| actions::is_reader(v["name"].as_str().unwrap())));
+        assert!(requests.recv().await.unwrap()["messages"].to_string().contains("fixture content"));
     }
 
     #[test]
@@ -1370,8 +1608,8 @@ pub(crate) mod tests {
         });
         let mut warnings = Vec::new();
         let config = plugin_config(&events, &plugin, &mut warnings);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings.iter().any(|w| w.contains("`Elicitation`")) && warnings.iter().any(|w| w.contains("`agent`")));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`Elicitation`"));
         let hooks = Hooks::with_config(Arc::new(config));
         let mut context = hooks.user_prompt_submit("hi", "m").await.context;
         context.sort();

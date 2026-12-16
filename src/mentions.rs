@@ -158,6 +158,31 @@ fn parse_mention(token: &str) -> Option<Mention> {
     Some(Mention { path: path.to_string(), lines: Some((start, end)) })
 }
 
+/// Only references from the skill's source are expanded. Arguments and
+/// command output never introduce additional file reads.
+pub(crate) async fn skill_references(input: &str, dir: &Path, files: &FileTracker) -> Result<String, String> {
+    let mut out = String::new();
+    let mut seen = Vec::new();
+    for name in tokens(input) {
+        let relative = dir.join(&name);
+        let Some(mention) = resolve(&relative.to_string_lossy()).or_else(|| resolve(&name)) else { continue };
+        if seen.contains(&mention) { continue; }
+        let path = Path::new(&mention.path);
+        if let Some(sandbox) = crate::security::sandbox::active() { sandbox.check_read(path)?; }
+        crate::security::permissions::nested("read", &json!({"path":mention.path})).await?;
+        let attachment = attach(&mention, files)?;
+        for block in attachment.blocks {
+            if let Some(text) = block["text"].as_str() {
+                out.push_str("\n\n");
+                out.push_str(text);
+            }
+        }
+        seen.push(mention);
+        if out.len() >= MAX_TEXT_BYTES as usize { break; }
+    }
+    Ok(out)
+}
+
 fn attach(mention: &Mention, files: &FileTracker) -> Result<Attachment, String> {
     let path = Path::new(&mention.path);
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;

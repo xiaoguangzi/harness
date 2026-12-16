@@ -62,9 +62,8 @@ pub enum Work {
     Turn(Vec<Value>),
     /// Compacting the conversation (`/compact`), with what to focus on.
     Compact(Option<String>),
-    /// A skill that runs in a subagent, with its arguments, then a turn on
-    /// its report.
-    Fork(Box<Skill>, String),
+    /// Render inside the task so a permission event can be answered over SSE.
+    Skill(Box<Skill>, String, Vec<Value>),
 }
 
 struct Meta {
@@ -553,12 +552,10 @@ impl Task {
                         agent.run_turn(content, observer).await
                     }
                     Work::Compact(focus) => agent.compact(focus.as_deref(), observer).await,
-                    Work::Fork(skill, args) => {
-                        let (subagents, client) = (agent.subagents().clone(), agent.client().clone());
-                        match task.forks.run_for_user(&skill, &args, subagents, client).await {
-                            Ok(prompt) => agent.run_turn(vec![json!({"type": "text", "text": prompt})], observer).await,
-                            Err(e) => Err(anyhow::anyhow!(e)),
-                        }
+                    Work::Skill(skill, args, content) => {
+                        if let Some(command) = &command { agent.set_prompt_label(command); }
+                        agent.queue_skill(skill, args, task.forks.clone());
+                        agent.run_turn(content, observer).await
                     }
                 }
             });
@@ -567,7 +564,7 @@ impl Task {
             } else {
                 turn.await
             };
-            agent.settle();
+            agent.finish_cancelled().await;
             task.save(&agent);
             drop(agent);
             task.finish(result);

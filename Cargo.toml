@@ -15,7 +15,7 @@ htmd = "0.5"
 libc = "0.2"
 regex = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2", "system-proxy", "stream"] }
-rmcp = { version = "3.4.1", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+rmcp = { version = "3.4.1", default-features = false, features = ["auth", "client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 rquickjs = "0.14"
 rustyline = { version = "18.0.1", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -24,5 +24,9 @@ similar = { version = "3.2.0", default-features = false, features = ["std", "tex
 tokio = { version = "1.53.1", features = ["full"] }
 unicode-width = "0.2"
 
-[dev-dependencies]
 tempfile = "3.27.0"
+sha2 = "0.10"
+serde_yaml_ng = "0.10"
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
+tar = "0.4"
+fs2 = "0.4"

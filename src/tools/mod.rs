@@ -129,6 +129,8 @@ pub fn result_text(content: &Value) -> String {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
+    fn full_name(&self) -> &str { self.name() }
+    fn approval(&self) -> crate::extensions::mcp::Approval { crate::extensions::mcp::Approval::Auto }
     fn description(&self) -> &str;
     fn input_schema(&self) -> Value;
     /// Whether the API streams this tool's input unbuffered. When true the
@@ -235,6 +237,10 @@ impl ToolRegistry {
     }
 
     pub fn register_arc(&mut self, tool: Arc<dyn Tool>) {
+        if self.tools.contains_key(tool.name()) && tool.name().starts_with("mcp__") {
+            eprintln!("warning: duplicate MCP tool `{}`; keeping the first registered tool", tool.name());
+            return;
+        }
         self.tools.insert(tool.name().to_string(), tool);
     }
 

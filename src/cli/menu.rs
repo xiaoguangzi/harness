@@ -426,20 +426,30 @@ mod tests {
 
     #[test]
     fn files_list_the_directory_then_search_the_project() {
-        let (kind, items, _) = menu().selection("see @").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let init = std::process::Command::new("git").args(["init", "-q"]).current_dir(root).status().unwrap();
+        assert!(init.success());
+        for file in [".gitignore", "src/main.rs", "src/cli/markdown.rs", "Cargo.toml", "target/artifact"] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "target/\n").unwrap();
+        }
+        let fixture = Menu::new(vec![], root);
+        let (kind, items, _) = fixture.selection("see @").unwrap();
         assert_eq!(kind, Kind::File { start: 5 });
         let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
         assert!(texts.contains(&"src/") && texts.contains(&"Cargo.toml"), "{texts:?}");
         assert!(!texts.iter().any(|t| t.starts_with('.')));
         // Ignored by git, unless browsed into.
         assert!(!texts.contains(&"target/"), "{texts:?}");
-        assert!(texts_of(&menu(), "@target/").iter().any(|t| t.starts_with("target/")));
+        assert!(texts_of(&fixture, "@target/").iter().any(|t| t.starts_with("target/")));
 
         // A query searches the whole project, not only the directory typed;
         // which of the matches comes first depends on the repository.
-        let found = texts_of(&menu(), "@markdown");
+        let found = texts_of(&fixture, "@markdown");
         assert!(found.iter().any(|t| t == "src/cli/markdown.rs"), "{found:?}");
-        let found = texts_of(&menu(), "@src/ma");
+        let found = texts_of(&fixture, "@src/ma");
         assert_eq!(found.first().map(String::as_str), Some("src/main.rs"));
     }
 

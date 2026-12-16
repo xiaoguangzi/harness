@@ -34,7 +34,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::tools::{Tool, ToolOutput, ToolRegistry, spill};
-use crate::util::expand_env;
+use crate::util::checked_env;
+pub mod oauth;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -64,6 +65,34 @@ pub struct ServerConfig {
     /// `tool_search`.
     #[serde(rename = "alwaysLoad", default)]
     always_load: bool,
+    oauth: Option<oauth::Config>,
+    oauth_resource: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(rename = "headersHelper")]
+    headers_helper: Option<String>,
+    enabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    disabled_tools: Vec<String>,
+    #[serde(default)]
+    tools: BTreeMap<String, ToolConfig>,
+    #[serde(default)]
+    default_tools_approval_mode: Approval,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+struct ToolConfig {
+    approval_mode: Option<Approval>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Approval {
+    #[default]
+    Auto,
+    Prompt,
+    Writes,
+    Approve,
 }
 
 #[derive(Debug, PartialEq)]
@@ -75,20 +104,34 @@ enum Transport {
 impl ServerConfig {
     /// The keys a server's configuration has; a plugin's server is read
     /// without the others it comes with.
-    pub(crate) const FIELDS: [&str; 8] = ["type", "command", "args", "env", "cwd", "url", "headers", "alwaysLoad"];
+    pub(crate) const FIELDS: &[&str] = &[
+        "type", "command", "args", "env", "cwd", "url", "headers", "alwaysLoad", "oauth", "oauth_resource",
+        "scopes", "headersHelper", "enabled_tools", "disabled_tools", "tools", "default_tools_approval_mode",
+    ];
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.transport()?;
+        self.options()?;
+        Ok(())
+    }
+
+    fn enabled(&self, tool: &str) -> bool {
+        let listed = |names: &Vec<String>| names.iter().any(|n| n == tool);
+        self.enabled_tools.as_ref().is_none_or(listed) && !listed(&self.disabled_tools)
+    }
 
     fn transport(&self) -> Result<Transport> {
         let kind = self.kind.as_deref().unwrap_or(if self.url.is_some() { "http" } else { "stdio" });
         match kind {
             "stdio" => Ok(Transport::Stdio {
-                command: expand_env(self.command.as_deref().context("stdio server needs `command`")?),
-                args: self.args.iter().map(|a| expand_env(a)).collect(),
-                env: self.env.iter().map(|(k, v)| (k.clone(), expand_env(v))).collect(),
-                cwd: self.cwd.as_deref().map(expand_env),
+                command: checked_env(self.command.as_deref().context("stdio server needs `command`")?)?,
+                args: self.args.iter().map(|a| checked_env(a)).collect::<Result<_>>()?,
+                env: self.env.iter().map(|(k, v)| Ok((k.clone(), checked_env(v)?))).collect::<Result<_>>()?,
+                cwd: self.cwd.as_deref().map(checked_env).transpose()?,
             }),
             "http" | "streamable-http" => Ok(Transport::Http {
-                url: expand_env(self.url.as_deref().context("http server needs `url`")?),
-                headers: self.headers.iter().map(|(k, v)| (k.clone(), expand_env(v))).collect(),
+                url: checked_env(self.url.as_deref().context("http server needs `url`")?)?,
+                headers: self.headers.iter().map(|(k, v)| Ok((k.clone(), checked_env(v)?))).collect::<Result<_>>()?,
             }),
             other => bail!("unsupported MCP transport type `{other}` (use `stdio` or `http`)"),
         }
@@ -140,6 +183,7 @@ impl Server {
             match tokio::time::timeout(CALL_TIMEOUT, service.call_tool(params.clone())).await {
                 Ok(Ok(r)) => break r,
                 Ok(Err(e @ (ServiceError::TransportClosed | ServiceError::TransportSend(_)))) if !reconnected => {
+                    let e = diagnostic(&self.name, &e);
                     match self.reconnect(&service).await {
                         Ok(s) if read_only => (service, reconnected) = (s, true),
                         Ok(_) => {
@@ -154,6 +198,7 @@ impl Server {
                 }
                 Ok(Err(e @ (ServiceError::TransportClosed | ServiceError::TransportSend(_)))) => {
                     let log = log_path(&self.name);
+                    let e = diagnostic(&self.name, &e);
                     return ToolOutput::error(format!("MCP call failed: {e}; the server `{}` went away again (log: {})", self.name, log.display()));
                 }
                 Ok(Err(e)) => return ToolOutput::error(format!("MCP call failed: {e}")),
@@ -242,7 +287,24 @@ async fn open(name: &str, config: &ServerConfig, append: bool) -> Result<Service
                 .with_context(|| format!("starting `{command}`"))?;
             tokio::time::timeout(CONNECT_TIMEOUT, info.serve(transport)).await
         }
-        Transport::Http { url, headers } => {
+        Transport::Http { url, mut headers } => {
+            if let Some(helper) = &config.headers_helper {
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c").arg(checked_env(helper)?).kill_on_drop(true).stdin(Stdio::null()).stderr(Stdio::null());
+                if let Some(dir) = &config.cwd {
+                    cmd.current_dir(checked_env(dir)?);
+                }
+                let out = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await.context("headersHelper timed out")??;
+                if !out.status.success() {
+                    bail!("headersHelper failed ({})", out.status);
+                }
+                let extra: BTreeMap<String, String> = serde_json::from_slice(&out.stdout)
+                    .map_err(|_| anyhow!("headersHelper must print a JSON object of string headers"))?;
+                for (name, value) in extra {
+                    headers.retain(|k, _| !k.eq_ignore_ascii_case(&name));
+                    headers.insert(name, value);
+                }
+            }
             let mut custom = HashMap::new();
             for (k, v) in &headers {
                 custom.insert(
@@ -252,14 +314,39 @@ async fn open(name: &str, config: &ServerConfig, append: bool) -> Result<Service
                         .with_context(|| format!("invalid value for header `{k}`"))?,
                 );
             }
-            let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(custom);
-            let transport = StreamableHttpClientTransport::from_config(config);
-            tokio::time::timeout(CONNECT_TIMEOUT, info.serve(transport)).await
+            let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+            let auth = oauth::client(name, &url, config, http.clone(), custom.contains_key(&reqwest::header::AUTHORIZATION)).await?;
+            let options = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(custom);
+            if let Some(auth) = auth {
+                let transport = StreamableHttpClientTransport::with_client(auth, options);
+                tokio::time::timeout(CONNECT_TIMEOUT, info.serve(transport)).await
+            } else {
+                let transport = StreamableHttpClientTransport::with_client(http, options);
+                tokio::time::timeout(CONNECT_TIMEOUT, info.serve(transport)).await
+            }
         }
     };
     service
         .map_err(|_| anyhow!("timed out after {}s during initialize", CONNECT_TIMEOUT.as_secs()))?
-        .map_err(|e| anyhow!("initialize failed: {e}"))
+        .map_err(|e| anyhow!("initialize failed: {}", diagnostic(name, &e)))
+}
+
+/// Transport errors include SDK internals and sometimes the entire URL
+/// or challenge. Only return actionable categories to the UI and model.
+fn diagnostic(name: &str, error: &dyn std::fmt::Display) -> String {
+    let text = error.to_string().to_ascii_lowercase();
+    let has = |parts: &[&str]| parts.iter().any(|p| text.contains(p));
+    if has(&["auth required", "authrequired", "unauthorized", "401", "authorization required", "token expired"]) {
+        return format!("sign-in required; run `harness mcp login {name}` or check the Authorization header");
+    }
+    if has(&["403", "forbidden", "insufficient scope"]) { return "access denied; check permissions and scopes".into() }
+    if let Some(code) = regex::Regex::new(r"\b[45][0-9]{2}\b").unwrap().find(&text) {
+        return format!("HTTP {} from server; check its address and configuration", code.as_str());
+    }
+    if has(&["timed out", "timeout"]) { return "server timed out".into() }
+    if has(&["certificate", "tls"]) { return "TLS connection failed; check the server certificate".into() }
+    if has(&["connect", "dns", "send message", "transport"]) { return "could not reach the server; check the address and network".into() }
+    "server closed the connection or returned an invalid MCP response".into()
 }
 
 pub fn log_path(server: &str) -> PathBuf {
@@ -312,7 +399,7 @@ fn sanitize(s: &str) -> String {
 /// plugin's server is `plugin:<plugin>:<server>`, long before the tool
 /// starts) and ends in a hash of the whole, so two tools of one server never
 /// come out as the same name.
-fn exposed_name(server: &str, tool: &str) -> String {
+pub(crate) fn exposed_name(server: &str, tool: &str) -> String {
     let (server, tool) = (sanitize(server), sanitize(tool));
     let name = format!("mcp__{server}__{tool}");
     if name.len() <= MAX_TOOL_NAME {
@@ -332,6 +419,7 @@ struct McpTool {
     server: Arc<Server>,
     tool: String,
     exposed: String,
+    full: String,
     description: String,
     schema: Value,
     read_only: bool,
@@ -341,6 +429,15 @@ struct McpTool {
 impl Tool for McpTool {
     fn name(&self) -> &str {
         &self.exposed
+    }
+
+    fn full_name(&self) -> &str {
+        &self.full
+    }
+
+    fn approval(&self) -> Approval {
+        let config = &self.server.config;
+        config.tools.get(&self.tool).and_then(|tool| tool.approval_mode).unwrap_or(config.default_tools_approval_mode)
     }
 
     fn description(&self) -> &str {
@@ -420,7 +517,7 @@ impl Manager {
                 let tools = tokio::time::timeout(CONNECT_TIMEOUT, server.service().list_all_tools())
                     .await
                     .map_err(|_| anyhow!("timed out after {}s listing tools", CONNECT_TIMEOUT.as_secs()))?
-                    .map_err(|e| anyhow!("tools/list failed: {e}"))?;
+                    .map_err(|e| anyhow!("tools/list failed: {}", diagnostic(name, &e)))?;
                 Ok::<_, anyhow::Error>((server, tools))
             }
             .await;
@@ -443,12 +540,16 @@ impl Manager {
                     let server = Arc::new(server);
                     let mut names = Vec::new();
                     for t in tools {
+                        if !server.config.enabled(&t.name) {
+                            continue;
+                        }
                         let exposed = exposed_name(&server.name, &t.name);
                         let description = t.description.as_deref().unwrap_or("").to_string();
                         manager.tools.push(Arc::new(McpTool {
                             server: server.clone(),
                             tool: t.name.to_string(),
                             exposed: exposed.clone(),
+                            full: format!("mcp__{}__{}", sanitize(&server.name), sanitize(&t.name)),
                             description: format!("[MCP server `{}`] {description}", server.name),
                             schema: Value::Object((*t.input_schema).clone()),
                             read_only: t.annotations.as_ref().and_then(|a| a.read_only_hint).unwrap_or(false),
@@ -586,6 +687,32 @@ mod tests {
                 headers: BTreeMap::from([("X-Key".into(), "k".into())]),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn policy_and_rules_follow_the_long_name() {
+        use crate::security::permissions::{Decision, Permissions};
+        let dir = tempfile::tempdir().unwrap();
+        let Some(mut config) = test_server(dir.path(), "long") else { return };
+        config.enabled_tools = Some(vec!["pid".into(), "die".into()]);
+        config.disabled_tools = vec!["die".into()];
+        config.tools.insert("pid".into(), ToolConfig { approval_mode: Some(Approval::Prompt) });
+        let name = "plugin:company-with-a-long-name:customer-relationship-management-api";
+        let manager = Manager::start(&BTreeMap::from([(name.to_owned(), config)])).await;
+        assert_eq!(manager.tools.len(), 1);
+        let tool = &manager.tools[0];
+        assert_ne!(tool.name(), tool.full_name());
+        let rule = format!("mcp__{}__*", sanitize(name));
+        let permissions = Permissions::with_config(Arc::new(serde_json::from_value(json!({"deny":[rule]})).unwrap()));
+        assert!(matches!(permissions.decide(tool.name(), Some(tool.as_ref()), &json!({}), None), Decision::Deny(_)));
+        assert!(matches!(Permissions::default().decide(tool.name(), Some(tool.as_ref()), &json!({}), None), Decision::Ask(_)));
+        let mut tools = ToolRegistry::new();
+        manager.register(&mut tools);
+        let mut hooks = crate::extensions::hooks::tests::hooks(json!({"PreToolUse":[{
+            "matcher":rule, "hooks":[{"type":"command","command":"echo blocked >&2; exit 2"}]
+        }]}));
+        hooks.set_tools(&tools);
+        assert!(hooks.pre_tool_use(tool.name(), "t", &json!({}), "model").await.block.is_some());
     }
 
     #[test]

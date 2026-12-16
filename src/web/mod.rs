@@ -510,11 +510,11 @@ async fn user_message(state: &AppState, line: &str, files: &FileTracker, images:
                     .iter()
                     .find(|s| s.name == name && s.user_invocable)
                     .ok_or_else(|| bad_request(format!("unknown skill /{name}")))?;
-                if skill.fork.is_some() {
-                    let user = json!({"type": "user", "text": line, "attachments": [], "warnings": []});
-                    return Ok((Work::Fork(Box::new(skill.clone()), args.to_string()), user));
-                }
-                skill.invocation_prompt(args).await.map_err(bad_request)?
+                let mut expanded = mentions::expand(line, files);
+                expanded.attachments.extend(pasted_attachments(line, images).map_err(bad_request)?);
+                let user = json!({"type":"user", "text":line, "warnings":expanded.warnings,
+                    "attachments":expanded.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>()});
+                return Ok((Work::Skill(Box::new(skill.clone()), args.into(), expanded.into_content(line)), user));
             }
         }
         None => line.to_string(),
@@ -728,6 +728,11 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
         ),
         None => None,
     };
+    let expanded;
+    let prompt = if let Some(first) = def.as_ref().and_then(|d| d.profile.initial_prompt.as_deref()) {
+        expanded = format!("{first}\n{prompt}");
+        expanded.trim()
+    } else { prompt };
     let files = FileTracker::default();
     let worktree = if req.worktree {
         let name = crate::session::new_id();
@@ -763,10 +768,16 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
         }
         let tools = task_tools(&live, def.as_ref(), &files);
         let system = crate::tools::workdir::sync(worktree.as_ref().map(|tree| tree.workdir.clone()), || match &def {
-            Some(def) => crate::prompt::subagent(def),
+            Some(def) => crate::prompt::as_main(def, &tools),
             None => crate::prompt::main(&tools),
         });
+        if req.effort.as_deref().is_none_or(|s| s.trim().is_empty())
+            && let Some(effort) = def.as_ref().and_then(|d| d.effort)
+        {
+            client.set_effort(Some(effort));
+        }
         let mut agent = Agent::new(client, tools, system);
+        if let Some(def) = &def { agent.set_profile(def); }
         agent.set_git_status(true);
         agent
     };

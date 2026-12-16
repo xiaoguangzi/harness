@@ -270,6 +270,10 @@ impl Sandbox {
         if let Some(run) = home.map(|home| home.join(".harness/chrome/run")) {
             add(&run, Access::Hidden);
         }
+        if let Some(home) = home {
+            add(&home.join(".harness/oauth"), Access::Hidden);
+            add(&home.join(".harness/plugins/secrets.json"), Access::Hidden);
+        }
 
         let mut unique: Vec<Rule> = Vec::new();
         for rule in rules {

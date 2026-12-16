@@ -26,6 +26,7 @@
 //! Only the settings and the command line enable plugins, never the
 //! project: a plugin's hooks and MCP servers run commands.
 
+mod archive;
 mod fetch;
 pub mod manage;
 
@@ -71,6 +72,7 @@ pub struct Marketplace {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(serde::Serialize)]
 #[serde(tag = "source", rename_all = "lowercase", deny_unknown_fields)]
 enum MarketplaceSource {
     /// A GitHub repository, `owner/repo`.
@@ -80,6 +82,8 @@ enum MarketplaceSource {
         git_ref: Option<String>,
         /// The marketplace file in it, if not in one of the usual places.
         path: Option<String>,
+        #[serde(default, rename = "sparsePaths", skip_serializing_if = "Vec::is_empty")]
+        sparse: Vec<String>,
     },
     /// Any git repository.
     Git {
@@ -87,12 +91,17 @@ enum MarketplaceSource {
         #[serde(rename = "ref")]
         git_ref: Option<String>,
         path: Option<String>,
+        #[serde(default, rename = "sparsePaths", skip_serializing_if = "Vec::is_empty")]
+        sparse: Vec<String>,
     },
     /// A directory holding `.claude-plugin/marketplace.json` (or Codex's
     /// `.agents/plugins/marketplace.json`), read in place.
     Directory { path: String },
     /// A `marketplace.json`, read in place.
     File { path: String },
+    Url { url: String },
+    Npm { package: String, version: Option<String>, registry: Option<String> },
+    Settings { name: Option<String>, owner: Option<Value>, plugins: Vec<Value> },
 }
 
 /// An enabled plugin, as `/plugins` shows it.
@@ -133,17 +142,60 @@ impl Plugin {
 }
 
 /// A setting a plugin asks the user for, from its `userConfig`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OptionSpec {
+    #[serde(skip)]
     pub key: String,
     pub title: Option<String>,
     pub description: Option<String>,
     /// `string`, `number`, `boolean`, `directory` or `file`.
+    #[serde(rename = "type")]
     pub kind: String,
     /// Kept in `~/.harness/plugins/secrets.json` rather than the settings,
     /// and out of text the model reads.
+    #[serde(default)]
     pub sensitive: bool,
     pub default: Option<Value>,
+    pub required: Option<bool>,
+    #[serde(default)]
+    pub multiple: bool,
+    pub options: Option<Vec<String>>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+impl OptionSpec {
+    fn parse(key: &str, raw: &Value) -> Result<Self, String> {
+        let mut spec: Self = serde_json::from_value(raw.clone()).map_err(|e| format!("userConfig.{key}: {e}"))?;
+        spec.key = key.to_string();
+        if !matches!(spec.kind.as_str(), "string" | "boolean" | "number" | "directory" | "file")
+            || (spec.multiple && spec.kind != "string")
+            || (spec.kind != "number" && (spec.min.is_some() || spec.max.is_some()))
+            || spec.min.zip(spec.max).is_some_and(|(a, b)| a > b)
+            || spec.options.as_ref().is_some_and(|choices| spec.kind != "string" || spec.multiple || spec.sensitive
+                || choices.is_empty() || choices.iter().any(|c| c.trim().is_empty() || c.chars().count() > 64))
+        {
+            return Err(format!("userConfig.{key}: invalid type, options or bounds"));
+        }
+        if let Some(default) = &spec.default { spec.validate(default)?; }
+        Ok(spec)
+    }
+
+    fn validate(&self, value: &Value) -> Result<(), String> {
+        let valid = match self.kind.as_str() {
+            "string" if self.multiple => value.as_array().is_some_and(|values| values.iter().all(Value::is_string)),
+            "string" => value.as_str().is_some_and(|s| self.options.as_ref().is_none_or(|v| v.iter().any(|c| c == s))),
+            "directory" | "file" => value.is_string(),
+            "number" => value.as_f64().is_some_and(|n| n.is_finite() && self.min.is_none_or(|m| n >= m) && self.max.is_none_or(|m| n <= m)),
+            "boolean" => value.is_boolean(),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("invalid value for userConfig.{} (expected {}{})", self.key, self.kind, if self.multiple { " array" } else { "" }));
+        }
+        Ok(())
+    }
 }
 
 /// The enabled plugins, and the checkouts they came from.
@@ -183,6 +235,7 @@ impl Plugins {
 /// What the enabled plugins add, to go with the user's own.
 #[derive(Debug, Default)]
 pub struct Loaded {
+    namespaces: BTreeMap<String, PathBuf>,
     pub plugins: Plugins,
     pub skills: Vec<Skill>,
     pub agents: Vec<AgentDef>,
@@ -205,7 +258,17 @@ pub fn parse_flag(args: Vec<String>) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let mut rest = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg == "--plugin-dir" {
+        if arg == "--plugin-url" || arg.starts_with("--plugin-url=") {
+            let url = arg.strip_prefix("--plugin-url=").map(str::to_owned).or_else(|| args.next()).ok_or_else(|| anyhow::anyhow!("--plugin-url needs a URL"))?;
+            let hash = archive::digest(url.as_bytes());
+            let source = if url.split('?').next().unwrap_or_default().ends_with(".zip") {
+                Source::Archive { url, checksum: None }
+            } else {
+                Source::Git { url, git_ref: None, sha: None, sparse: vec![] }
+            };
+            let checkout = Checkout { label: "inline plugin".into(), dir: home().join("inline").join(hash), source };
+            dirs.push(checkout.ensure().map_err(anyhow::Error::msg)?);
+        } else if arg == "--plugin-dir" {
             let Some(dir) = args.next() else { bail!("--plugin-dir needs a directory") };
             dirs.push(PathBuf::from(dir));
         } else if let Some(dir) = arg.strip_prefix("--plugin-dir=") {
@@ -237,8 +300,30 @@ pub fn load(settings: &Settings, dirs: &[PathBuf]) -> Loaded {
 /// `personal` is Codex's personal marketplace, known by the name it gives
 /// itself.
 fn load_from(settings: &Settings, dirs: &[PathBuf], home: &Path, personal: Option<&Path>) -> Loaded {
-    let context = Context { settings, home, personal, secrets: read_secrets(home) };
+    load_mode(settings, dirs, home, personal, true)
+}
+
+/// Normal startup never waits for network access. Explicit install,
+/// update, reload and validation commands can fill a missing cache.
+pub fn startup(settings: &Settings, dirs: &[PathBuf]) -> Loaded {
+    let personal = std::env::var_os("HOME").map(|h| Path::new(&h).join(".agents/plugins/marketplace.json"));
+    load_mode(settings, dirs, &home(), personal.as_deref(), false)
+}
+
+fn load_mode(settings: &Settings, dirs: &[PathBuf], home: &Path, personal: Option<&Path>, fetch: bool) -> Loaded {
     let mut loaded = Loaded::default();
+    let secrets = match read_secrets(home) {
+        Ok(secrets) => secrets,
+        Err(e) => {
+            loaded.warnings.push(e.to_string());
+            for (id, _) in settings.enabled_plugins.iter().filter(|(_, on)| **on) {
+                loaded.plugins.list.push(Plugin::failed(id.clone(), e.to_string()));
+            }
+            if !dirs.is_empty() { loaded.plugins.list.push(Plugin::failed("inline".into(), e.to_string())); }
+            return loaded;
+        }
+    };
+    let context = Context { settings, home, personal, secrets, fetch };
     let mut catalogs: BTreeMap<String, Result<Catalog, String>> = BTreeMap::new();
     for id in settings.enabled_plugins.iter().filter(|(_, on)| **on).map(|(id, _)| id) {
         let found = match id.rsplit_once('@') {
@@ -272,11 +357,35 @@ fn load_from(settings: &Settings, dirs: &[PathBuf], home: &Path, personal: Optio
         }
     }
     for dir in dirs {
-        if let Err(e) = loaded.add(None, dir, None, &context) {
-            loaded.plugins.list.push(Plugin::failed(format!("{}@inline", dir.display()), e));
+        match inline_roots(dir, home) {
+            Ok(roots) => for root in roots {
+                if let Err(e) = loaded.add(None, &root, None, &context) {
+                    loaded.plugins.list.push(Plugin::failed(format!("{}@inline", root.display()), e));
+                }
+            },
+            Err(e) => loaded.plugins.list.push(Plugin::failed(format!("{}@inline", dir.display()), e.to_string())),
         }
     }
     loaded
+}
+
+fn inline_roots(dir: &Path, home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    if dir.is_file() && dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+        return inline_roots(&archive::local(dir, home)?, home);
+    }
+    let plugin = |root: &Path| MANIFEST_FILES.iter().any(|file| root.join(file).is_file())
+        || ["plugin.json", "skills", "agents", "commands", "hooks", ".mcp.json", "SKILL.md", ".lsp.json"].iter().any(|p| root.join(p).exists());
+    if !dir.is_dir() || plugin(dir) { return Ok(vec![dir.to_owned()]); }
+    let mut roots = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && plugin(&entry.path()) {
+            roots.push(entry.path());
+        }
+    }
+    if roots.is_empty() { roots.push(dir.to_owned()); }
+    roots.sort();
+    Ok(roots)
 }
 
 /// What loading plugins goes by.
@@ -286,6 +395,7 @@ struct Context<'a> {
     personal: Option<&'a Path>,
     /// The sensitive answers to plugins' settings, by plugin id.
     secrets: Map<String, Value>,
+    fetch: bool,
 }
 
 /// Where the sensitive answers to plugins' settings are kept.
@@ -294,11 +404,17 @@ fn secrets_file(home: &Path) -> PathBuf {
 }
 
 /// The sensitive answers to plugins' settings: `{"<id>": {"<key>": value}}`.
-fn read_secrets(home: &Path) -> Map<String, Value> {
-    match read_json(&secrets_file(home)) {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
-    }
+fn read_secrets(home: &Path) -> anyhow::Result<Map<String, Value>> {
+    let file = secrets_file(home);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => bail!("reading {}: {e}", file.display()),
+    };
+    let map: Map<String, Value> = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("invalid {} at line {}", file.display(), e.line()))?;
+    if !map.values().all(Value::is_object) { bail!("expected an object of plugin answers in {}", file.display()); }
+    Ok(map)
 }
 
 /// A marketplace's `marketplace.json`.
@@ -314,6 +430,8 @@ struct Catalog {
     auto_update: bool,
     /// The catalog file.
     file: PathBuf,
+    fetch: bool,
+    hosted: bool,
 }
 
 /// A plugin source fetched from elsewhere, and the plugin's directory in
@@ -337,7 +455,7 @@ impl Catalog {
         let personal = context.personal.filter(|file| read_json(file).is_ok_and(|catalog| catalog["name"] == name));
         let (source, auto_update) = match (context.settings.extra_known_marketplaces.get(name), official, personal) {
             (Some(market), _, _) => (market.source.clone(), market.auto_update),
-            (None, Some((_, repo)), _) => (MarketplaceSource::Github { repo: repo.to_string(), git_ref: None, path: None }, false),
+            (None, Some((_, repo)), _) => (MarketplaceSource::Github { repo: repo.to_string(), git_ref: None, path: None, sparse: vec![] }, false),
             (None, None, Some(file)) => (MarketplaceSource::File { path: file.display().to_string() }, false),
             (None, None, None) => {
                 return Err(format!(
@@ -346,21 +464,17 @@ impl Catalog {
                 ));
             }
         };
-        let mut catalog = Self::read(name, &format!("marketplace {name}"), &source, context.home)?;
+        let mut catalog = Self::read(name, &format!("marketplace {name}"), &source, context.home, context.fetch)?;
         catalog.auto_update = auto_update;
         Ok(catalog)
     }
 
     /// The catalog of marketplace `name` from `source`, fetched into `home`
     /// if it comes from git; `label` names it in messages.
-    fn read(name: &str, label: &str, source: &MarketplaceSource, home: &Path) -> Result<Self, String> {
-        let clone = |url: String, git_ref: &Option<String>, path: &Option<String>| {
-            let checkout = Checkout {
-                label: label.to_string(),
-                dir: home.join("marketplaces").join(name),
-                source: Source::Git { url, git_ref: git_ref.clone(), sha: None },
-            };
-            let dir = checkout.ensure()?;
+    fn read(name: &str, label: &str, source: &MarketplaceSource, home: &Path, fetch: bool) -> Result<Self, String> {
+        let obtain = |source: Source, path: Option<&str>| {
+            let checkout = Checkout { label: label.to_string(), dir: home.join("marketplaces").join(name), source };
+            let dir = checkout.obtain(fetch)?;
             let file = match path {
                 Some(path) => inside(&dir, path)?,
                 None => catalog_file(&dir)?,
@@ -368,13 +482,27 @@ impl Catalog {
             Ok::<_, String>((file, Some(checkout)))
         };
         let (file, checkout) = match source {
-            MarketplaceSource::Github { repo, git_ref, path } => clone(github_url(repo), git_ref, path)?,
-            MarketplaceSource::Git { url, git_ref, path } => clone(url.clone(), git_ref, path)?,
+            MarketplaceSource::Github { repo, git_ref, path, sparse } =>
+                obtain(Source::Git { url: github_url(repo), git_ref: git_ref.clone(), sha: None, sparse: sparse.clone() }, path.as_deref())?,
+            MarketplaceSource::Git { url, git_ref, path, sparse } =>
+                obtain(Source::Git { url: url.clone(), git_ref: git_ref.clone(), sha: None, sparse: sparse.clone() }, path.as_deref())?,
             MarketplaceSource::Directory { path } => (catalog_file(&expand_home(path))?, None),
             MarketplaceSource::File { path } => (expand_home(path), None),
+            MarketplaceSource::Url { url } => obtain(Source::Catalog { url: url.clone() }, Some("marketplace.json"))?,
+            MarketplaceSource::Npm { package, version, registry } => obtain(
+                Source::Npm { package: package.clone(), version: version.clone(), registry: registry.clone() }, None)?,
+            MarketplaceSource::Settings { name: declared, plugins, .. } => {
+                if declared.as_deref().is_some_and(|declared| declared != name) {
+                    return Err(format!("inline marketplace name differs from `{name}`"));
+                }
+                return Ok(Self { name: name.into(), root: PathBuf::new(), plugins: plugins.clone(), plugin_root: None,
+                    checkout: None, auto_update: false, file: PathBuf::new(), fetch, hosted: true });
+            }
         };
         let catalog = read_json(&file)?;
+        if !catalog["plugins"].is_array() { return Err(format!("{} has no plugin array", file.display())); }
         let root = catalog_root(&file);
+        let hosted = matches!(source, MarketplaceSource::Url { .. });
         Ok(Self {
             name: name.to_string(),
             root,
@@ -382,7 +510,7 @@ impl Catalog {
             plugin_root: catalog["metadata"]["pluginRoot"].as_str().map(String::from),
             checkout,
             auto_update: false,
-            file,
+            file, fetch, hosted,
         })
     }
 
@@ -403,6 +531,7 @@ impl Catalog {
             _ => None,
         };
         let (root, checkout) = match (local, &entry["source"]) {
+            (Some(_), _) if self.hosted => return Err("a hosted or inline catalog needs remote plugin sources".into()),
             (Some(path), _) => {
                 let bare = !path.contains('/') && path != ".";
                 let path = match &self.plugin_root {
@@ -418,7 +547,7 @@ impl Catalog {
                     dir: home.join("cache").join(&self.name).join(sanitize(name)),
                     source,
                 };
-                let dir = checkout.ensure()?;
+                let dir = checkout.obtain(self.fetch)?;
                 let root = match &path {
                     Some(path) => inside(&dir, path)?,
                     None => dir,
@@ -438,6 +567,27 @@ fn fetched_source(source: &Map<String, Value>) -> Result<FetchedSource, String> 
     let field = |key: &str| source.get(key).and_then(Value::as_str).map(String::from);
     let required = |key: &str| field(key).ok_or_else(|| format!("plugin source needs `{key}`"));
     let (url, path) = match field("source").as_deref() {
+        Some("command") => {
+            let command = required("command")?;
+            let timeout = source.get("timeout").map_or(Some(60), Value::as_u64).ok_or("invalid command timeout")?;
+            let mode = field("mode").unwrap_or_else(|| "copy".into());
+            if !(1..=600).contains(&timeout) || !matches!(mode.as_str(), "copy" | "link")
+                || command.len() > 500 || command.trim().is_empty() || command.contains("    ")
+                || command.bytes().any(|c| !(32..=126).contains(&c))
+            {
+                return Err("invalid command, mode or timeout for command source".into());
+            }
+            return Ok(FetchedSource { source: Source::Command { command, timeout, link: mode == "link" }, path: None });
+        }
+        Some("archive") => {
+            let url = required("url")?;
+            archive::public_url(&url).map_err(|e| e.to_string())?;
+            let checksum = field("sha256");
+            if source.contains_key("sha256") && !checksum.as_ref().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+                return Err("expected 64 hexadecimal characters for sha256".into());
+            }
+            return Ok(FetchedSource { source: Source::Archive { url, checksum }, path: None });
+        }
         Some("npm") => {
             let package = required("package")?;
             let source = Source::Npm { package, version: field("version"), registry: field("registry") };
@@ -455,12 +605,12 @@ fn fetched_source(source: &Map<String, Value>) -> Result<FetchedSource, String> 
         Some(other) => {
             return Err(format!(
                 "plugin source `{other}` is not supported (only relative paths, `local`, `github`, `url`, \
-                 `git-subdir` and `npm`)"
+                 `git-subdir`, `archive`, `command` and `npm`)"
             ));
         }
         None => return Err("plugin source has no `source` type".into()),
     };
-    Ok(FetchedSource { source: Source::Git { url, git_ref: field("ref"), sha: field("sha") }, path })
+    Ok(FetchedSource { source: Source::Git { url, git_ref: field("ref"), sha: field("sha"), sparse: vec![] }, path })
 }
 
 fn github_url(repo: &str) -> String {
@@ -476,33 +626,47 @@ impl Loaded {
         if !root.is_dir() {
             return Err(format!("{} is not a directory", root.display()));
         }
-        let manifest = match (read_manifest(&root)?, entry) {
-            (Some(mut manifest), entry) => {
-                // A marketplace entry may add skills to the plugin's own.
-                if let Some(extra) = entry.filter(|e| e["strict"] != false).map(|e| paths(&e["skills"]))
-                    && !extra.is_empty()
-                {
-                    let mut skills = paths(&manifest["skills"]);
-                    skills.extend(extra);
-                    manifest["skills"] = Value::from(skills);
-                }
-                manifest
+        let own = read_manifest(&root)?;
+        let extra = entry.filter(|_| own.is_some());
+        let mut manifest = own.or_else(|| entry.cloned()).unwrap_or_else(|| Value::Object(Map::new()));
+        if !manifest.is_object() { return Err("expected a plugin manifest object".into()); }
+        if let Some(extra) = extra {
+            let keys = ["commands", "skills", "agents", "hooks", "outputStyles", "themes"];
+            if extra["strict"] == false && keys.iter().any(|key| extra.get(key).is_some()) {
+                return Err("conflicting manifests: strict=false with components in the marketplace entry".into());
             }
-            (None, Some(entry)) => entry.clone(),
-            (None, None) => Value::Object(Map::new()),
-        };
+            for key in ["skills", "outputStyles", "themes"] {
+                if !extra[key].is_null() {
+                    let mut list = paths(&manifest[key]);
+                    list.extend(paths(&extra[key]));
+                    manifest[key] = Value::from(list);
+                }
+            }
+        }
         let dir_name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let name = manifest["name"].as_str().map_or(dir_name, String::from);
         if name.is_empty() || name.chars().any(|c| c == ':' || c == '@' || c == '/' || c.is_whitespace()) {
             return Err(format!("invalid plugin name `{name}`"));
         }
         let id = id.map_or_else(|| format!("{name}@inline"), String::from);
+        if let Some(first) = self.namespaces.get(&name) {
+            return Err(format!("duplicate plugin name `{name}` already loaded from {}; skipped {}", first.display(), root.display()));
+        }
         let data = context.home.join("data").join(sanitize(&id));
         let _ = std::fs::create_dir_all(&data);
-        let (options, answers, unconfigured) = user_config(&manifest, &id, context);
+        let (options, answers, unconfigured) = user_config(&manifest, &id, context)?;
         let dirs = PluginDirs { root: root.clone(), data, options: answers };
 
         let mut warnings = Vec::new();
+        if root.join("plugin.json").is_file() && !root.join(MANIFEST_FILES[0]).is_file()
+            && !read_json(&root.join("plugin.json"))?["$schema"].as_str().is_some_and(|s| s.starts_with(AGENT_PLUGINS_SCHEMA))
+        {
+            warnings.push("ignored root plugin.json: unrecognized or missing Agent Plugins $schema".to_string());
+        }
+        let mut language_servers = Loaded::default();
+        let lsp_count = language_servers.add_lsp_servers(&manifest, &name, &dirs, &mut warnings)?;
+        self.lsp_servers.extend(language_servers.lsp_servers);
+        self.namespaces.insert(name.clone(), root.clone());
         if !unconfigured.is_empty() {
             warnings.push(format!(
                 "it needs settings it does not have ({}): run `harness plugin configure {id}`",
@@ -517,15 +681,20 @@ impl Loaded {
         };
         let skills = self.add_skills(&manifest, &name, &dirs, &mut warnings);
         count(skills, "skill");
-        let commands = self.add_commands(&manifest, &name, &dirs, &mut warnings);
+        let mut commands = self.add_commands(&manifest, &name, &dirs, &mut warnings);
+        if let Some(entry) = extra.filter(|v| !v["commands"].is_null()) {
+            commands += self.add_commands(entry, &name, &dirs, &mut warnings);
+        }
         count(commands, "command");
-        let agents = self.add_agents(&manifest, &name, &dirs, &mut warnings);
+        let mut agents = self.add_agents(&manifest, &name, &dirs, &mut warnings);
+        if let Some(entry) = extra.filter(|v| !v["agents"].is_null()) {
+            agents += self.add_agents(entry, &name, &dirs, &mut warnings);
+        }
         count(agents, "agent");
         let servers = self.add_mcp_servers(&manifest, &name, &dirs, &mut warnings);
         count(servers, "MCP server");
-        let servers = self.add_lsp_servers(&manifest, &name, &dirs, &mut warnings);
-        count(servers, "LSP server");
-        let events = self.add_hooks(&manifest, &dirs, &mut warnings);
+        count(lsp_count, "LSP server");
+        let events = self.add_hooks(&name, &manifest, extra.and_then(|v| v.get("hooks")), &dirs, &mut warnings);
         if !events.is_empty() {
             parts.push(format!("hooks ({})", events.join(", ")));
         }
@@ -566,12 +735,15 @@ impl Loaded {
             roots = vec![root.clone()];
         }
         let before = self.skills.len();
-        for dir in roots.iter().filter(|d| d.is_dir()) {
+        let mut seen = std::collections::HashSet::new();
+        for dir in roots.iter().filter(|d| d.is_dir() && seen.insert(d.canonicalize().unwrap_or_else(|_| (*d).clone()))) {
             let (skills, skipped) = skills::discover_in_plugin(dir, name, dirs);
             warnings.extend(skipped);
             for skill in skills {
                 if !self.skills.iter().any(|s| s.name == skill.name) {
                     self.skills.push(skill);
+                } else {
+                    warnings.push(format!("duplicate skill `{}`; keeping the first", skill.name));
                 }
             }
         }
@@ -622,6 +794,8 @@ impl Loaded {
         for command in commands {
             if !self.skills.iter().any(|s| s.name == command.name) {
                 self.skills.push(command);
+            } else {
+                warnings.push(format!("duplicate command `{}`; keeping the first", command.name));
             }
         }
         self.skills.len() - before
@@ -636,6 +810,7 @@ impl Loaded {
             listed => {
                 for path in paths(listed) {
                     match inside(&dirs.root, &path) {
+                        Ok(dir) if dir.is_dir() => markdown_files(&dir, name, &mut files),
                         Ok(file) => files.push((file, name.to_string())),
                         Err(e) => warnings.push(e),
                     }
@@ -646,7 +821,7 @@ impl Loaded {
         for (file, prefix) in files {
             match subagent::plugin_def(&file, &prefix, dirs) {
                 Ok(def) if !self.agents.iter().any(|a| a.name == def.name) => self.agents.push(def),
-                Ok(_) => {}
+                Ok(def) => warnings.push(format!("duplicate agent `{}`; keeping the first", def.name)),
                 Err(e) => warnings.push(format!("{}: {e}", file.display())),
             }
         }
@@ -656,8 +831,16 @@ impl Loaded {
     /// `hooks/hooks.json` and what the manifest's `hooks` adds: files or the
     /// events inline, either under a `hooks` key or not ([`hook_events`]).
     /// Returns the events.
-    fn add_hooks(&mut self, manifest: &Value, dirs: &PluginDirs, warnings: &mut Vec<String>) -> Vec<String> {
-        let default = dirs.root.join("hooks/hooks.json");
+    fn add_hooks(&mut self, name: &str, manifest: &Value, overrides: Option<&Value>, dirs: &PluginDirs, warnings: &mut Vec<String>) -> Vec<String> {
+        let mut default = dirs.root.join("hooks/hooks.json");
+        if !default.is_file() && dirs.root.join(".cursor-plugin/plugin.json").is_file() {
+            for path in ["hooks/hooks-cursor.json", "hooks-cursor.json", ".cursor/hooks.json"] {
+                if let Ok(file) = inside(&dirs.root, path) && file.is_file() {
+                    default = file;
+                    break;
+                }
+            }
+        }
         let mut files = vec![default.clone()];
         let mut sets = Vec::new();
         if default.is_file() {
@@ -682,9 +865,22 @@ impl Loaded {
                 inline => sets.push(hook_events(inline).clone()),
             }
         }
+        if let Some(overrides) = overrides {
+            let overrides = hook_events(overrides);
+            if let Some(map) = overrides.as_object() {
+                for set in &mut sets {
+                    if let Some(old) = set.as_object_mut() {
+                        old.retain(|key, _| !map.contains_key(key));
+                    }
+                }
+                sets.push(overrides.clone());
+            } else {
+                warnings.push("expected an inline object for marketplace hooks".into());
+            }
+        }
         let mut events = Vec::new();
         for set in sets {
-            for (event, groups) in hooks::plugin_config(&set, dirs, warnings) {
+            for (event, groups) in hooks::plugin_hooks(&set, dirs, Some(name), warnings) {
                 if !events.contains(&event.as_str().to_string()) {
                     events.push(event.as_str().to_string());
                 }
@@ -706,10 +902,17 @@ impl Loaded {
                 Err(e) => warnings.push(e),
             }
         }
+        let mut bundles = BTreeMap::new();
         for item in items(&manifest["mcpServers"]) {
             match item {
                 Value::String(path) if path.ends_with(".mcpb") || path.ends_with(".dxt") => {
-                    warnings.push(format!("MCP bundle {path} is not supported; left out"));
+                    match bundle(dirs, path) {
+                        Ok((server, config, root)) => {
+                            bundles.insert(server.clone(), root);
+                            servers.insert(server, config);
+                        }
+                        Err(e) => warnings.push(format!("MCP bundle {path}: {e}; left out")),
+                    }
                 }
                 Value::String(path) => match inside(&dirs.root, path).and_then(|file| read_json(&file)) {
                     Ok(file) => servers.extend(server_map(file)),
@@ -720,15 +923,13 @@ impl Loaded {
         }
         let mut count = 0;
         for (server, mut config) in servers {
+            let base = bundles.get(&server).unwrap_or(&dirs.root);
+            let absolute = config.get("cwd").and_then(Value::as_str).is_some_and(|s| Path::new(s).is_absolute());
             expand_strings(&mut config, dirs);
             let Some(fields) = config.as_object_mut() else {
                 warnings.push(format!("MCP server `{server}`: expected an object; left out"));
                 continue;
             };
-            if fields.contains_key("oauth") || fields.contains_key("oauth_resource") {
-                warnings.push(format!("MCP server `{server}` signs in with OAuth, which the harness does not do; left out"));
-                continue;
-            }
             // Codex's keys: a server it turned off stays off, and its token
             // and headers become `headers`, whose `${VAR}` is read on connecting.
             if fields.get("enabled") == Some(&Value::Bool(false)) {
@@ -772,7 +973,18 @@ impl Loaded {
             // A directory in the plugin, which a `./` command starts from too.
             // Joined without their `.` parts.
             let join = |dir: &Path, path: &str| dir.join(path).components().collect::<PathBuf>();
-            if let Some(cwd) = fields.get("cwd").and_then(Value::as_str).map(|cwd| join(&dirs.root, cwd)) {
+            if let Some(raw) = fields.get("cwd").and_then(Value::as_str) {
+                let Ok(path) = crate::util::checked_env(raw) else {
+                    warnings.push(format!("MCP server `{server}`: missing variable in cwd `{raw}`; left out"));
+                    continue;
+                };
+                let cwd = join(base, &path);
+                if absolute || cwd.components().any(|c| matches!(c, Component::ParentDir))
+                    || !cwd.is_dir() || !cwd.canonicalize().is_ok_and(|c| base.canonicalize().is_ok_and(|r| c.starts_with(r)))
+                {
+                    warnings.push(format!("MCP server `{server}`: cwd must be an existing directory inside the plugin; left out"));
+                    continue;
+                }
                 if let Some(command) = fields.get("command").and_then(Value::as_str).filter(|c| c.starts_with("./")) {
                     fields.insert("command".into(), join(&cwd, command).display().to_string().into());
                 }
@@ -788,6 +1000,10 @@ impl Loaded {
             }
             match serde_json::from_value::<ServerConfig>(config) {
                 Ok(config) => {
+                    if let Err(e) = config.validate() {
+                        warnings.push(format!("MCP server `{server}`: {e}; left out"));
+                        continue;
+                    }
                     self.mcp_servers.insert(format!("plugin:{name}:{server}"), config);
                     count += 1;
                 }
@@ -798,26 +1014,62 @@ impl Loaded {
     }
 }
 
+/// A desktop extension is a ZIP with a manifest at the root. Its own
+/// directory, not the enclosing plugin's, is the base for the entry point.
+fn bundle(dirs: &PluginDirs, path: &str) -> anyhow::Result<(String, Value, PathBuf)> {
+    let file = inside(&dirs.root, path).map_err(anyhow::Error::msg)?;
+    let root = archive::local(&file, &dirs.data)?;
+    let manifest = read_json(&root.join("manifest.json")).map_err(anyhow::Error::msg)?;
+    let server = &manifest["server"];
+    let mut config = server["mcp_config"].clone();
+    if config.is_null() {
+        let entry = server["entry_point"].as_str().ok_or_else(|| anyhow::anyhow!("missing server.entry_point"))?;
+        let entry = inside(&root, entry).map_err(anyhow::Error::msg)?;
+        config = match server["type"].as_str() {
+            Some("node") => json!({"command":"node","args":[entry]}),
+            Some("python") => json!({"command":"python3","args":[entry]}),
+            Some("binary") => json!({"command":entry}),
+            _ => bail!("unsupported bundle runtime without server.mcp_config"),
+        };
+    }
+    let fields = config.as_object_mut().ok_or_else(|| anyhow::anyhow!("expected server.mcp_config object"))?;
+    if let Some(Value::Object(overrides)) = fields.remove("platform_overrides") {
+        let key = match std::env::consts::OS { "macos" => "darwin", "windows" => "win32", os => os };
+        if let Some(Value::Object(extra)) = overrides.get(key) { fields.extend(extra.clone()); }
+    }
+    fields.entry("cwd").or_insert(Value::from("."));
+    fn replace(value: &mut Value, root: &str) {
+        match value {
+            Value::String(s) => *s = s.replace("${__dirname}", root),
+            Value::Array(items) => items.iter_mut().for_each(|v| replace(v, root)),
+            Value::Object(map) => map.values_mut().for_each(|v| replace(v, root)),
+            _ => {}
+        }
+    }
+    if let Some(Value::String(dir)) = fields.get_mut("cwd") {
+        *dir = dir.replacen("${__dirname}", ".", 1);
+    }
+    replace(&mut config, &root.to_string_lossy());
+    let name = manifest["name"].as_str().map(String::from).unwrap_or_else(|| stem(&file));
+    Ok((name, config, root))
+}
+
 /// The settings a plugin's manifest asks for (`userConfig`), the answers
 /// to them (the user's, else the defaults), and the keys of those with
 /// neither.
-fn user_config(manifest: &Value, id: &str, context: &Context) -> (Vec<OptionSpec>, Vec<PluginOption>, Vec<String>) {
+type UserConfig = (Vec<OptionSpec>, Vec<PluginOption>, Vec<String>);
+
+fn user_config(manifest: &Value, id: &str, context: &Context) -> Result<UserConfig, String> {
     let (mut specs, mut answers, mut unconfigured) = (Vec::new(), Vec::new(), Vec::new());
-    let Some(declared) = manifest["userConfig"].as_object() else { return (specs, answers, unconfigured) };
+    let Some(declared) = manifest.get("userConfig") else { return Ok((specs, answers, unconfigured)) };
+    let declared = declared.as_object().ok_or("userConfig must be an object")?;
     let saved = context.settings.plugin_configs.get(id).map(|c| &c.options);
     let secrets = context.secrets.get(id).and_then(Value::as_object);
     for (key, spec) in declared {
-        let text = |field: &str| spec[field].as_str().map(String::from);
-        let option = OptionSpec {
-            key: key.clone(),
-            title: text("title"),
-            description: text("description"),
-            kind: text("type").unwrap_or_else(|| "string".into()),
-            sensitive: spec["sensitive"] == true,
-            default: spec.get("default").filter(|d| !d.is_null()).cloned(),
-        };
+        let option = OptionSpec::parse(key, spec)?;
         let stored = if option.sensitive { secrets.and_then(|s| s.get(key)) } else { saved.and_then(|s| s.get(key)) };
-        match stored.filter(|v| !v.is_null()).or(option.default.as_ref()) {
+        if let Some(stored) = stored { option.validate(stored)?; }
+        match stored.or(option.default.as_ref()) {
             Some(value) => answers.push(PluginOption { key: key.clone(), value: option_text(value), sensitive: option.sensitive }),
             None if spec["required"] == false => {
                 answers.push(PluginOption { key: key.clone(), value: String::new(), sensitive: option.sensitive });
@@ -826,7 +1078,7 @@ fn user_config(manifest: &Value, id: &str, context: &Context) -> (Vec<OptionSpec
         }
         specs.push(option);
     }
-    (specs, answers, unconfigured)
+    Ok((specs, answers, unconfigured))
 }
 
 /// A setting's value as it is put into text: a string as it is.
@@ -844,6 +1096,8 @@ fn ignored_parts(manifest: &Value, root: &Path) -> Vec<String> {
         ("outputStyles", "output-styles", "output styles"),
         ("monitors", "monitors/monitors.json", "monitors"),
         ("channels", "", "channels"),
+        ("themes", "themes", "themes"),
+        ("workflows", "workflows", "workflows"),
     ] {
         if !manifest[key].is_null() || (!default.is_empty() && root.join(default).exists()) {
             ignored.push(what.to_string());
@@ -865,7 +1119,7 @@ fn ignored_parts(manifest: &Value, root: &Path) -> Vec<String> {
 impl Loaded {
     /// `.lsp.json` and what the manifest's `lspServers` adds (files or the
     /// servers inline), as `plugin:<plugin>:<server>`.
-    fn add_lsp_servers(&mut self, manifest: &Value, name: &str, dirs: &PluginDirs, warnings: &mut Vec<String>) -> usize {
+    fn add_lsp_servers(&mut self, manifest: &Value, name: &str, dirs: &PluginDirs, warnings: &mut Vec<String>) -> Result<usize, String> {
         let mut servers = Map::new();
         let default = dirs.root.join(".lsp.json");
         if default.is_file() {
@@ -897,10 +1151,11 @@ impl Loaded {
                     self.lsp_servers.insert(format!("plugin:{name}:{server}"), config);
                     count += 1;
                 }
+                Err(e) if e.contains("unknown field") => return Err(format!("LSP server `{server}`: {e}")),
                 Err(e) => warnings.push(format!("LSP server `{server}`: {e}; left out")),
             }
         }
-        count
+        Ok(count)
     }
 }
 
@@ -970,7 +1225,11 @@ fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
     if relative.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
         return Err(format!("path `{path}` leaves the plugin's directory"));
     }
-    Ok(root.join(relative))
+    let path = root.join(relative);
+    if path.exists() && !path.canonicalize().is_ok_and(|p| root.canonicalize().is_ok_and(|r| p.starts_with(r))) {
+        return Err(format!("path `{}` leaves the plugin's directory", path.display()));
+    }
+    Ok(path)
 }
 
 fn expand_home(path: &str) -> PathBuf {
@@ -1092,6 +1351,31 @@ mod tests {
     ];
 
     #[test]
+    fn nested_codex_entries_and_cursor_hook_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("curated");
+        let cursor = tmp.path().join("cursor");
+        write(&root, &[
+            (".codex-plugin/plugin.json", r#"{"name":"curated"}"#),
+            ("agents/ui/researcher.md", "# Research\nRead the brief."),
+            ("skills/ui/brief/SKILL.md", "---\ndescription: |\n  First\n  Second\nwhen_to_use: For briefs\n---\nbody"),
+            ("skills/ui/brief/agents/openai.yaml", "policy:\n  allow_implicit_invocation: false\n"),
+        ]);
+        write(&cursor, &[
+            (".cursor-plugin/plugin.json", r#"{"name":"cursor"}"#),
+            ("hooks/hooks-cursor.json", r#"{"version":1,"hooks":{"sessionStart":[{"command":"echo started"}]}}"#),
+        ]);
+        let loaded = load_from(&Settings::default(), &[root, cursor], &tmp.path().join("home"), None);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.agents[0].name, "curated:ui:researcher");
+        assert_eq!(loaded.agents[0].description, "Research");
+        assert_eq!(loaded.skills[0].name, "curated:brief");
+        assert_eq!(loaded.skills[0].description, "First\nSecond For briefs");
+        assert!(!loaded.skills[0].model_invocable && loaded.skills[0].user_invocable);
+        assert_eq!(loaded.hooks[&Event::SessionStart].len(), 1);
+    }
+
+    #[test]
     fn loads_every_component_of_a_plugin_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("kit-src");
@@ -1129,6 +1413,24 @@ mod tests {
         assert!(loaded.warnings[0].starts_with("plugin kit@inline: hook event `Elicitation`"));
         assert_eq!(plugin.warnings.len(), 1);
         assert!(home.join("data/kit-inline").is_dir());
+    }
+
+    #[test]
+    fn invalid_servers_are_skipped_before_connecting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kit");
+        write(&root, &[(".claude-plugin/plugin.json", r#"{"name":"kit"}"#),
+            (".mcp.json", r#"{
+                "one":{"command":"srv","cwd":"../outside"},
+                "two":{"command":"srv","cwd":"/"},
+                "three":{"type":"sse","url":"https://example.org"},
+                "four":{"url":"https://example.org","headers":{"Authorization":"Bearer ${HARNESS_NEVER_SET_TEST_0901}"}},
+                "five":{"url":"https://example.org","headers":{"Key":"${HARNESS_NEVER_SET_TEST_0901:-ok}"}}
+            }"#)]);
+        let loaded = load_from(&settings("{}"), &[root], &tmp.path().join("home"), None);
+        assert_eq!(loaded.mcp_servers.keys().collect::<Vec<_>>(), ["plugin:kit:five"]);
+        assert_eq!(loaded.warnings.len(), 4);
+        assert!(loaded.warnings.iter().any(|w| w.contains("HARNESS_NEVER_SET_TEST_0901")));
     }
 
     #[test]
@@ -1175,7 +1477,7 @@ mod tests {
                 {"name": "fmt", "source": "./tools/fmt", "description": "Formats"},
                 {"name": "bare", "source": "bare"},
                 {"name": "solo", "source": {"source": "url", "url": format!("file://{}", solo.display())}},
-                {"name": "archived", "source": {"source": "archive", "url": "https://e.com/x.zip"}},
+                {"name": "archived", "source": {"source": "archive", "url": "https://e.com/x.zip", "sha256": "bad"}},
                 {"name": "escape", "source": "./../x"}
             ]
         });
@@ -1196,7 +1498,7 @@ mod tests {
         assert_eq!(outcomes["fmt@team"], Ok(&vec!["1 command".to_string()]));
         assert_eq!(outcomes["bare@team"], Ok(&vec!["1 command".to_string()]));
         assert_eq!(outcomes["solo@team"], Ok(&vec!["1 skill".to_string()]));
-        assert!(outcomes["archived@team"].unwrap_err().contains("`archive` is not supported"));
+        assert!(outcomes["archived@team"].unwrap_err().contains("sha256"));
         assert!(outcomes["escape@team"].unwrap_err().contains("leaves the plugin's directory"));
         assert!(outcomes["x@nowhere"].unwrap_err().contains("unknown marketplace `nowhere`"));
         assert!(outcomes["noat"].unwrap_err().contains("<plugin>@<marketplace>"));
@@ -1253,8 +1555,8 @@ mod tests {
                 r#"{"mcpServers": {"api": {"type": "http", "url": "https://e.com/mcp", "note": "a comment", "description": "d"},
                     "tool": {"command": "./bin/srv", "cwd": ".", "env_vars": ["HOME"], "title": "Tool", "enabled": true,
                              "enabled_tools": ["a"], "tools": {"a": {"approval_mode": "prompt"}}},
-                    "remote": {"url": "https://e.com/r", "bearer_token_env_var": "R_TOKEN", "http_headers": {"X-A": "b"},
-                               "env_http_headers": {"X-Org": "R_ORG"}, "_meta": {}},
+                    "remote": {"url": "https://e.com/r", "bearer_token_env_var": "HOME", "http_headers": {"X-A": "b"},
+                               "env_http_headers": {"X-Org": "PATH"}, "_meta": {}},
                     "off": {"command": "srv", "enabled": false},
                     "signed": {"type": "http", "url": "https://e.com/oauth", "oauth_resource": "https://e.com"}}}"#,
             ),
@@ -1280,26 +1582,24 @@ mod tests {
         let outcomes: Vec<(&str, &Vec<String>)> =
             loaded.plugins.list.iter().map(|p| (p.id.as_str(), p.outcome.as_ref().unwrap())).collect();
         assert_eq!(outcomes, [
-            ("legacy@codex-team", &vec!["1 skill".to_string(), "3 MCP servers".into(), "hooks (Stop, SessionEnd)".into()]),
+            ("legacy@codex-team", &vec!["1 skill".to_string(), "4 MCP servers".into(), "hooks (Stop, SessionEnd)".into()]),
             ("portable@codex-team", &vec!["1 skill".to_string(), "1 MCP server".into(), "hooks (SessionStart)".into()]),
         ]);
         assert_eq!(loaded.plugins.list[1].version.as_deref(), Some("2.0.0"));
         let servers = loaded.mcp_servers.keys().collect::<Vec<_>>();
-        assert_eq!(servers, ["plugin:legacy:api", "plugin:legacy:remote", "plugin:legacy:tool", "plugin:portable:local"]);
+        assert_eq!(servers, ["plugin:legacy:api", "plugin:legacy:remote", "plugin:legacy:signed", "plugin:legacy:tool", "plugin:portable:local"]);
         let headers: Vec<(&str, &str)> =
             loaded.mcp_servers["plugin:legacy:remote"].headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        assert_eq!(headers, [("Authorization", "Bearer ${R_TOKEN}"), ("X-A", "b"), ("X-Org", "${R_ORG}")]);
+        assert_eq!(headers, [("Authorization", "Bearer ${HOME}"), ("X-A", "b"), ("X-Org", "${PATH}")]);
         let tool = format!("{:?}", loaded.mcp_servers["plugin:legacy:tool"]);
         let legacy = market.join("plugins/legacy");
         assert!(tool.contains(&format!("command: Some({:?})", legacy.join("bin/srv"))), "{tool}");
         assert!(tool.contains(&format!("cwd: Some({:?})", legacy)), "{tool}");
         let root = market.join("plugins/portable");
         assert_eq!(loaded.skills[1].plugin.as_ref().unwrap().expand("${PLUGIN_ROOT}"), root.display().to_string());
-        assert_eq!(loaded.warnings.len(), 4, "{:?}", loaded.warnings);
-        assert!(loaded.warnings[0].contains("`tool`: `enabled_tools`, `tools` not used"), "{:?}", loaded.warnings);
-        assert!(loaded.warnings[1].contains("`off` is turned off"), "{:?}", loaded.warnings);
-        assert!(loaded.warnings[2].contains("`signed` signs in with OAuth"), "{:?}", loaded.warnings);
-        assert!(loaded.warnings[3].contains("apps"), "{:?}", loaded.warnings);
+        assert_eq!(loaded.warnings.len(), 2, "{:?}", loaded.warnings);
+        assert!(loaded.warnings[0].contains("`off` is turned off"), "{:?}", loaded.warnings);
+        assert!(loaded.warnings[1].contains("apps"), "{:?}", loaded.warnings);
 
         // Codex's personal marketplace is known by its own name; its paths
         // start from the directory holding `.agents/`.

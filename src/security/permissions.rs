@@ -155,7 +155,7 @@ impl Rule {
         self.matches_command(command) || self.matches_command(strip_wrappers(command, false))
     }
 
-    fn matches(&self, tool: &str, input: &Value) -> bool {
+    pub(crate) fn matches(&self, tool: &str, input: &Value) -> bool {
         match &self.matcher {
             Matcher::Tool(condition) => condition.matches(&hooks::tool_names(tool), &hooks::input_for_hook(tool, input)),
             Matcher::Mcp { name, prefix: true } => tool.starts_with(name.as_str()),
@@ -304,8 +304,11 @@ impl Permissions {
     /// What happens to a call of `tool` (named `name`) with `input`, before
     /// the user is asked; `hook` is what PreToolUse hooks decided.
     pub fn decide(&self, name: &str, tool: Option<&dyn Tool>, input: &Value, hook: Option<&HookDecision>) -> Decision {
-        let matching = |rules: &[Rule]| rules.iter().find(|r| r.matches(name, input)).map(|r| r.text.clone());
-        if let Some(rule) = matching(&self.config.deny) {
+        use crate::extensions::mcp::Approval;
+        let full = tool.map(|t| t.full_name()).filter(|full| *full != name);
+        let matching = |rules: &[Rule]| rules.iter().find(|r|
+            r.matches(name, input) || full.is_some_and(|n| r.matches(n, input))).map(|r| r.text.clone());
+        if let Some(rule) = matching(&crate::extensions::skills::active_rules(true)).or_else(|| matching(&self.config.deny)) {
             return Decision::Deny(format!("The permission rule `{rule}` denies this call."));
         }
         if let Some(rule) = (name == "bash").then(|| self.denied_target(input)).flatten() {
@@ -317,13 +320,19 @@ impl Permissions {
         }
         let network = matches!(name, crate::tools::web_fetch::NAME | "deepseek_search" | "deepseek_fetch");
         let reads = tool.is_some_and(|t| t.read_only()) && !network;
+        let approval = tool.map(|t| t.approval()).unwrap_or_default();
+        if approval == Approval::Prompt || (approval == Approval::Writes && !reads) {
+            return Decision::Ask("the MCP server's approval policy asks for it".into());
+        }
         match hook {
             // In plan mode a hook's allow does nothing for a call that changes things.
             Some(HookDecision::Allow) if reads || self.mode() != Mode::Plan => return Decision::Allow,
             Some(HookDecision::Ask(reason)) => return Decision::Ask(reason.clone()),
             _ => {}
         }
-        if UNCHECKED.contains(&name) || self.allowed(name, input) {
+        if UNCHECKED.contains(&name) || self.allowed(name, input) || full.is_some_and(|n| self.allowed(n, input))
+            || (approval == Approval::Approve && self.mode() != Mode::Plan)
+        {
             return Decision::Allow;
         }
         match self.mode() {
@@ -349,7 +358,8 @@ impl Permissions {
     /// parts of which cannot be told apart is not.
     fn allowed(&self, name: &str, input: &Value) -> bool {
         let session = self.session.lock().unwrap();
-        let rules: Vec<&Rule> = self.config.allow.iter().chain(session.iter()).collect();
+        let skill = crate::extensions::skills::active_rules(false);
+        let rules: Vec<&Rule> = self.config.allow.iter().chain(session.iter()).chain(skill.iter()).collect();
         if name != "bash" {
             return rules.iter().any(|r| r.matches(name, input));
         }
@@ -420,7 +430,8 @@ impl Permissions {
         }
         let Some(commands) = input["command"].as_str().and_then(commands) else { return Vec::new() };
         let session = self.session.lock().unwrap();
-        let rules: Vec<&Rule> = self.config.allow.iter().chain(session.iter()).collect();
+        let skill = crate::extensions::skills::active_rules(false);
+        let rules: Vec<&Rule> = self.config.allow.iter().chain(session.iter()).chain(skill.iter()).collect();
         let reads = self.reading(&commands);
         // No rule for a command would cover the file it writes.
         if commands.iter().any(|c| !files_written(c).iter().all(|t| self.target_fine(t, &rules))) {
@@ -442,7 +453,7 @@ impl Permissions {
     /// has the user decide.
     fn decide_nested(&self, name: &str, input: &Value) -> Decision {
         let matching = |rules: &[Rule]| rules.iter().find(|r| r.matches(name, input)).map(|r| r.text.clone());
-        if let Some(rule) = matching(&self.config.deny) {
+        if let Some(rule) = matching(&crate::extensions::skills::active_rules(true)).or_else(|| matching(&self.config.deny)) {
             return Decision::Deny(format!("The permission rule `{rule}` denies this call."));
         }
         match matching(&self.config.ask) {
@@ -500,12 +511,25 @@ pub async fn scope<F: std::future::Future>(permissions: Arc<Permissions>, agent:
 /// typed) there is nothing to check.
 pub async fn nested(name: &str, input: &Value) -> Result<(), String> {
     let Ok((permissions, agent)) = CALLER.try_with(Clone::clone) else { return Ok(()) };
-    let reason = match permissions.decide_nested(name, input) {
+    let context = crate::extensions::skills::context();
+    let decision = if context.is_some() && name == "bash" {
+        permissions.decide(name, Some(&crate::tools::bash::BashTool), input, None)
+    } else {
+        permissions.decide_nested(name, input)
+    };
+    let reason = match decision {
         Decision::Allow => return Ok(()),
         Decision::Deny(reason) => return Err(reason),
         Decision::Ask(reason) => reason,
     };
     let suggestions = permissions.suggestions(name, input);
+    if let Some((hooks, model)) = context {
+        let outcome = hooks.permission_request(name, input, &suggestions, &model).await;
+        if let Some(reason) = outcome.block.or(outcome.halt) {
+            return Err(format!("A PermissionRequest hook denied this call: {reason}"));
+        }
+        if outcome.permission == Some(HookDecision::Allow) { return Ok(()); }
+    }
     let request = Request { tool: name.to_string(), input: input.clone(), reason, suggestions, agent };
     permissions.ask(request).await
 }

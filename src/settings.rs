@@ -186,6 +186,7 @@ pub fn edit<T>(change: impl FnOnce(&mut Map<String, Value>) -> Result<T>) -> Res
 }
 
 pub(crate) fn edit_file<T>(path: &Path, change: impl FnOnce(&mut Map<String, Value>) -> Result<T>) -> Result<T> {
+    let _lock = crate::util::file_lock(path)?;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -221,11 +222,7 @@ pub fn object<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<Str
 /// Writes a file only its owner can read, as it may hold API keys; an
 /// existing file is narrowed to that too.
 pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(text.as_bytes())
+    crate::util::atomic_write(path, text.as_bytes(), None)
 }
 
 /// Config files earlier versions read and this one ignores, so their
@@ -316,7 +313,7 @@ mod tests {
         let market = |source: &str| format!(r#"{{"extraKnownMarketplaces": {{"m": {{"source": {source}}}}}}}"#);
         assert!(Settings::parse(&market(r#"{"source": "git", "url": "u", "ref": "main"}"#)).is_ok());
         assert!(Settings::parse(&market(r#"{"source": "directory", "path": "~/m"}"#)).is_ok());
-        assert!(Settings::parse(&market(r#"{"source": "npm", "package": "p"}"#)).is_err());
+        assert!(Settings::parse(&market(r#"{"source": "npm", "package": "p"}"#)).is_ok());
         assert!(Settings::parse(&market(r#"{"source": "github", "repo": "o/r", "rev": "x"}"#)).is_err());
     }
 

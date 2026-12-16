@@ -78,8 +78,20 @@ pub enum Isolation {
     Worktree,
 }
 
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Profile {
+    pub max_turns: Option<u32>,
+    pub skills: Vec<String>,
+    pub background: bool,
+    pub memory: Option<String>,
+    pub initial_prompt: Option<String>,
+    pub color: Option<String>,
+    preloaded: Vec<Skill>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentDef {
+    pub profile: Profile,
     pub name: String,
     pub description: String,
     pub prompt: String,
@@ -104,6 +116,64 @@ pub struct AgentDef {
 }
 
 impl AgentDef {
+    pub(crate) fn resolve_skills(&mut self, skills: &[Skill], warnings: &mut Vec<String>) {
+        self.profile.preloaded.clear();
+        for name in &self.profile.skills {
+            let scoped = self.name.split_once(':').map(|(plugin, _)| format!("{plugin}:{name}"));
+            let found = scoped.and_then(|local| skills.iter().find(|s| s.name == local))
+                .or_else(|| skills.iter().find(|s| s.name == *name));
+            match found.filter(|s| s.model_invocable) {
+                Some(skill) => self.profile.preloaded.push(skill.clone()),
+                None => warnings.push(format!("agent `{}` cannot preload missing or disabled skill `{name}`", self.name)),
+            }
+        }
+    }
+
+    pub fn instructions(&self) -> String {
+        let mut text = self.prompt.clone();
+        for skill in &self.profile.preloaded {
+            match skill.preload() {
+                Ok(content) => text.push_str(&format!("\n\n# Skill {}\n\n{content}", skill.name)),
+                Err(e) => text.push_str(&format!("\n\n[Preload failed: {e}]")),
+            }
+        }
+        if let Some(dir) = self.memory_directory() {
+            let index = dir.join("MEMORY.md");
+            text.push_str(&format!("\n\n# Agent memory\n\nYour persistent notes belong in {}. Keep MEMORY.md concise. \
+                Update it only when the task and your existing tools and permissions allow it.", dir.display()));
+            use std::io::Read;
+            if index.is_file() && crate::security::sandbox::resolve(&index) == index
+                && crate::security::sandbox::active().is_none_or(|s| s.check_read(&index).is_ok())
+                && let Ok(file) = std::fs::File::open(&index)
+            {
+                let mut bytes = Vec::new();
+                if file.take(25_000).read_to_end(&mut bytes).is_ok() {
+                    let notes = String::from_utf8_lossy(&bytes).lines().take(200).collect::<Vec<_>>().join("\n");
+                    text.push_str(&format!("\n\n{notes}"));
+                }
+            }
+        }
+        text
+    }
+
+    fn memory_directory(&self) -> Option<PathBuf> {
+        let root = match self.profile.memory.as_deref()? {
+            "user" => crate::util::harness_home()?.join("agent-memory"),
+            "project" => crate::tools::workdir::get().join(".harness/agent-memory"),
+            "local" => crate::tools::workdir::get().join(".harness/agent-memory-local"),
+            _ => return None,
+        };
+        Some(root.join(self.name.replace(':', "__")))
+    }
+
+    pub(crate) fn allows_tool(&self, tool: &dyn Tool) -> bool {
+        if self.permission == Permission::ReadOnly && !tool.read_only() { return false; }
+        if tool.name() == tool.full_name() { return self.allows(tool.name()); }
+        let denied = |name: &str| self.disallowed.iter().any(|n| n.strip_suffix('*')
+            .map_or(n == name, |prefix| name.starts_with(prefix)));
+        !denied(tool.name()) && !denied(tool.full_name()) && (self.allows(tool.name()) || self.allows(tool.full_name()))
+    }
+
     fn allows(&self, tool: &str) -> bool {
         let named = |names: &[String]| {
             names.iter().any(|n| match n.strip_suffix('*') {
@@ -117,6 +187,7 @@ impl AgentDef {
 
 pub fn explore() -> AgentDef {
     AgentDef {
+        profile: Profile::default(),
         name: "explore".into(),
         description: "Codebase search agent with only the `grep` and `glob` tools. Use it for open-ended \
                       questions that need many searches (where is X implemented, which files use Y, how \
@@ -151,6 +222,7 @@ pub fn explore() -> AgentDef {
 /// A coding agent with every tool the main agent has, bar the subagent tools.
 pub fn general_purpose() -> AgentDef {
     AgentDef {
+        profile: Profile::default(),
         name: "general-purpose".into(),
         description: "General-purpose agent for multi-step work: researching a question that needs \
                       reading files and running commands, or making a well-scoped change and testing \
@@ -174,6 +246,27 @@ pub fn general_purpose() -> AgentDef {
         isolation: None,
         path: None,
     }
+}
+
+pub fn parse_flag(args: Vec<String>) -> anyhow::Result<(Option<String>, Vec<String>)> {
+    let mut choice = None;
+    let mut rest = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let name = if arg == "--agent" {
+            args.next().unwrap_or_default()
+        } else if let Some(value) = arg.strip_prefix("--agent=") {
+            value.to_owned()
+        } else {
+            rest.push(arg);
+            continue;
+        };
+        if name.trim().is_empty() || name.starts_with('-') || choice.is_some() {
+            anyhow::bail!("--agent needs one agent name");
+        }
+        choice = Some(name);
+    }
+    Ok((choice, rest))
 }
 
 /// Default search roots, highest precedence first.
@@ -222,7 +315,20 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<AgentDef>, Vec<String>) {
 /// agent gets (all of them without it), and the user chose to enable it.
 pub fn plugin_def(file: &Path, prefix: &str, plugin: &PluginDirs) -> Result<AgentDef, String> {
     let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
-    let mut def = parse_def(&text, file, Permission::Write)?;
+    let mut def = if split_frontmatter(&text).is_none() && !text.trim_start().starts_with("---")
+        && plugin.root.join(".codex-plugin/plugin.json").is_file()
+    {
+        let first = text.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty())
+            .ok_or("empty agent definition")?;
+        let description = crate::util::ellipsize(first, MAX_LISTED_DESCRIPTION);
+        let wrapped = format!("---\ndescription: {}\n---\n{text}", json!(description));
+        // A description alone does not request write access.
+        parse_def(&wrapped, file, Permission::ReadOnly)?
+    } else {
+        parse_def(&text, file, Permission::Write)?
+    };
+    // Claude Code ignores plugin initialPrompt. It cannot silently submit a turn.
+    def.profile.initial_prompt = None;
     def.name = format!("{prefix}:{}", def.name);
     def.prompt = plugin.expand_prompt(&def.prompt);
     Ok(def)
@@ -266,7 +372,7 @@ pub(crate) fn tool_list(value: &str) -> Vec<String> {
 /// knows, so they mean the default, as `inherit` does.
 pub(crate) fn model_field(model: Option<&String>) -> Option<String> {
     let model = model?.trim();
-    (!model.is_empty() && !matches!(model, "inherit" | "sonnet" | "opus" | "haiku")).then(|| model.to_string())
+    (!model.is_empty() && !model.starts_with("claude-") && !matches!(model, "inherit" | "sonnet" | "opus" | "haiku" | "fable")).then(|| model.to_string())
 }
 
 /// The agent defined in `text`, with `default` permission unless it gives
@@ -307,7 +413,30 @@ fn parse_def(text: &str, file: &Path, default: Permission) -> Result<AgentDef, S
         return Err("empty system prompt".into());
     }
     let path = std::path::absolute(file).ok();
-    Ok(AgentDef { name, description, prompt, permission, tools, disallowed, model, effort, compact_window, isolation, path })
+    let max_turns = fields.get("maxTurns").map(|s| s.parse::<u32>().ok().filter(|n| *n > 0)
+        .ok_or("`maxTurns` must be a positive integer")).transpose()?;
+    let background = fields.get("background").map(|s| s.parse::<bool>().map_err(|_| "`background` must be boolean"))
+        .transpose()?.unwrap_or(false);
+    let memory = fields.get("memory").cloned();
+    if !matches!(memory.as_deref(), None | Some("user" | "project" | "local")) {
+        return Err("`memory` must be user, project or local".into());
+    }
+    let color = fields.get("color").cloned();
+    if !matches!(color.as_deref(), None | Some("red" | "blue" | "green" | "yellow" | "purple" | "orange" | "pink" | "cyan")) {
+        return Err("invalid agent `color`".into());
+    }
+    let mut skills = Vec::new();
+    if let Some(names) = fields.get("skills") {
+        for name in crate::extensions::skills::list_field(names) {
+            if !skills.contains(&name) { skills.push(name); }
+            if skills.len() == 32 { break; }
+        }
+    }
+    let profile = Profile {
+        max_turns, skills, background, memory, initial_prompt: fields.get("initialPrompt").cloned(),
+        color, preloaded: Vec::new(),
+    };
+    Ok(AgentDef { profile, name, description, prompt, permission, tools, disallowed, model, effort, compact_window, isolation, path })
 }
 
 /// Runs `context: fork` skills for the `skill` tool and the frontends,
@@ -351,7 +480,7 @@ impl Forks {
         client: Client,
     ) -> Result<String, String> {
         let fork = skill.fork.as_ref().ok_or_else(|| format!("{} does not run in a subagent", skill.name))?;
-        let prompt = skill.render(arguments).await?;
+        let prompt = skill.invoke(arguments, "user").await?;
         let output = scope(subagents, client, false, self.run(&skill.name, fork, prompt)).await;
         if output.is_error {
             return Err(output.content);
@@ -423,17 +552,14 @@ impl AgentTool {
     }
 
     /// Tool names in `defs` that no available tool matches.
-    /// Plugins' agents (`<plugin>:<name>`) are left out: they are written
-    /// for Claude Code, some of whose tools the harness lacks, and the user
-    /// has no lists to fix.
     pub fn unknown_tools(&self) -> Vec<(String, String)> {
         let mut unknown = Vec::new();
-        for def in self.defs.iter().filter(|d| !d.name.contains(':')) {
+        for def in self.defs.iter() {
             let all = AgentDef { tools: None, disallowed: Vec::new(), permission: Permission::Write, ..def.clone() };
             let registry = self.registry_for(&all);
             for name in def.tools.iter().chain(Some(&def.disallowed)).flatten() {
                 let probe = AgentDef { tools: Some(vec![name.clone()]), ..all.clone() };
-                if !registry.names().any(|t| probe.allows(t)) {
+                if !registry.names().any(|t| probe.allows(t) || probe.allows(registry.get(t).unwrap().full_name())) {
                     unknown.push((def.name.clone(), name.clone()));
                 }
             }
@@ -449,7 +575,7 @@ impl AgentTool {
         if def.permission == Permission::ReadOnly {
             registry.retain(|t| t.read_only());
         }
-        registry.retain(|t| !TOOLS.contains(&t.name()) && def.allows(t.name()));
+        registry.retain(|t| !TOOLS.contains(&t.name()) && def.allows_tool(t));
         // Without `bash` there are no background commands to read or stop.
         if registry.get("bash").is_none() {
             registry.retain(|t| !matches!(t.name(), "bash_output" | "kill_shell" | "wait_tasks"));
@@ -591,7 +717,8 @@ impl Tool for AgentTool {
         let def = def.expect("a non-fork agent was found above");
         let def = AgentDef { effort: effort.or(def.effort), ..def.clone() };
         let tools = self.registry_for(&def);
-        self.launch(&def, tools, &input.description, input.prompt, input.run_in_background, worktree).await
+        let background = input.run_in_background || def.profile.background;
+        self.launch(&def, tools, &input.description, input.prompt, background, worktree).await
     }
 }
 
@@ -629,7 +756,7 @@ impl AgentTool {
         // Its environment says where it works.
         let system = crate::tools::workdir::sync(worktree.as_ref().map(|w| w.workdir.clone()), || crate::prompt::subagent(def));
         let mut agent = Agent::new(client, tools, system);
-        agent.set_compact_window(def.compact_window);
+        agent.set_profile(def);
         self.start(&subagents, agent, &def.name, description, prompt, background, worktree).await
     }
 
@@ -725,6 +852,8 @@ impl AgentTool {
             return ToolOutput::error(format!("Skill `{skill}` runs in agent `{name}`, which does not exist"));
         };
         let mut def = def.clone();
+        def.disallowed.extend(fork.disallowed_tools.clone());
+        def.effort = fork.effort.or(def.effort);
         if fork.model.is_some() {
             def.model = fork.model.clone();
         }
@@ -1030,7 +1159,9 @@ mod tests {
         assert_eq!(reviewer.permission, Permission::ReadOnly);
         assert_eq!(reviewer.tools.as_deref(), Some(&["read".to_string(), "grep".into(), "mcp__gh__*".into()][..]));
         assert!(reviewer.allows("mcp__gh__list_issues") && !reviewer.allows("bash"));
-        assert_eq!(reviewer.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(reviewer.model, None);
+        assert_eq!(model_field(Some(&"fable".into())), None);
+        assert_eq!(model_field(Some(&"gw/claude-opus-5-5".into())).as_deref(), Some("gw/claude-opus-5-5"));
         assert_eq!(by_name["fixer"].permission, Permission::Write);
         assert_eq!(by_name["fixer"].isolation, Some(Isolation::Worktree));
         assert_eq!(by_name["fixer"].tools.as_deref(), Some(&["bash".to_string(), "write".into()][..]));
@@ -1223,6 +1354,50 @@ mod tests {
         let out = scope(subagents, client, true, forks.run("p:check", &fork, "Check it".into())).await;
         assert!(out.content.contains("follow it yourself"), "{}", out.content);
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn profile_memory_preloads_and_tool_restrictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let index = root.join(".harness/agent-memory/research/MEMORY.md");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(index, "saved notes\n".repeat(201)).unwrap();
+        let mut def = parse_def(
+            "---\ndescription: Research\ncolor: cyan\nmemory: project\nmaxTurns: 2\nbackground: true\n\
+             initialPrompt: read docs\nskills: [guide, missing, guide]\ntools: [Read, TaskFoo]\n---\nPlan.",
+            &root.join("research.md"), Permission::ReadOnly,
+        ).unwrap();
+        assert_eq!(def.profile.initial_prompt.as_deref(), Some("read docs"));
+        assert!(def.profile.background);
+        assert_eq!(def.profile.color.as_deref(), Some("cyan"));
+        assert_eq!(def.profile.max_turns, Some(2));
+        let mut warnings = Vec::new();
+        def.resolve_skills(&[Skill::inline("guide".into(), "check examples", None, None)], &mut warnings);
+        assert_eq!(warnings.len(), 1);
+        let prompt = crate::tools::workdir::sync(Some(root), || def.instructions());
+        assert_eq!(prompt.matches("saved notes").count(), 200);
+        assert_eq!(prompt.matches("check examples").count(), 1);
+        def.name = "plugin:research".into();
+        let tool = agent_tool(vec![def.clone()]);
+        assert_eq!(names(&tool.registry_for(&def)), ["read"]);
+        assert_eq!(tool.unknown_tools(), [("plugin:research".into(), "taskfoo".into())]);
+        assert!(parse_def("---\ndescription: d\nmaxTurns: 0\n---\nx", Path::new("a.md"), Permission::Write).is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_max_turns_stops_only_that_agent() {
+        let (client, mut requests) = crate::agent::mock::gateway(|_| (vec![
+            json!({"type":"tool_use","name":"missing","input":{},"id":"one"})
+        ], "tool_use", 1)).await;
+        let mut a = Agent::new(client, ToolRegistry::new(), "test");
+        let mut def = explore();
+        def.profile.max_turns = Some(1);
+        a.set_profile(&def);
+        let error = a.run_turn(vec![json!({"type":"text","text":"do it"})], &mut crate::agent::tests::Notices::default())
+            .await.unwrap_err();
+        assert!(error.to_string().contains("maxTurns"));
+        assert!(requests.try_recv().is_ok() && requests.try_recv().is_err());
     }
 
     #[test]

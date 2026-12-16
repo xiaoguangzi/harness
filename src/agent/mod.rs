@@ -180,6 +180,9 @@ pub struct Agent {
     /// How the next prompt is listed among the checkpoints, if not as its
     /// text.
     next_prompt: Option<String>,
+    next_skill: Option<(Box<crate::extensions::skills::Skill>, String, crate::subagent::Forks)>,
+    original_client: Option<Client>,
+    started: Option<Outcome>,
     /// The history length after the last response, and the tokens that
     /// response reported for everything up to it; `None` once the history
     /// changed otherwise.
@@ -202,6 +205,8 @@ pub struct Agent {
     git_status: bool,
     /// Compacts as if the context window were at most this big.
     compact_window: Option<u64>,
+    max_turns: Option<u32>,
+    pub(crate) color: Option<String>,
     /// Which tool calls run, ask or are refused; shared with the subagents.
     permissions: Arc<Permissions>,
     /// The permission mode the model was last told about, if any.
@@ -222,6 +227,36 @@ pub struct Agent {
     /// call id: if the turn is interrupted, the model gets these rather
     /// than hear that calls whose effects are done never ran.
     finished: Mutex<HashMap<String, Value>>,
+    /// Only text the user actually saw, never incomplete tool JSON or thinking.
+    streaming: Mutex<Option<String>>,
+}
+
+struct Attempt<'a> {
+    hooks: &'a Hooks,
+    model: &'a str,
+    streaming: &'a Mutex<Option<String>>,
+    notices: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::Attempts for Attempt<'_> {
+    async fn before(&self) {
+        *self.streaming.lock().unwrap() = Some(String::new());
+        let outcome = self.hooks.run(Event::PreModelRequest, &[], json!({}), self.model).await;
+        self.notices.lock().unwrap().extend(outcome.notices);
+    }
+
+    async fn after(&self, result: &Result<Response>) {
+        if result.is_err() { self.streaming.lock().unwrap().take(); }
+        let fields = json!({
+            "status": if result.is_ok() { "completed" } else { "failed" },
+            "error": result.as_ref().err().map(crate::llm::retry_reason),
+            "token_usage": result.as_ref().ok().and_then(|r| r.usage),
+        });
+        let outcome = self.hooks.run(Event::PostModelRequest, &[], fields, self.model).await;
+        self.notices.lock().unwrap().extend(outcome.notices);
+        self.streaming.lock().unwrap().take();
+    }
 }
 
 impl Agent {
@@ -231,6 +266,7 @@ impl Agent {
         let history = Arc::new(FileHistory::default());
         let permissions = Arc::new(Permissions::default());
         let mut hooks = Hooks::default();
+        hooks.set_tools(&tools);
         hooks.set_client(client.clone());
         hooks.set_inbox(inbox.clone());
         hooks.set_permissions(permissions.clone());
@@ -249,6 +285,9 @@ impl Agent {
             history,
             checkpoints: true,
             next_prompt: None,
+            next_skill: None,
+            original_client: None,
+            started: None,
             context: None,
             compactions: 0,
             turn_compacted: false,
@@ -257,6 +296,8 @@ impl Agent {
             in_session: false,
             git_status: false,
             compact_window: None,
+            max_turns: None,
+            color: None,
             permissions,
             told_mode: None,
             told_advisor: None,
@@ -264,6 +305,7 @@ impl Agent {
             switch_to: Arc::default(),
             autosave: None,
             finished: Mutex::default(),
+            streaming: Mutex::default(),
         }
     }
 
@@ -327,8 +369,13 @@ impl Agent {
         self.client.context_window().min(self.compact_window.unwrap_or(u64::MAX))
     }
 
-    /// Compacts the conversation as if the context window were at most
-    /// `window` tokens.
+    /// Only named agents can opt into a lower request budget.
+    pub fn set_profile(&mut self, def: &crate::subagent::AgentDef) {
+        self.set_compact_window(def.compact_window);
+        self.max_turns = def.profile.max_turns;
+        self.color.clone_from(&def.profile.color);
+    }
+
     pub fn set_compact_window(&mut self, window: Option<u64>) {
         self.compact_window = window;
     }
@@ -406,6 +453,8 @@ impl Agent {
 
     /// Replaces the tool set, e.g. after the providers were reloaded.
     pub fn set_tools(&mut self, tools: ToolRegistry) {
+        self.hooks.set_tools(&tools);
+        self.subagents.set_hooks(self.hooks.clone());
         self.tools = tools;
         // The model hears of any change to the deferred tools with the next prompt.
         if self.tool_search.is_some() {
@@ -442,6 +491,7 @@ impl Agent {
             Some(permissions) => self.permissions = permissions.clone(),
             None => hooks.set_permissions(self.permissions.clone()),
         }
+        hooks.set_tools(&self.tools);
         hooks.set_client(self.client.clone());
         hooks.set_inbox(self.inbox.clone());
         self.subagents.set_hooks(hooks.clone());
@@ -514,6 +564,7 @@ impl Agent {
         self.forget_told();
         self.tool_search = None;
         self.tools.renew_code();
+        self.started = None;
         self.session_start = Some("clear");
         if self.checkpoints {
             self.history.clear();
@@ -530,6 +581,7 @@ impl Agent {
     pub fn restore(&mut self, messages: Vec<Message>) {
         self.clear();
         self.messages = messages;
+        self.started = None;
         self.session_start = Some("resume");
     }
 
@@ -555,6 +607,33 @@ impl Agent {
         if self.turn_start.take().is_some() {
             self.repair_after_interrupt();
         }
+        if let Some(original) = self.original_client.take() { self.set_client(original); }
+    }
+
+    /// Frontends call this after dropping a cancelled future. Report it
+    /// before a new turn can reuse this conversation and its hook state.
+    pub async fn finish_cancelled(&mut self) {
+        if self.turn_start.is_some() {
+            let hooks = self.hooks.clone();
+            let model = self.client.spec().to_string();
+            let active = self.streaming.lock().unwrap().is_some();
+            self.settle();
+            if active {
+                let fields = json!({"status": "cancelled", "error": null, "token_usage": null});
+                hooks.run(Event::PostModelRequest, &[], fields, &model).await;
+            }
+            if !hooks.is_subagent() {
+                hooks.run(Event::Interrupt, &[], json!({"reason": "interrupted"}), &model).await;
+            }
+        } else {
+            self.settle();
+        }
+    }
+
+    /// Delay expansion until the frontend can answer approval requests,
+    /// after SessionStart and UserPromptSubmit, in the current worktree.
+    pub fn queue_skill(&mut self, skill: Box<crate::extensions::skills::Skill>, args: String, forks: crate::subagent::Forks) {
+        self.next_skill = Some((skill, args, forks));
     }
 
     /// Text of the last assistant message from index `since` on: a
@@ -577,9 +656,33 @@ impl Agent {
     /// by appending, so earlier turns (and their thinking blocks) stay
     /// intact, except that a compaction replaces it when the context fills
     /// up (see `compact`).
-    pub async fn run_turn(&mut self, mut content: Vec<Value>, observer: &mut dyn Observer) -> Result<()> {
-        self.settle();
+    pub async fn run_turn(&mut self, content: Vec<Value>, observer: &mut dyn Observer) -> Result<()> {
+        self.finish_cancelled().await;
+        self.hooks.start_turn();
         self.switch_now();
+        let next = self.next_skill.take();
+        if let Some((skill, _, _)) = &next && skill.fork.is_none()
+            && let Some(model) = &skill.options.model
+        {
+            let client = self.client.switch(model)?;
+            self.original_client = Some(self.client.clone());
+            self.set_client(client);
+        }
+        let client = self.client.clone();
+        let files = self.tools.files().cloned().unwrap_or_default();
+        let hooks = self.hooks.clone();
+        let permissions = self.permissions.clone();
+        let label = hooks.subagent_label();
+        let turn = Box::pin(self.turn(content, observer, next));
+        let result = crate::extensions::skills::scope(hooks, &client, files,
+            crate::security::permissions::scope(permissions, label, turn)).await;
+        if let Some(original) = self.original_client.take() { self.set_client(original); }
+        result
+    }
+
+    async fn turn(&mut self, mut content: Vec<Value>, observer: &mut dyn Observer,
+        next: Option<(Box<crate::extensions::skills::Skill>, String, crate::subagent::Forks)>) -> Result<()>
+    {
         // What the user typed: hooks see a `/command` before it was expanded.
         let typed = self.next_prompt.take().unwrap_or_else(|| prompt_text(&content));
         let prompt = (!content.is_empty()).then(|| typed.clone());
@@ -590,7 +693,33 @@ impl Agent {
             json!({"type": "text", "text": format!("{TIMESTAMP_START}{now}</timestamp>")})
         });
         if !content.is_empty() && !self.hooks.is_subagent() {
+            if let Some(source) = self.session_start && self.started.is_none() {
+                self.in_session = true;
+                self.started = Some(self.hooks.session_start(source, self.client.spec()).await);
+            }
+            let prompt_index = content.len() - 1;
             self.prompt_hooks(&typed, &mut content, observer).await?;
+            if let Some((skill, args, forks)) = next {
+                let fields = json!({
+                    "expansion_type": "slash_command", "command_name": skill.name, "command_args": args,
+                    "command_source": skill.source(), "prompt": typed,
+                });
+                let event = Event::UserPromptExpansion;
+                let outcome = self.hooks.run(event, &[&skill.name], fields, self.client.spec()).await;
+                show_notices(&outcome, observer);
+                if let Some(reason) = outcome.block.or(outcome.halt) {
+                    bail!("a UserPromptExpansion hook blocked the prompt: {reason}");
+                }
+                for text in outcome.context {
+                    content.push(json!({"type": "text", "text": hooks::feedback(event, &text)}));
+                }
+                let expanded = if skill.fork.is_some() {
+                    forks.run_for_user(&skill, &args, self.subagents.clone(), self.client.clone()).await
+                } else {
+                    skill.invocation_prompt(&args).await
+                }.map_err(anyhow::Error::msg)?;
+                content[prompt_index] = json!({"type": "text", "text": expanded});
+            }
         }
         let mut arrived = self.inbox.take();
         if content.is_empty() && arrived.is_empty() {
@@ -612,7 +741,7 @@ impl Agent {
         let (subagents, client, shells) = (self.subagents.clone(), self.client.clone(), self.shells.clone());
         let nested = self.hooks.is_subagent();
         let history = self.history.clone();
-        let turn = crate::subagent::scope(subagents, client, nested, self.run_loop(observer));
+        let turn = crate::subagent::scope(subagents, client, nested, Box::pin(self.run_loop(observer)));
         let result = crate::session::checkpoint::scope(history, crate::tools::shells::scope(shells, turn)).await;
         if result.is_err() {
             // A compaction moves the turn's start.
@@ -670,7 +799,11 @@ impl Agent {
             (Event::SubagentStart, self.hooks.subagent_start(self.client.spec()).await)
         } else {
             self.in_session = true;
-            (Event::SessionStart, self.hooks.session_start(source, self.client.spec()).await)
+            let outcome = match self.started.take() {
+                Some(outcome) => outcome,
+                None => self.hooks.session_start(source, self.client.spec()).await,
+            };
+            (Event::SessionStart, outcome)
         };
         show_notices(&outcome, observer);
         if let Some(reason) = &outcome.block {
@@ -731,6 +864,17 @@ impl Agent {
     fn repair_after_interrupt(&mut self) {
         let mut finished = std::mem::take(&mut *self.finished.lock().unwrap());
         self.drop_unanswered_server_calls();
+        if let Some(partial) = self.streaming.lock().unwrap().take().filter(|s| !s.is_empty()) {
+            let text = json!({"type": "text", "text": partial});
+            if let Some(last) = self.messages.last_mut().filter(|m| m.role == "assistant") {
+                last.content.push(text);
+            } else {
+                self.messages.push(Message { role: "assistant", content: vec![text], source: Some(self.client.spec().into()) });
+            }
+            self.messages.push(Message::user(vec![json!({"type": "text", "text": INTERRUPTED})]));
+            self.context = None;
+            return;
+        }
         let Some(last) = self.messages.last_mut() else { return };
         let note = json!({"type": "text", "text": INTERRUPTED});
         if last.role == "user" {
@@ -780,8 +924,13 @@ impl Agent {
         let mut stop_hook_active = false;
         // Whether the last response paused, to be sent back as it is.
         let mut paused = false;
+        let mut requests = 0u64;
 
         loop {
+            if self.max_turns.is_some_and(|n| requests >= u64::from(n)) {
+                bail!("agent reached its configured maxTurns limit ({requests})");
+            }
+            requests += 1;
             // What arrived meanwhile goes after the prompt or the tool
             // results; a paused response goes on first.
             let arrived = if std::mem::take(&mut paused) { Vec::new() } else { self.inbox.take() };
@@ -856,7 +1005,10 @@ impl Agent {
         observer.on_request_start();
         let (log, model) = (&self.usage, self.client.spec());
         let mut on_event = |event: StreamEvent| match event {
-            StreamEvent::TextDelta(text) => observer.on_text_delta(text),
+            StreamEvent::TextDelta(text) => {
+                if let Some(partial) = self.streaming.lock().unwrap().as_mut() { partial.push_str(text); }
+                observer.on_text_delta(text);
+            }
             StreamEvent::TextEnd => observer.on_text_end(),
             StreamEvent::ThinkingDelta(text) => observer.on_thinking_delta(text),
             StreamEvent::ToolInputStart(name) => observer.on_tool_input_start(name),
@@ -870,8 +1022,37 @@ impl Agent {
             StreamEvent::AdvisorResult(outcome) => observer.on_advisor_result(&outcome),
             StreamEvent::AdvisorRefused(reason) => observer.on_advisor_refused(reason),
         };
-        let client = self.client.for_conversation(&self.hooks.session_id());
-        let response = client.create(&self.system, definitions, &self.messages, &mut on_event).await?;
+        let mut client = self.client.for_conversation(&self.hooks.session_id());
+        if let Some(effort) = crate::extensions::skills::effort() { client.set_effort(Some(effort)); }
+        let deny = crate::extensions::skills::active_rules(true);
+        let available;
+        let definitions = if deny.is_empty() { definitions } else {
+            available = definitions.iter().filter(|def| !deny.iter().any(|rule| rule.matches(&def.name, &Value::Null)))
+                .cloned().collect::<Vec<_>>();
+            available.as_slice()
+        };
+        let attempt = Attempt { hooks: &self.hooks, model, streaming: &self.streaming, notices: Mutex::default() };
+        let response = Box::pin(client.create_observed(
+            &self.system, definitions, &self.messages, &mut on_event, Some(&attempt),
+        )).await;
+        for text in attempt.notices.into_inner().unwrap() { observer.on_hook(&text); }
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let details = crate::llm::retry_reason(&error);
+                let kind = match details.to_ascii_lowercase() {
+                    s if s.contains("429") || s.contains("rate limit") => "rate_limit",
+                    s if s.contains("401") || s.contains("authentication") => "authentication_failed",
+                    s if s.contains("403") => "permission_error",
+                    s if s.contains("overloaded") || s.contains("529") => "server_overloaded",
+                    _ => "unknown",
+                };
+                let fields = json!({"error":kind, "error_details":details, "last_assistant_message":self.last_text(0)});
+                let outcome = self.hooks.run(Event::StopFailure, &[kind], fields, model).await;
+                show_notices(&outcome, observer);
+                return Err(error);
+            }
+        };
         if let Some(usage) = &response.usage {
             self.usage.record(self.client.spec(), usage);
             observer.on_usage(usage);
@@ -940,6 +1121,50 @@ pub(crate) mod tests {
 
     fn text(t: &str) -> Value {
         json!({"type": "text", "text": t})
+    }
+
+    #[test]
+    fn interrupted_partial_response_keeps_visible_text_only() {
+        let mut a = agent(vec![Message::user(vec![text("hello")])]);
+        a.turn_start = Some(0);
+        *a.streaming.lock().unwrap() = Some("first half".to_owned());
+        a.settle();
+        assert_eq!(a.last_text(0), "first half");
+        assert_eq!(a.messages[2].content[0]["text"], INTERRUPTED);
+        assert!(a.streaming.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn hooks_around_a_skill_and_batch_run_in_order() {
+        let _guard = crate::util::lock_cwd();
+        let (client, mut requests) = mock::gateway(|n| match n {
+            0 => (vec![
+                json!({"type":"tool_use", "id":"a", "name":"missing", "input":{}}),
+                json!({"type":"tool_use", "id":"b", "name":"missing", "input":{}})
+            ], "tool_use", 5),
+            _ => (vec![text("ok")], "end_turn", 6),
+        }).await;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events");
+        let mut config = json!({});
+        for name in ["SessionStart", "UserPromptSubmit", "UserPromptExpansion", "PostToolBatch", "PreModelRequest", "PostModelRequest"] {
+            config[name] = command(&format!("cat >> '{0}'; echo >> '{0}'", log.display()));
+        }
+        let skill = crate::extensions::skills::Skill::inline("hi".into(), "hello $ARGUMENTS", None, None);
+        let mut a = Agent::new(client, ToolRegistry::default(), "test");
+        a.set_hooks(crate::extensions::hooks::tests::hooks(config));
+        a.queue_skill(Box::new(skill), "world".into(), Default::default());
+        a.run_turn(vec![text("/hi world")], &mut Notices::default()).await.unwrap();
+        assert!(requests.recv().await.unwrap()["messages"].to_string().contains("hello world"));
+        let events: Vec<Value> = std::fs::read_to_string(log).unwrap().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let names: Vec<_> = events.iter().map(|e| e["hook_event_name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["SessionStart", "UserPromptSubmit", "UserPromptExpansion", "PreModelRequest",
+            "PostModelRequest", "PostToolBatch", "PreModelRequest", "PostModelRequest"]);
+        assert_eq!(events[2]["command_name"], "hi");
+        assert_eq!(events[4]["status"], "completed");
+        assert_eq!(events[5]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(events[3]["turn_id"], events[7]["turn_id"]);
     }
 
     #[test]

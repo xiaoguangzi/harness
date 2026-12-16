@@ -74,6 +74,12 @@ impl ServerConfig {
             settings: Value,
             transport: Option<String>,
         }
+        const KEYS: &[&str] = &["command", "args", "env", "extensionToLanguage", "initializationOptions", "settings",
+            "transport", "workspaceFolder", "startupTimeout", "shutdownTimeout", "requestTimeout", "restartOnCrash",
+            "maxRestarts", "maxRetries", "loggingConfig"];
+        if let Some(key) = value.as_object().and_then(|map| map.keys().find(|key| !KEYS.contains(&key.as_str()))) {
+            return Err(format!("unknown field `{key}`"));
+        }
         let raw: Raw = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
         if raw.transport.as_deref().is_some_and(|t| t != "stdio") {
             return Err(format!("transport `{}` is not supported (only `stdio`)", raw.transport.unwrap_or_default()));

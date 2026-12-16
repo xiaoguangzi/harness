@@ -72,6 +72,51 @@ pub fn one_line(text: &str, max_chars: usize) -> String {
     ellipsize(&text.split_whitespace().collect::<Vec<_>>().join(" "), max_chars)
 }
 
+/// Atomically replace a file on its own filesystem. With no permissions
+/// supplied, the new file is private, even when replacing a public file.
+pub fn atomic_write(path: &Path, bytes: &[u8], permissions: Option<std::fs::Permissions>) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    if let Some(permissions) = permissions {
+        tmp.as_file().set_permissions(permissions)?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Lock a stable sibling across read-modify-rename. Removing the lock file
+/// on release would let a third writer race a waiter on the old inode.
+pub fn file_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    lock_file(path, true)
+}
+
+pub fn lock_file(path: &Path, wait: bool) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(name)?;
+    if wait {
+        fs2::FileExt::lock_exclusive(&file)?;
+    } else {
+        fs2::FileExt::try_lock_exclusive(&file)?;
+    }
+    Ok(file)
+}
+
+pub fn checked_env(s: &str) -> anyhow::Result<String> {
+    for expr in s.split("${").skip(1).filter_map(|s| s.split_once('}').map(|(v, _)| v)) {
+        if !expr.contains(":-") && std::env::var(expr).map_or(true, |s| s.is_empty()) {
+            anyhow::bail!("environment variable `{expr}` is unset or empty");
+        }
+    }
+    Ok(expand_env(s))
+}
+
 /// Expands `${VAR}` and `${VAR:-default}`; unset variables become "".
 pub fn expand_env(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

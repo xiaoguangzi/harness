@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::keys::KeyWatch;
 use super::terminal::{Terminal, TurnEnd};
-use super::parse::{Input, parse_input, render_skill};
+use super::parse::{Input, parse_input};
 use super::sessions::{self, show_hook_notices};
 use super::{Output, finish_mcp, json, text, turn};
 use crate::agent::Agent;
@@ -26,11 +26,11 @@ pub(super) async fn run(
     out: &Output,
 ) -> Result<ExitCode> {
     finish_mcp(agent, env, out).await;
-    let input = match render_skill(parse_input(line, &env.ext.skills)).await {
-        Input::Skill(skill, args) => match turn::run_fork(agent, env, &skill, &args, out).await {
-            Ok(prompt) => Input::Prompt(prompt),
-            Err(e) => Input::Error(e),
-        },
+    let input = match parse_input(line, &env.ext.skills) {
+        Input::Skill(skill, args) => {
+            agent.queue_skill(skill, args, env.forks.clone());
+            Input::Prompt(line.to_owned())
+        }
         input => input,
     };
     let prompt = match input {
@@ -117,13 +117,15 @@ async fn run_json(
 
 /// Runs a turn until it ends or Ctrl-C sets `interrupted`.
 async fn run_turn(agent: &mut Agent, content: Vec<Value>, events: &mut json::Events, interrupted: &mut bool) -> Result<()> {
-    tokio::select! {
+    let result = tokio::select! {
         result = agent.run_turn(content, events) => result,
         _ = tokio::signal::ctrl_c() => {
             *interrupted = true;
             Err(anyhow::anyhow!("interrupted"))
         }
-    }
+    };
+    agent.finish_cancelled().await;
+    result
 }
 
 /// What comes after a turn.

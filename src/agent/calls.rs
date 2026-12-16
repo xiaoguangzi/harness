@@ -133,10 +133,28 @@ impl Agent {
 
         let mut results = Vec::with_capacity(ran.len());
         let mut halt = None;
+        let mut batch = self.hooks.has(Event::PostToolBatch).then(Vec::new);
         for (t, done) in calls.iter().zip(ran) {
             let Ran { output, check, post } = done.unwrap();
             halt = halt.or(check.halt).or(post.and_then(|p| p.halt));
-            results.push(tool_result(t, &output));
+            let result = tool_result(t, &output);
+            if let Some(calls) = &mut batch {
+                let name = t["name"].as_str().unwrap_or_default();
+                calls.push(json!({
+                    "tool_name": hooks::hook_tool_name(name), "tool_use_id": t["id"],
+                    "tool_input": hooks::input_for_hook(name, check.updated_input.as_ref().unwrap_or(&t["input"])),
+                    "tool_response": result["content"], "is_error": output.is_error,
+                }));
+            }
+            results.push(result);
+        }
+        if let Some(batch) = batch {
+            let outcome = self.hooks.run(Event::PostToolBatch, &[], json!({"tool_calls": batch}), model).await;
+            show_notices(&outcome, observer);
+            halt = halt.or(outcome.halt);
+            for text in outcome.context {
+                results.push(json!({"type": "text", "text": hooks::feedback(Event::PostToolBatch, &text)}));
+            }
         }
         // A hook said to stop (`continue: false`): the turn ends here.
         let Some(reason) = halt else { return (results, false) };
@@ -205,6 +223,11 @@ impl Caller<'_> {
         }
         let input = check.updated_input.clone().unwrap_or_else(|| input.clone());
         if let Err(reason) = self.permitted(name, &input, &check).await {
+            if self.hooks.has(Event::PermissionDenied) {
+                let fields = json!({"tool_name": hooks::hook_tool_name(name), "tool_use_id": id,
+                    "tool_input": hooks::input_for_hook(name, &input), "reason": reason});
+                self.hooks.run(Event::PermissionDenied, &self.hooks.names(name), fields, self.model).await;
+            }
             return Ran::refused(ToolOutput::error(reason), check);
         }
         // The calls a `code` script makes run as this conversation's.

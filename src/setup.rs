@@ -47,7 +47,9 @@ impl Extensions {
     /// hooks (taken out of `settings`), and starts connecting to the
     /// plugins' MCP servers, taking over those `reuse` has connected alike.
     pub fn load(settings: &mut Settings, plugin_dirs: &[PathBuf], reuse: &[&mcp::Manager]) -> Self {
-        let loaded = tokio::task::block_in_place(|| plugins::load(settings, plugin_dirs));
+        let loaded = tokio::task::block_in_place(|| {
+            if reuse.is_empty() { plugins::startup(settings, plugin_dirs) } else { plugins::load(settings, plugin_dirs) }
+        });
         let mut warnings = loaded.warnings;
         for plugin in &loaded.plugins.list {
             if let Err(e) = &plugin.outcome {
@@ -71,12 +73,25 @@ impl Extensions {
                 skills.push(command);
             }
         }
-        skills.extend(loaded.skills);
+        for skill in loaded.skills {
+            if skills.iter().any(|s| s.name == skill.name) {
+                warnings.push(format!("duplicate skill or command `{}`; keeping the existing definition", skill.name));
+            } else {
+                skills.push(skill);
+            }
+        }
         skills.sort_by(|a, b| a.name.cmp(&b.name));
 
         let (mut agent_defs, skipped) = subagent::discover(&roots(subagent::default_roots()));
         warnings.extend(skipped.into_iter().map(|w| format!("agent skipped: {w}")));
-        agent_defs.extend(loaded.agents);
+        for def in loaded.agents {
+            if agent_defs.iter().any(|a| a.name == def.name) {
+                warnings.push(format!("duplicate agent `{}`; keeping the existing definition", def.name));
+            } else {
+                agent_defs.push(def);
+            }
+        }
+        for def in &mut agent_defs { def.resolve_skills(&skills, &mut warnings); }
         agent_defs.sort_by(|a, b| a.name.cmp(&b.name));
 
         // A language server that is not installed would only fail the tool.
@@ -88,6 +103,9 @@ impl Extensions {
             }
             installed
         });
+        let credentials = loaded.mcp_servers.values().flat_map(|s| s.headers.values())
+            .flat_map(|value| crate::util::env_refs(value)).map(String::from);
+        crate::tools::bash::hide_env(credentials.filter(|key| !settings.shell.keep_env.contains(key)));
         let mcp = mcp::Servers::connect(&loaded.mcp_servers, reuse);
         Self {
             plugins: loaded.plugins,
@@ -113,6 +131,7 @@ impl Extensions {
 /// Everything a conversation is built from, but its model.
 pub struct Env {
     pub ext: Extensions,
+    pub primary: Option<AgentDef>,
     /// Reloaded extensions waiting for the next conversation.
     pending: Option<Extensions>,
     pub user_mcp: mcp::Servers,
@@ -129,7 +148,7 @@ pub struct Env {
 impl Env {
     pub fn new(ext: Extensions, user_mcp: mcp::Servers, reporter: Reporter, plugin_dirs: Vec<PathBuf>) -> Self {
         let (files, forks) = (FileTracker::default(), Forks::default());
-        Self { ext, pending: None, user_mcp, files, forks, reporter, plugin_dirs, retired: Vec::new() }
+        Self { ext, primary: None, pending: None, user_mcp, files, forks, reporter, plugin_dirs, retired: Vec::new() }
     }
 
     /// The built-in tools, `skill` and the MCP servers' tools: what
@@ -164,6 +183,12 @@ impl Env {
     pub fn conversation(&self, client: &Client) -> (ToolRegistry, String) {
         let mut registry = self.base_tools();
         let agent_tool = AgentTool::new(self.ext.agent_defs.clone(), registry.clone(), client.clone(), self.reporter.clone());
+        if let Some(def) = &self.primary {
+            let mut tools = agent_tool.registry_for(def);
+            tools.track_files(&self.files);
+            let system = prompt::as_main(def, &tools);
+            return (tools, system);
+        }
         let agent_tool = Arc::new(agent_tool);
         self.forks.set(&agent_tool);
         registry.register_arc(agent_tool);
@@ -343,12 +368,13 @@ pub async fn check_plugins(settings: &Settings, plugin_dirs: &[PathBuf]) -> Exit
     let mcp = mcp::Manager::start(&loaded.mcp_servers).await;
     for status in &mcp.statuses {
         match &status.outcome {
-            Ok(tools) => println!(
-                "\x1b[32m✓\x1b[0m MCP server {} ({} tools, connected in {})",
-                status.name,
-                tools.len(),
-                crate::util::short_duration(status.took)
-            ),
+            Ok(tools) => {
+                println!("\x1b[32m✓\x1b[0m MCP server {} ({} tools, connected in {})",
+                    status.name, tools.len(), crate::util::short_duration(status.took));
+                if !tools.is_empty() {
+                    println!("    {}", tools.join(", "));
+                }
+            }
             Err(e) => {
                 failed += 1;
                 println!("\x1b[31m✗\x1b[0m MCP server {} (after {}): {e}", status.name, crate::util::short_duration(status.took));

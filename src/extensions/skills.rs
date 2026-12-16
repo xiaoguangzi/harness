@@ -18,7 +18,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
+use crate::extensions::hooks::{self, Hooks};
+use crate::llm::Effort;
+use crate::security::permissions::Rule;
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -52,6 +55,7 @@ pub struct Skill {
     /// With `context: fork`: it runs in a subagent of its own, whose report
     /// is what comes back.
     pub fork: Option<Fork>,
+    pub options: Options,
 }
 
 /// How a `context: fork` skill runs.
@@ -63,6 +67,107 @@ pub struct Fork {
     pub model: Option<String>,
     /// `allowed-tools`: the most the subagent gets of its agent's tools.
     pub allowed_tools: Option<Vec<String>>,
+    pub disallowed_tools: Vec<String>,
+    pub effort: Option<Effort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Options {
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    allow: Vec<String>,
+    deny: Vec<String>,
+    paths: Vec<String>,
+    shell: Option<String>,
+    hooks: Option<Value>,
+}
+
+impl Options {
+    fn read(fields: &BTreeMap<String, String>) -> Self {
+        let rules = |key| fields.get(key).map(|s| split_rules(s)).unwrap_or_default();
+        Self {
+            model: crate::subagent::model_field(fields.get("model")),
+            effort: fields.get("effort").and_then(|s| Effort::parse(s).ok()),
+            allow: rules("allowed-tools"),
+            deny: rules("disallowed-tools"),
+            paths: fields.get("paths").map(|s| s.split(',').map(|p| p.trim().to_string()).collect()).unwrap_or_default(),
+            shell: fields.get("shell").cloned(),
+            hooks: fields.get("hooks").and_then(|s| serde_json::from_str(s).ok()),
+        }
+    }
+}
+
+/// Split a list without breaking conditions such as Bash(cargo test:*).
+fn split_rules(value: &str) -> Vec<String> {
+    let mut depth = 0usize;
+    value.split(|c: char| {
+        if c == '(' { depth += 1; }
+        if c == ')' { depth = depth.saturating_sub(1); }
+        depth == 0 && (c.is_whitespace() || c == ',')
+    }).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+#[derive(Default, Clone)]
+struct Active {
+    allow: Vec<Rule>,
+    deny: Vec<Rule>,
+    hooks: Vec<Arc<hooks::Config>>,
+    effort: Option<Effort>,
+}
+
+impl Active {
+    fn extend(&mut self, other: Active) {
+        self.allow.extend(other.allow);
+        self.deny.extend(other.deny);
+        self.hooks.extend(other.hooks);
+        self.effort = other.effort.or(self.effort);
+    }
+}
+
+/// Per turn, including calls made by `code`. Dropping an interrupted turn
+/// drops its grants too. Separate web tasks never share this state.
+pub(crate) struct Turn {
+    pub hooks: Hooks,
+    pub model: String,
+    pub files: crate::tools::FileTracker,
+    pub effort: Effort,
+    active: Mutex<Active>,
+}
+
+tokio::task_local! { static TURN: Turn; }
+
+pub(crate) async fn scope<F: std::future::Future>(
+    hooks: Hooks, client: &crate::llm::Client, files: crate::tools::FileTracker, future: F,
+) -> F::Output {
+    let turn = Turn { hooks, model: client.spec().into(), files, effort: client.effort(), active: Mutex::default() };
+    TURN.scope(turn, future).await
+}
+
+pub(crate) fn context() -> Option<(Hooks, String)> {
+    TURN.try_with(|t| (t.hooks.clone(), t.model.clone())).ok()
+}
+
+pub(crate) fn active_rules(deny: bool) -> Vec<Rule> {
+    TURN.try_with(|t| {
+        let active = t.active.lock().unwrap();
+        if deny { active.deny.clone() } else { active.allow.clone() }
+    }).unwrap_or_default()
+}
+
+pub(crate) fn active_hooks() -> Vec<Arc<hooks::Config>> {
+    TURN.try_with(|t| t.active.lock().unwrap().hooks.clone()).unwrap_or_default()
+}
+
+pub(crate) fn effort() -> Option<Effort> {
+    TURN.try_with(|t| t.active.lock().unwrap().effort).ok().flatten()
+}
+
+fn describe(mut description: String, fields: &BTreeMap<String, String>) -> String {
+    if let Some(when) = fields.get("when_to_use") {
+        description.push(' ');
+        description.push_str(when.trim());
+    }
+    description
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +255,61 @@ enum Body {
 }
 
 impl Skill {
+    pub(crate) fn source(&self) -> &'static str {
+        if self.plugin.is_some() { "plugin" }
+        else if self.dir.starts_with(crate::tools::workdir::get()) { "projectSettings" }
+        else { "userSettings" }
+    }
+
+    fn options_for_turn(&self) -> Result<Active, String> {
+        let parse = |rules: &[String]| rules.iter().cloned().map(Rule::try_from).collect::<Result<Vec<_>, _>>();
+        let allow = parse(&self.options.allow)?;
+        let deny = parse(&self.options.deny)?;
+        let hooks = if let Some(value) = &self.options.hooks {
+            let mut warnings = Vec::new();
+            let dirs = self.plugin.clone().unwrap_or_else(|| PluginDirs {
+                root: self.dir.clone(), data: self.dir.clone(), options: Vec::new(),
+            });
+            let namespace = self.plugin.as_ref().and_then(|_| self.name.split_once(':').map(|(name, _)| name));
+            let config = hooks::plugin_hooks(value, &dirs, namespace, &mut warnings);
+            if !warnings.is_empty() { return Err(warnings.join("; ")); }
+            Some(Arc::new(config))
+        } else { None };
+        Ok(Active { allow, deny, hooks: hooks.into_iter().collect(), effort: self.options.effort })
+    }
+
+    /// While expanding a skill, its grants belong only to that expansion.
+    /// Publish them to subsequent calls in this turn only after it succeeds.
+    pub(crate) async fn invoke(&self, args: &str, by: &str) -> Result<String, String> {
+        let options = self.options_for_turn()?;
+        let local = TURN.try_with(|t| {
+            let mut active = t.active.lock().unwrap().clone();
+            active.extend(options.clone());
+            Turn { hooks: t.hooks.clone(), model: t.model.clone(), files: t.files.clone(),
+                effort: t.effort, active: Mutex::new(active) }
+        });
+        let render = self.expand(args, by);
+        let text = match local {
+            Ok(local) => TURN.scope(local, render).await?,
+            Err(_) => render.await?,
+        };
+        if self.fork.is_none() {
+            let _ = TURN.try_with(|t| t.active.lock().unwrap().extend(options));
+        }
+        Ok(text)
+    }
+
+    fn applicable(&self) -> bool {
+        if self.options.paths.is_empty() { return true; }
+        TURN.try_with(|t| {
+            let base = crate::tools::workdir::get();
+            t.files.recent(usize::MAX).iter().any(|p| {
+                let path = p.strip_prefix(&base).unwrap_or(p).to_string_lossy();
+                self.options.paths.iter().any(|pattern| hooks::rule_regex(pattern, false).is_ok_and(|re| re.is_match(&path)))
+            })
+        }).unwrap_or(false)
+    }
+
     /// The skill's instructions with `arguments` filled in, read fresh from
     /// disk so edits apply without a restart: the `$ARGUMENTS` placeholders
     /// and path variables replaced, and each `!`command`` replaced by what
@@ -157,32 +317,57 @@ impl Skill {
     /// arguments, which the model or a pasted prompt may supply, fill the
     /// placeholders (those inside a command too) but never add a command.
     /// Arguments no placeholder took are appended.
-    pub async fn render(&self, arguments: &str) -> Result<String, String> {
-        let text = match &self.body {
+    #[cfg(test)]
+    async fn render(&self, arguments: &str) -> Result<String, String> {
+        self.expand(arguments, "claude").await
+    }
+
+    fn read_body(&self) -> Result<String, String> {
+        match &self.body {
             Body::Skill => std::fs::read_to_string(self.dir.join("SKILL.md")),
             Body::File(file) => std::fs::read_to_string(file),
             Body::Inline(text) => Ok(text.clone()),
-        };
-        let text = text.map_err(|e| format!("cannot load skill {}: {e}", self.name))?;
+        }.map_err(|e| format!("cannot load skill {}: {e}", self.name))
+    }
+
+    /// Preloading injects the instructions. It cannot execute shell commands,
+    /// attach arbitrary files, or grant permissions while building a prompt.
+    pub(crate) fn preload(&self) -> Result<String, String> {
+        let text = self.read_body()?;
+        let body = split_frontmatter(&text).map_or(text.as_str(), |(_, body)| body).trim();
+        let body = body.replace("${CLAUDE_SKILL_DIR}", &self.dir.display().to_string());
+        Ok(self.plugin.as_ref().map_or_else(|| body.clone(), |p| p.expand_prompt(&body)))
+    }
+
+    async fn expand(&self, arguments: &str, by: &str) -> Result<String, String> {
+        let text = self.read_body()?;
         let (fields, body) = match split_frontmatter(&text) {
             Some((front, body)) => (parse_frontmatter(front), body),
             None => (BTreeMap::new(), text.as_str()),
         };
         let mut body = body.trim().replace("${CLAUDE_SKILL_DIR}", &self.dir.display().to_string());
-        if let Ok(cwd) = std::env::current_dir() {
-            body = body.replace("${CLAUDE_PROJECT_DIR}", &cwd.display().to_string());
+        let cwd = crate::tools::workdir::get();
+        body = body.replace("${CLAUDE_PROJECT_DIR}", &cwd.display().to_string());
+        if let Ok((session, effort)) = TURN.try_with(|t| (t.hooks.session_id(), t.effort)) {
+            body = body.replace("${CLAUDE_SESSION_ID}", &session);
+            body = body.replace("${CLAUDE_EFFORT}", self.options.effort.or_else(crate::extensions::skills::effort).unwrap_or(effort).as_str());
         }
         if let Some(plugin) = &self.plugin {
             body = plugin.expand_prompt(&body);
         }
         let names = fields.get("arguments").map_or_else(Vec::new, |a| list_field(a));
         let taken = std::sync::atomic::AtomicBool::new(false);
-        let fill = |text: &str| {
-            let (text, took) = substitute_arguments(text, arguments, &names);
+        let files = TURN.try_with(|t| t.files.clone()).unwrap_or_default();
+        let references = crate::mentions::skill_references(&body, &self.dir, &files).await?;
+        let shell = self.options.shell.as_deref().unwrap_or("bash");
+        if !matches!(shell, "bash" | "powershell") { return Err(format!("unsupported skill shell `{shell}`")); }
+        let fill = |text: &str, command: bool| {
+            let (text, took) = substitute(text, arguments, &names, command.then_some(shell));
             taken.fetch_or(took, std::sync::atomic::Ordering::Relaxed);
             text
         };
-        let mut body = run_commands(&body, &fill).await.map_err(|e| format!("cannot load skill {}: {e}", self.name))?;
+        let mut body = run_commands(&body, &fill, shell, Some((self, by))).await.map_err(|e| format!("cannot load skill {}: {e}", self.name))?;
+        body.push_str(&references);
         let arguments = arguments.trim();
         if !taken.into_inner() && !arguments.is_empty() {
             body.push_str(&format!("\n\nARGUMENTS: {arguments}"));
@@ -198,7 +383,7 @@ impl Skill {
 
     /// The prompt for a `/<skill> args` command typed by the user.
     pub async fn invocation_prompt(&self, args: &str) -> Result<String, String> {
-        let body = self.render(args).await?;
+        let body = self.invoke(args, "user").await?;
         Ok(format!("The user invoked the `{}` skill:\n\n{body}", self.name))
     }
 
@@ -236,7 +421,8 @@ impl Skill {
         let dir = plugin.as_ref().map_or_else(PathBuf::new, |p| p.root.clone());
         let (model_invocable, user_invocable) = invocable(&fields);
         let body = Body::Inline(text.to_string());
-        Self { name, description, dir, body, model_invocable, user_invocable, plugin, fork: fork(&fields) }
+        Self { name, description: describe(description, &fields), dir, body, model_invocable, user_invocable, plugin,
+            fork: fork(&fields), options: Options::read(&fields) }
     }
 }
 
@@ -250,6 +436,8 @@ fn fork(fields: &BTreeMap<String, String>) -> Option<Fork> {
         agent: fields.get("agent").map(|a| a.trim().to_string()).filter(|a| !a.is_empty()),
         model: crate::subagent::model_field(fields.get("model")),
         allowed_tools: fields.get("allowed-tools").map(|t| crate::subagent::tool_list(t)),
+        disallowed_tools: fields.get("disallowed-tools").map(|t| crate::subagent::tool_list(t)).unwrap_or_default(),
+        effort: fields.get("effort").and_then(|s| Effort::parse(s).ok()),
     })
 }
 
@@ -264,7 +452,7 @@ fn invocable(fields: &BTreeMap<String, String>) -> (bool, bool) {
 
 /// The items of a frontmatter list: `a b`, `a, b`, `[a, b]`, or a YAML
 /// list (which [`parse_frontmatter`] joins into `- a - b`).
-fn list_field(value: &str) -> Vec<String> {
+pub(crate) fn list_field(value: &str) -> Vec<String> {
     value
         .split(|c: char| c == ',' || c.is_whitespace() || c == '[' || c == ']')
         .map(|n| n.trim_matches(['"', '\'']))
@@ -301,7 +489,12 @@ fn split_arguments(arguments: &str) -> Vec<String> {
 /// names the frontmatter's `arguments` lists. `\$` keeps a `$` as it is,
 /// and an index past the last argument stays as written. Also says whether
 /// a placeholder took the arguments.
+#[cfg(test)]
 fn substitute_arguments(body: &str, arguments: &str, names: &[String]) -> (String, bool) {
+    substitute(body, arguments, names, None)
+}
+
+fn substitute(body: &str, arguments: &str, names: &[String], shell: Option<&str>) -> (String, bool) {
     static PLACEHOLDER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\\?\$(?:ARGUMENTS\[(\d+)\]|ARGUMENTS|(\d+)|([A-Za-z_][A-Za-z0-9_-]*))").unwrap());
     let words = split_arguments(arguments);
@@ -316,7 +509,7 @@ fn substitute_arguments(body: &str, arguments: &str, names: &[String]) -> (Strin
             return escaped.to_string();
         }
         let index = c.get(1).or(c.get(2)).map(|n| n.as_str().parse::<usize>().unwrap_or(usize::MAX)).or(named);
-        match index {
+        let value = match index {
             None => {
                 taken = true;
                 arguments.trim().to_string()
@@ -327,11 +520,37 @@ fn substitute_arguments(body: &str, arguments: &str, names: &[String]) -> (Strin
                     word.clone()
                 }
                 None if named.is_some() => String::new(),
-                None => all.to_string(),
+                None => return all.to_string(),
             },
+        };
+        match shell {
+            None => value,
+            Some(shell) => quote_argument(&body[..c.get(0).unwrap().start()], &value, shell),
         }
     });
     (out.into_owned(), taken)
+}
+
+fn quote_argument(prefix: &str, value: &str, shell: &str) -> String {
+    let powershell = shell == "powershell";
+    let escape = if powershell { '`' } else { '\\' };
+    let mut quote = None;
+    let mut chars = prefix.chars();
+    while let Some(ch) = chars.next() {
+        if ch == escape && quote != Some('\'') { chars.next(); continue; }
+        if quote == Some(ch) { quote = None; }
+        else if quote.is_none() && matches!(ch, '\'' | '"') { quote = Some(ch); }
+    }
+    if quote == Some('"') {
+        let mut text = String::new();
+        for ch in value.chars() {
+            if ch == escape || matches!(ch, '"' | '$' | '`') { text.push(escape); }
+            text.push(ch);
+        }
+        return text;
+    }
+    let single = value.replace('\'', if powershell { "''" } else { "'\\''" });
+    if quote == Some('\'') { single } else { format!("'{single}'") }
 }
 
 /// Replaces each `!`command`` (at the start of a line or after a space)
@@ -340,7 +559,7 @@ fn substitute_arguments(body: &str, arguments: &str, names: &[String]) -> (Strin
 /// fails fails the whole skill. `fill` puts the arguments into each piece
 /// of `body`, the text and the commands, after the commands were found:
 /// what it fills in is never taken for a command.
-async fn run_commands(body: &str, fill: &(dyn Fn(&str) -> String + Sync)) -> Result<String, String> {
+async fn run_commands(body: &str, fill: &(dyn Fn(&str, bool) -> String + Sync), shell: &str, skill: Option<(&Skill, &str)>) -> Result<String, String> {
     static INLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(^|[ \t])!`([^`\n]+)`").unwrap());
     let mut out = String::new();
     let mut lines = body.split_inclusive('\n');
@@ -353,19 +572,19 @@ async fn run_commands(body: &str, fill: &(dyn Fn(&str) -> String + Sync)) -> Res
                 }
                 script.push_str(line);
             }
-            out.push_str(&run_command(&fill(&script)).await?);
+            out.push_str(&run_command(&fill(&script, true), shell, skill).await?);
             out.push('\n');
             continue;
         }
         let mut last = 0;
         for c in INLINE.captures_iter(line) {
             let (whole, lead, command) = (c.get(0).unwrap(), &c[1], &c[2]);
-            out.push_str(&fill(&line[last..whole.start()]));
+            out.push_str(&fill(&line[last..whole.start()], false));
             out.push_str(lead);
-            out.push_str(run_command(&fill(command)).await?.trim_end());
+            out.push_str(run_command(&fill(command, true), shell, skill).await?.trim_end());
             last = whole.end();
         }
-        out.push_str(&fill(&line[last..]));
+        out.push_str(&fill(&line[last..], false));
     }
     Ok(out)
 }
@@ -374,10 +593,27 @@ async fn run_commands(body: &str, fill: &(dyn Fn(&str) -> String + Sync)) -> Res
 /// model loads the skill, the permission rules about `bash` decide on it as
 /// they would on a call of its own: the arguments are the model's, and
 /// `` !`echo $ARGUMENTS` `` would otherwise run what a deny rule refuses.
-async fn run_command(command: &str) -> Result<String, String> {
+async fn run_command(command: &str, shell: &str, skill: Option<(&Skill, &str)>) -> Result<String, String> {
+    let script;
+    let command = if shell == "powershell" {
+        script = format!("pwsh -NoProfile -NonInteractive -Command {}", quote_argument("", command, "bash"));
+        &script
+    } else { command };
     let input = json!({"command": command, "timeout_ms": SHELL_TIMEOUT_MS});
     if let Err(reason) = crate::security::permissions::nested("bash", &input).await {
         return Err(format!("shell command `{}` was not run: {reason}", command.trim()));
+    }
+    if let Some((skill, by)) = skill && let Some((hooks, model)) = context() {
+        let kind = if shell == "powershell" { "PowerShell" } else { "Bash" };
+        let event = hooks::Event::PreSkillShellCommand;
+        let fields = json!({
+            "tool_name": kind, "tool_input": input, "tool_use_id": crate::session::new_id(),
+            "command_name": skill.name, "command_source": skill.source(), "invoked_by": by,
+        });
+        let outcome = hooks.run(event, &["bash", kind, &skill.name], fields, &model).await;
+        if let Some(reason) = outcome.block.or(outcome.halt) {
+            return Ok(format!("Not run in /{}: blocked by hook ({reason})", skill.name));
+        }
     }
     let output = crate::tools::bash::BashTool.run(input).await;
     if output.is_error {
@@ -438,6 +674,7 @@ pub(crate) fn markdown_files(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, S
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     for path in paths {
+        if path.is_symlink() || prefix.bytes().filter(|b| *b == b':').count() >= 32 { continue; }
         if path.is_dir() {
             markdown_files(&path, &scoped(prefix, &stem(&path)), out);
         } else if path.extension().is_some_and(|e| e == "md") {
@@ -462,7 +699,7 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
     let mut skills = BTreeMap::new();
     let mut warnings = Vec::new();
     for root in roots {
-        for dir in skill_dirs(root) {
+        for dir in skill_dirs(root, 6) {
             match load_skill(&dir, None, None) {
                 Ok(skill) => {
                     skills.entry(skill.name.clone()).or_insert(skill);
@@ -475,10 +712,24 @@ pub fn discover(roots: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
 }
 
 /// The directories under `root` with a `SKILL.md`, sorted.
-fn skill_dirs(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut dirs: Vec<PathBuf> =
-        entries.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.join("SKILL.md").is_file()).collect();
+fn skill_dirs(root: &Path, limit: usize) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), 0)];
+    let mut visited = std::collections::HashSet::new();
+    while let Some((dir, depth)) = pending.pop() {
+        if depth >= limit || visited.len() >= 10_000 { continue; }
+        let Ok(path) = dir.canonicalize() else { continue };
+        if !visited.insert(path) { continue; }
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') || !path.is_dir() { continue; }
+            if path.join("SKILL.md").is_file() {
+                dirs.push(path);
+            } else if !path.is_symlink() && entry.file_name() != "node_modules" {
+                pending.push((path, depth + 1));
+            }
+        }
+    }
     dirs.sort();
     dirs
 }
@@ -486,7 +737,7 @@ fn skill_dirs(root: &Path) -> Vec<PathBuf> {
 /// A plugin's skills in `root`: the skill `root` is itself, or those in its
 /// directories, named `<prefix>:<name>`.
 pub fn discover_in_plugin(root: &Path, prefix: &str, plugin: &PluginDirs) -> (Vec<Skill>, Vec<String>) {
-    let dirs = if root.join("SKILL.md").is_file() { vec![root.to_path_buf()] } else { skill_dirs(root) };
+    let dirs = if root.join("SKILL.md").is_file() { vec![root.to_path_buf()] } else { skill_dirs(root, 2) };
     let (mut skills, mut warnings) = (Vec::new(), Vec::new());
     for dir in dirs {
         match load_skill(&dir, Some(prefix), Some(plugin)) {
@@ -499,10 +750,21 @@ pub fn discover_in_plugin(root: &Path, prefix: &str, plugin: &PluginDirs) -> (Ve
 
 fn load_skill(dir: &Path, prefix: Option<&str>, plugin: Option<&PluginDirs>) -> Result<Skill, String> {
     let file = dir.join("SKILL.md");
+    if let Some(plugin) = plugin && !crate::security::sandbox::resolve(&file)
+        .starts_with(crate::security::sandbox::resolve(&plugin.root))
+    {
+        return Err(format!("{}: skill is outside its plugin", file.display()));
+    }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut skill = parse_skill(&text, dir).map_err(|e| format!("{}: {e}", file.display()))?;
     if let Some(prefix) = prefix {
         skill.name = format!("{prefix}:{}", skill.name);
+    }
+    let policy = dir.join("agents/openai.yaml");
+    if policy.is_file() {
+        let text = std::fs::read_to_string(&policy).map_err(|e| format!("{}: {e}", policy.display()))?;
+        let config: Value = serde_yaml_ng::from_str(&text).map_err(|e| format!("{}: {e}", policy.display()))?;
+        if config["policy"]["allow_implicit_invocation"] == false { skill.model_invocable = false; }
     }
     skill.plugin = plugin.cloned();
     Ok(skill)
@@ -520,7 +782,8 @@ fn parse_skill(text: &str, dir: &Path) -> Result<Skill, String> {
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let (model_invocable, user_invocable) = invocable(&fields);
     let fork = fork(&fields);
-    Ok(Skill { name, description, dir, body: Body::Skill, model_invocable, user_invocable, plugin: None, fork })
+    Ok(Skill { name, description: describe(description, &fields), dir, body: Body::Skill, model_invocable,
+        user_invocable, plugin: None, fork, options: Options::read(&fields) })
 }
 
 /// Splits `---\n<frontmatter>\n---\n<body>`.
@@ -536,42 +799,20 @@ pub(crate) fn split_frontmatter(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Reads top-level `key: value` pairs from simple YAML: quoted values,
-/// `>` / `|` block scalars and indented continuation lines are joined
-/// into a single line. Nested structures are ignored.
+/// Parse YAML once. Lists remain usable by the existing scalar field
+/// readers. Preserve a hook tree separately and ignore other nested maps.
 pub(crate) fn parse_frontmatter(front: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
-    let mut current: Option<String> = None;
-    for line in front.lines() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let indented = line.starts_with(' ') || line.starts_with('\t');
-        if indented {
-            if let Some(key) = &current {
-                let value: &mut String = fields.entry(key.clone()).or_default();
-                if !value.is_empty() {
-                    value.push(' ');
-                }
-                value.push_str(line.trim());
-            }
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            current = None;
-            continue;
+    let Ok(Value::Object(values)) = serde_yaml_ng::from_str::<Value>(front) else { return fields };
+    for (name, value) in values {
+        let text = match value {
+            Value::String(s) => s.trim_end_matches('\n').to_string(),
+            Value::Array(values) => values.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+            Value::Object(_) if name != "hooks" => continue,
+            Value::Null => continue,
+            other => other.to_string(),
         };
-        let key = key.trim().to_string();
-        let value = value.trim();
-        let value = match value {
-            ">" | "|" | ">-" | "|-" => String::new(),
-            v if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) => {
-                v[1..v.len() - 1].to_string()
-            }
-            v => v.to_string(),
-        };
-        fields.insert(key.clone(), value);
-        current = Some(key);
+        fields.insert(name, text);
     }
     fields
 }
@@ -600,7 +841,8 @@ impl SkillTool {
         );
         for s in &skills {
             let forks = if s.fork.is_some() { " (runs in a subagent of its own, which reports back)" } else { "" };
-            let text = crate::util::one_line(&s.description, MAX_LISTED_DESCRIPTION);
+            let mut text = crate::util::one_line(&s.description, MAX_LISTED_DESCRIPTION);
+            if !s.options.paths.is_empty() { text.push_str(&format!(" (paths: {})", s.options.paths.join(", "))); }
             description.push_str(&format!("\n- {}: {text}{forks}", s.name));
         }
         let read_only = !skills.iter().any(|s| s.fork.is_some() || s.runs_commands());
@@ -659,6 +901,11 @@ impl Tool for SkillTool {
         })
     }
 
+    fn normalize_input(&self, input: &mut serde_json::Map<String, Value>) {
+        crate::tools::rename(input, "skill", "name");
+        crate::tools::rename(input, "args", "arguments");
+    }
+
     /// Loading a skill whose text runs shell commands runs them.
     fn read_only(&self) -> bool {
         self.read_only
@@ -672,7 +919,8 @@ impl Tool for SkillTool {
         let Some(skill) = self.skills.iter().find(|s| s.name == input.name) else {
             return ToolOutput::error(format!("Unknown skill: {}", input.name));
         };
-        match skill.render(input.arguments.as_deref().unwrap_or("")).await {
+        if !skill.applicable() { return ToolOutput::error("This skill requires a matching file to have been read"); }
+        match skill.invoke(input.arguments.as_deref().unwrap_or(""), "claude").await {
             Ok(text) => match &skill.fork {
                 Some(fork) => self.forks.run(&skill.name, fork, text).await,
                 None => ToolOutput::ok(text),
@@ -758,10 +1006,10 @@ mod tests {
     async fn runs_shell_commands() {
         let _guard = crate::util::lock_cwd();
         let body = "Branch: !`echo main`\nLiteral x!`not run` and a`!`b`\n```!\necho one\necho two\n```\nend";
-        let as_is = |text: &str| text.to_string();
-        let out = run_commands(body, &as_is).await.unwrap();
+        let as_is = |text: &str, _: bool| text.to_string();
+        let out = run_commands(body, &as_is, "bash", None).await.unwrap();
         assert_eq!(out, "Branch: main\nLiteral x!`not run` and a`!`b`\none\ntwo\n\nend");
-        let err = run_commands("!`exit 3`", &as_is).await.unwrap_err();
+        let err = run_commands("!`exit 3`", &as_is, "bash", None).await.unwrap_err();
         assert!(err.contains("`exit 3` failed"), "{err}");
     }
 
@@ -827,7 +1075,7 @@ mod tests {
         let dir = Path::new("/s/check");
         let text = "---\ndescription: d\ncontext: fork\nagent: explore\nmodel: sonnet\nallowed-tools: Bash(git status:*), Read\n---\nx\n";
         let skill = parse_skill(text, dir).unwrap();
-        let fork = Fork { agent: Some("explore".into()), model: None, allowed_tools: Some(vec!["bash".into(), "read".into()]) };
+        let fork = Fork { agent: Some("explore".into()), model: None, allowed_tools: Some(vec!["bash".into(), "read".into()]), ..Fork::default() };
         assert_eq!(skill.fork, Some(fork));
         assert!(!SkillTool::new(&[skill], Forks::default()).read_only(), "it starts a subagent");
         let inline = Skill::inline("c".into(), "---\ncontext: fork\nmodel: gw/small\n---\nDo it", None, None);

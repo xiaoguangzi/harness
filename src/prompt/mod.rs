@@ -149,6 +149,11 @@ pub fn main(tools: &ToolRegistry) -> String {
     prompt + &user_notes() + &project_notes(&crate::tools::workdir::get())
 }
 
+/// Instructions for an agent type selected to talk directly to the user.
+pub fn as_main(def: &AgentDef, tools: &ToolRegistry) -> String {
+    format!("{}\n\n{}", def.instructions(), main(tools))
+}
+
 /// The prompt `/init` sends: write or improve `AGENTS.md`, with what the
 /// user added after the command.
 pub fn init(args: &str) -> String {
@@ -177,7 +182,7 @@ pub fn subagent(def: &AgentDef) -> String {
     format!(
         "{}\n\nYou were started by another agent, which sees only your final message; the user does \
          not see it directly.{names}\n\n# Environment\n\n{}{notes}",
-        def.prompt,
+        def.instructions(),
         environment()
     )
 }

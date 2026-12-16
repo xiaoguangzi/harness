@@ -62,7 +62,7 @@ struct Input {
 /// Why `url` is not fetched, if it is not: only public web addresses, as
 /// Claude Code's WebFetch, not a service on this machine or the local
 /// network (the web UI's API, a router's).
-fn refused(url: &Url, local: bool) -> Option<String> {
+pub(crate) fn refused(url: &Url, local: bool) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Some(format!("Only http and https URLs can be fetched, not {}:.", url.scheme()));
     }
@@ -80,7 +80,7 @@ fn refused(url: &Url, local: bool) -> Option<String> {
 }
 
 /// Whether `ip` is this machine's or the local network's.
-fn is_local(ip: IpAddr) -> bool {
+pub(crate) fn is_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, ..] = ip.octets();

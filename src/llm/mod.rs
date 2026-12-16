@@ -125,7 +125,7 @@ impl Response {
 }
 
 /// Token counts of one request.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Usage {
     /// Every input token, cached or not: the size of the context sent.
     pub input_tokens: u64,
@@ -134,6 +134,14 @@ pub struct Usage {
     /// The part of `input_tokens` written to the prompt cache.
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
+}
+
+/// Per-attempt diagnostics. Calls made by an observer use `create` directly
+/// so a model-backed hook cannot observe itself recursively.
+#[async_trait::async_trait]
+pub(crate) trait Attempts: Sync {
+    async fn before(&self);
+    async fn after(&self, result: &Result<Response>);
 }
 
 /// The HTTP client requests to the providers go through.
@@ -330,6 +338,17 @@ impl Client {
         messages: &[Message],
         on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<Response> {
+        self.create_observed(system, tools, messages, on_event, None).await
+    }
+
+    pub(crate) async fn create_observed(
+        &self,
+        system: &str,
+        tools: &[ToolDef],
+        messages: &[Message],
+        on_event: &mut (dyn FnMut(StreamEvent) + Send),
+        attempts: Option<&dyn Attempts>,
+    ) -> Result<Response> {
         let mut target = self.providers.target(&self.spec)?;
         target.effort = self.effort.unwrap_or(target.effort);
         if let AdvisorState::On(model) = self.advisor_state() {
@@ -338,12 +357,14 @@ impl Client {
         target.conversation = self.conversation.as_deref();
         let mut attempt = 0;
         loop {
+            if let Some(attempts) = attempts { attempts.before().await; }
             let result = match target.config.protocol {
                 Protocol::Anthropic => anthropic::create(&self.http, &target, system, tools, messages, on_event).await,
                 Protocol::OpenAiResponses => {
                     openai::create(&self.http, &target, system, tools, messages, on_event).await
                 }
             };
+            if let Some(attempts) = attempts { attempts.after(&result).await; }
             match result {
                 Err(error) => {
                     let Some((wait, max)) = http::retry_delay(&error, attempt + 1) else { return Err(error) };

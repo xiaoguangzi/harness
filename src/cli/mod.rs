@@ -54,7 +54,7 @@ use commands::View;
 use input::Typing;
 use menu::Command;
 pub use output::Output;
-use parse::{Input, parse_input, render_skill};
+use parse::{Input, parse_input};
 use repl::ReplHelper;
 use sessions::show_hook_notices;
 use style::{BOLD, YELLOW};
@@ -74,6 +74,13 @@ pub async fn run(agent: &mut Agent, args: Vec<String>, prompt: Option<Vec<String
     let (format, args) = json::parse_flag(args)?;
     let mut args = prompt_args(args)?;
     args.extend(prompt.into_iter().flatten());
+    let mut initial = if resume.is_none() {
+        env.primary.as_ref().and_then(|d| d.profile.initial_prompt.clone()).filter(|s| !s.trim().is_empty())
+    } else { None };
+    if (!args.is_empty() || format != json::Format::Text) && let Some(first) = initial.take() {
+        let prompt = args.join(" ");
+        args = vec![format!("{first}\n{prompt}").trim().to_owned()];
+    }
     if format != json::Format::Text {
         if args.is_empty() {
             anyhow::bail!("--output-format json and stream-json need a prompt to run");
@@ -116,7 +123,9 @@ pub async fn run(agent: &mut Agent, args: Vec<String>, prompt: Option<Vec<String
     if one_shot {
         return one_shot::run(agent, env, &args.join(" "), format, recorder, &out).await;
     }
-    Repl::new(agent, env, out, recorder, boxed)?.run().await
+    let mut repl = Repl::new(agent, env, out, recorder, boxed)?;
+    if let Some(first) = initial && !repl.handle(&first, &[]).await { return Ok(ExitCode::SUCCESS); }
+    repl.run().await
 }
 
 /// The one-shot prompt the arguments no option took make: an option no one
@@ -299,7 +308,7 @@ impl<'a> Repl<'a> {
 
     /// Runs `line`, read with the pasted `images`; false to quit.
     async fn handle(&mut self, line: &str, images: &[(usize, Image)]) -> bool {
-        let input = render_skill(parse_input(line, &self.skills)).await;
+        let input = parse_input(line, &self.skills);
         if !matches!(input, Input::Exit | Input::Empty) {
             finish_mcp(self.agent, self.env, &self.out).await;
         }
@@ -339,11 +348,10 @@ impl<'a> Repl<'a> {
             Input::Usage if panel => commands::usage(self.agent, &self.out).await,
             Input::Usage => print::usage(&self.out, self.agent),
             Input::Providers(args) => self.manage_providers(&args),
-            // A skill that runs in a subagent: its report goes to the model.
-            Input::Skill(skill, args) => match turn::run_fork(self.agent, self.env, &skill, &args, &self.out).await {
-                Ok(prompt) => self.prompt(line, &prompt, images).await,
-                Err(e) => print::failed(&self.out, &e),
-            },
+            Input::Skill(skill, args) => {
+                self.agent.queue_skill(skill, args, self.env.forks.clone());
+                self.prompt(line, line, images).await;
+            }
             Input::Prompt(prompt) => self.prompt(line, &prompt, images).await,
             input => {
                 commands::run(input, &View::of(self.agent), self.env, &self.skills, &self.out).await;
@@ -386,7 +394,7 @@ impl<'a> Repl<'a> {
         if apply_reload(self.agent, self.env, &mut self.skills, self.editor.helper()).await {
             print::done(&self.out, "The reloaded plugins apply from here");
         } else {
-            refresh_system(self.agent);
+            refresh_system(self.agent, self.env);
         }
         if let Some(rec) = self.recorder.as_mut() {
             rec.restart();
@@ -420,7 +428,7 @@ impl<'a> Repl<'a> {
                     show_hook_notices(&self.out, self.agent.end_session("resume").await);
                     apply_reload(self.agent, self.env, &mut self.skills, self.editor.helper()).await;
                 } else {
-                    refresh_system(self.agent);
+                    refresh_system(self.agent, self.env);
                 }
                 sessions::resume(self.agent, rec, &id, &self.out, true).await
             }
@@ -565,8 +573,11 @@ fn reload_providers(agent: &mut Agent, skills: &[Skill], helper: Option<&ReplHel
 
 /// Builds the system prompt again for a new conversation, so it has the
 /// `AGENTS.md` as it is now (`/init` may have written it).
-fn refresh_system(agent: &mut Agent) {
-    let system = crate::prompt::main(agent.tools());
+fn refresh_system(agent: &mut Agent, env: &Env) {
+    let system = match &env.primary {
+        Some(def) => crate::prompt::as_main(def, agent.tools()),
+        None => crate::prompt::main(agent.tools()),
+    };
     agent.set_system(system);
 }
 

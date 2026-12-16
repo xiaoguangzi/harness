@@ -29,6 +29,7 @@ use setup::{Env, Extensions};
 
 const USAGE: &str = "\
 Usage: harness [OPTIONS] [PROMPT...]
+       harness mcp <command>      Sign in to remote MCP servers (harness mcp help)
        harness plugin <command>   Install and manage plugins (harness plugin help)
        harness provider <command> Add LLM gateways and models (harness provider help)
        harness chrome <command>   Set up the browser extension the chrome_* tools use (harness chrome help)
@@ -45,11 +46,13 @@ Options:
       --chrome        Give the model the chrome_* tools, which use your own Chrome (see harness chrome help)
       --no-chrome     Leave them out even if the settings turn them on
       --settings FILE Read settings from FILE instead
-      --plugin-dir DIR Load the plugin in DIR as well (repeatable)
+      --plugin-dir DIR Load a plugin, a directory of plugins or a zip (repeatable)
+      --plugin-url URL Load a plugin from a git or HTTPS zip URL (repeatable)
       --check-plugins Load the plugins, report what loaded and what not, and exit
       --bare          Start without plugins, hooks, MCP servers, skills, custom agents and AGENTS.md
       --worktree[=NAME]  Work in a git worktree of the repository, on branch harness/NAME
       --permission-mode MODE  default, acceptEdits, plan or bypassPermissions (see the permissions settings)
+      --agent NAME    Use an available agent definition for this CLI conversation
       --advisor MODEL The model to consult at decision points for this run (opus, fable, sonnet, a model id, or off)
       --output-format FORMAT  One-shot output: text (default), json or stream-json
   -h, --help          Print this help
@@ -103,6 +106,10 @@ async fn main() -> Result<ExitCode> {
     let (plugin_dirs, args) = plugins::parse_flag(args)?;
     let (worktree_flag, args) = subagent::worktree::parse_flag(args)?;
     let mut settings = Settings::load()?;
+    if args.first().is_some_and(|s| s == "mcp") && prompt.is_none() {
+        mcp::oauth::manage(&args[1..], &settings, &plugin_dirs).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let bare = args.iter().any(|a| a == "--bare");
     let args: Vec<String> = args.into_iter().filter(|a| a != "--bare").collect();
     if bare {
@@ -136,6 +143,7 @@ async fn main() -> Result<ExitCode> {
     prompt::set_git_status(settings.git_status.unwrap_or(true));
     cli::status_line::set(settings.status_line.take());
     let (advisor_flag, args) = llm::advisor::parse_flag(args)?;
+    let (primary, args) = subagent::parse_flag(args)?;
     let (sandbox_flag, args) = sandbox::parse_flag(args);
     subagent::worktree::configure(std::mem::take(&mut settings.worktree));
     sandbox::init(sandbox_flag, &settings.sandbox).await?;
@@ -149,7 +157,7 @@ async fn main() -> Result<ExitCode> {
         setup::auto_update(std::mem::take(&mut ext.auto_update));
     }
     let web_addr = web::parse_flag(&args)?;
-    if web_addr.is_some() && prompt.is_some() {
+    if web_addr.is_some() && (prompt.is_some() || primary.is_some()) {
         anyhow::bail!("--web takes no other arguments");
     }
     if web_addr.is_some() && worktree_flag.is_some() {
@@ -179,7 +187,14 @@ async fn main() -> Result<ExitCode> {
         return serve_web(&addr, env, providers).await;
     }
 
-    let client = Client::new(providers?)?;
+    let mut client = Client::new(providers?)?;
+    if let Some(name) = primary {
+        let def = env.ext.agent_defs.iter().find(|def| def.name == name)
+            .ok_or_else(|| anyhow::anyhow!("unknown agent `{name}`"))?;
+        if let Some(spec) = &def.model { client = client.switch(spec)?; }
+        if let Some(effort) = def.effort { client.set_effort(Some(effort)); }
+        env.primary = Some(def.clone());
+    }
     // An advisor asked for by name that this model cannot use is an error.
     if let (Some(_), llm::AdvisorState::Unused { model, reason }) = (&advisor_flag, client.advisor_state()) {
         anyhow::bail!("--advisor {model}: not used with {}: {reason}", client.spec());
@@ -201,6 +216,7 @@ async fn main() -> Result<ExitCode> {
     let (registry, system) = crate::tools::workdir::sync(worktree.as_ref().map(|tree| tree.workdir.clone()), || env.conversation(&client));
     let mut agent = Agent::new(client, registry, system);
     agent.set_git_status(true);
+    if let Some(def) = &env.primary { agent.set_profile(def); }
     let run = Box::pin(cli::run(&mut agent, args, prompt, &mut env, out));
     let result = match &worktree {
         Some(tree) => subagent::worktree::scope(tree, run).await,

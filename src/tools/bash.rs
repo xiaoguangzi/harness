@@ -321,6 +321,9 @@ pub(super) fn spawn(command: &str) -> Result<(Child, Option<sandbox::Guard>), St
             cmd.env("PATH", path);
         }
     }
+    if let Some((hooks, _)) = crate::extensions::skills::context() {
+        cmd.envs(hooks.environment());
+    }
     for name in HIDDEN_ENV.read().unwrap().iter() {
         cmd.env_remove(name);
     }

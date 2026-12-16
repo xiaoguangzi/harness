@@ -560,7 +560,9 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 }
 ```
 
-- 传输方式：`stdio`（设置了 `command` 时的默认值）和可流式的 `http`（设置了 `url` 时的默认值），通过官方 Rust SDK [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 实现。stdio 服务器可以用 `cwd` 指定运行目录。不支持需要 OAuth 登录的服务器。
+- 传输方式：`stdio`（设置了 `command` 时的默认值）和可流式的 `http`（设置了 `url` 时的默认值），通过官方 Rust SDK [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 实现。stdio 服务器可以用 `cwd` 指定运行目录。
+- 远程 OAuth 登录请运行 `harness mcp login NAME` 并打开输出的网址。PKCE 回调监听本机回环地址，凭据保存在 `~/.harness/oauth/` 下并自动刷新。用 `harness mcp status NAME` 检查，或用 `harness mcp logout NAME` 清除本地登录。插件服务器名为 `plugin:插件名:服务器名`。
+- 服务器配置支持 `oauth`、`oauth_resource`、`scopes`、`headersHelper`、`enabled_tools`、`disabled_tools` 和按工具审批。缺失的环境变量会被报告。权限规则和钩子可使用缩短前的完整工具名。
 - 每个字符串中的 `${VAR}` / `${VAR:-default}` 都会从环境变量展开。
 - 服务器在启动时于后台并发连接：REPL 立即可用（启动信息会显示还有几个服务器在连接），第一次请求前才等待它们连完，这样一个对话从一开始就有相同的工具，prompt cache 的前缀也保持不变。one-shot 模式和 Web UI 会先等连接完成再开始。连接失败的服务器会被报告并跳过；`/mcp` 会显示每个服务器连接用了多久。
 - 连接断开时（服务器退出，或 HTTP 会话过期），下一次调用会重新建立连接，工具列表沿用最初获取的那份。被断线打断的调用只有在工具标记为只读（`readOnlyHint`）时才会自动重试；否则会告诉模型这次调用可能已经生效。重连失败后的 10 秒内，调用会直接失败，之后才会再次尝试重连。
@@ -624,7 +626,8 @@ Hooks 在 agent 循环的特定时机运行你自己的命令：拦截危险命�
 - 匹配同一事件的所有 hook 同时运行，最多同时 12 个；同一条命令列出两次只运行一次。hooks 在子代理（用 `SubagentStop` 代替 `Stop`）和 web 任务中同样生效。
 - hook 给模型的内容放在 `<hook-feedback>` 块中；给你的内容（`systemMessage`、拒绝原因、运行失败）显示为 `⚑` 开头的一行。
 - `if` 用 Claude Code 的权限规则语法把工具事件的 hook 限定到部分调用：`Bash(git commit:*)` 或 `Bash(git push *)`（命令，或复合命令中的某一段，以此开头，去掉权限规则会越过的包装命令和赋值后也算；`*` 匹配任意内容）、`Edit(src/**/*.ts)`（文件路径），或只写工具名。`async: true` 的 hook 在后台运行，不阻塞调用；它给模型的内容随下一个请求发出。`asyncRewake: true` 同样在后台运行，若以退出码 2 结束，则用 `rewakeMessage` 加上 hook 给出的原因唤醒模型，模型空闲时会单独开一个回合。
-- 只支持 `command` 和 `prompt` 类型的 hook 以及上面这些事件；其他 hook 类型（`http`、`agent`、`mcp_tool`）以及其他事件（`Elicitation` 等）在配置中会报错（[插件](#插件plugins)中的则给出警告并略过）。hooks 只来自配置文件及其启用的插件，仓库无法自行添加；修改在下次启动时生效，或在 `/reload-plugins` 后对下一个会话生效。
+- 首次 `UserPromptSubmit` 前会先运行 `SessionStart`。新增事件包括 `UserPromptExpansion`、`PreSkillShellCommand`、`PostToolBatch`、`PermissionDenied`、`StopFailure`、`Interrupt`、`PreModelRequest` 和 `PostModelRequest`。模型请求按每次尝试记录。`Skill` 的输入包含 `skill` 和 `args`。
+- 另支持 `http`（HTTPS 或本机回环 HTTP）、`mcp_tool` 和 `agent`（限 read、grep、glob 的只读审查）。HTTP 请求头只展开 `allowedEnvVars` 列出的变量。命令钩子支持 `shell`、`once`、`statusMessage` 和 `rewakeSummary`。会话启动命令可向 `$CLAUDE_ENV_FILE` 追加字面量 `export KEY=value`。Cursor 插件可采用扁平的 `hooks-cursor.json` 配置。
 
 ## 项目说明
 
@@ -656,13 +659,17 @@ description: Draft release notes from the git log. Use when asked for a changelo
 与 Claude Code 相同：
 
 - 正文中的 `$ARGUMENTS` 替换为全部参数，`$ARGUMENTS[N]` 或 `$N` 替换为第 N 个参数（从 0 开始，按 shell 的方式切分），`$name` 替换为 frontmatter 的 `arguments` 列表中 `name` 所在位置的参数；`\$` 保留 `$` 本身。没有被占位符用掉的参数以 `ARGUMENTS: …` 附在末尾。`${CLAUDE_SKILL_DIR}` 和 `${CLAUDE_PROJECT_DIR}` 替换为技能目录和工作目录。
-- `` !`command` ``（位于行首或空格之后）和 ```` ```! ```` 代码块在加载技能时运行，并替换为它们的输出。只有技能自身文本里的命令会运行：参数会填入占位符（命令里的也会），但随参数带进来的 `` !`command` `` 只是普通文本。它们与 `bash` 工具的命令一样运行，开启沙箱时在沙箱内；任一命令失败，技能就不会加载。由模型加载技能时，关于 `Bash` 的 `deny` 和 `ask` 权限规则会对填入参数后的每条命令做判定，与模型自己发起的调用一样，因此参数无法运行规则拒绝的命令。只有在模型可加载的技能都不含这类命令时，只读子代理才会获得 `skill` 工具。
+- 手动和模型调用技能时，内嵌命令都要经过权限检查。参数按 shell 引用，`PermissionRequest` 和 `PreSkillShellCommand` 可参与处理。
+- YAML 支持 `when_to_use`、`paths`、`shell`、`hooks`、`effort`、`allowed-tools` 和 `disallowed-tools`。授权仅在本轮生效，手动调用还可用 `model` 临时切换模型。模板支持 `${CLAUDE_SESSION_ID}`、`${CLAUDE_EFFORT}` 和文件引用。支持嵌套技能目录及 `agents/openai.yaml` 中的 `policy.allow_implicit_invocation: false`。
 - `disable-model-invocation: true` 让模型不能加载该技能（只能用 `/<name>` 运行）；`user-invocable: false` 让它不出现在 `/` 命令中。
 - `context: fork` 让技能在单独的[子代理](#子代理subagents)中运行：加载它会以技能文本为 prompt 启动一个子代理，只有它的报告会返回（用 `/<name>` 运行时，报告交给模型，由模型接着处理）。`agent` 指定子代理类型（默认 `general-purpose`），`model` 指定其模型（`<provider>/<model>`；`sonnet`、`opus`、`haiku` 和 `inherit` 表示默认模型），`allowed-tools`（`Read, Grep, Bash(git status:*)`；括号内的部分忽略）只保留其代理工具中列出的那些。子代理不能再启动子代理，在子代理中这类技能会就地加载。
 
 Claude Code 的命令（技能的旧形式）同样可用：`.harness/commands/`、`.claude/commands/` 或 `~` 下同名目录（靠前的优先）中的每个 Markdown 文件都以 `/<文件名>` 运行，子目录会多一段（`frontend/component.md` 是 `/frontend:component`）。它们支持相同的 frontmatter（没有 `description` 时用第一行作为说明）和占位符；除非设置 `disable-model-invocation`，模型也能通过 `skill` 工具加载它们。技能与命令重名时技能优先。
 
 ## 子代理（Subagents）
+
+用 `harness --agent NAME` 或在 Web 界面选择代理。定义可设置 `maxTurns`、`background`、`color`、`skills`（预加载说明）及 `memory`（`.harness` 下的 `user`、`project` 或 `local` 范围）。自定义主代理可用 `initialPrompt` 追加初始提示，插件代理忽略该项。未带提供商前缀的 Claude 模型名沿用已配置的模型。取消流式请求后保留已显示的回答。
+
 
 主代理可以用 `agent` 工具委派一个自包含的任务。子代理在自己的全新会话中运行，有自己的系统提示和工具集，只有最终报告会返回，从而把漫长的搜索挡在主上下文之外。同一次响应中启动的多个子代理并行运行。
 
@@ -733,11 +740,11 @@ harness --check-plugins                           # 全部加载一遍，说明�
 ```
 
 - `claude-plugins-official`（[anthropics/claude-plugins-official](https://github.com/anthropics/claude-plugins-official)）和 Codex 的 `openai-curated`（[openai/plugins](https://github.com/openai/plugins)）无需声明即可使用；Codex 的个人市场 `~/.agents/plugins/marketplace.json` 也一样，按它自己声明的名字使用。其他市场可以来自 `github`（`repo`、`ref`、`path`）、`git`（`url`、`ref`、`path`）、`directory`（`path`，原地读取，修改在下次启动时生效）或 `file`（指向 `marketplace.json` 的 `path`）。
-- 市场中的插件可以就在市场里（相对路径，或 `metadata.pluginRoot` 下的裸名称），可以在各自的仓库中（`github`、`url` 和 `git-subdir` 来源，可带 `ref` / `sha`），也可以是 npm 包（`npm` 来源：`package`、`version`、`registry`；用 `npm pack --ignore-scripts` 拉取，所以需要安装 `npm`，包里的脚本不会运行）。不支持 `archive` 和 `command` 来源。
-- 缺少的内容在启动时拉取（`git clone --depth 1`、`npm pack`）到 `~/.harness/plugins`，按版本存放：`marketplaces/<name>/<version>/` 和 `cache/<marketplace>/<plugin>/<version>/`，版本是提交或包的版本号，`current` 文件记录正在使用的版本。`/plugins update`（或 `harness plugin update`）把每个市场和插件的最新版本拉取到旧版本旁边（固定到某个 `sha` 的保持不变），在下次启动或 `/reload-plugins` 后生效。已在运行的 hook 和 MCP 服务器继续读旧版本，旧版本在没有运行中的 harness 进程使用后删除。
+- 市场还支持 `url`、`settings`、`npm` 和 Git `sparsePaths`。插件来源包括本地路径、Git、npm、归档和经明确批准的安装命令。Git 与 npm 操作设有超时。
+- 启动时使用 `~/.harness/plugins` 下的缓存。使用 `harness plugin install 名称@市场`、`harness plugin update` 或 `/reload-plugins` 拉取缺失内容。更新会保留运行中会话仍在使用的版本。
 - 设置了 `"autoUpdate": true`（`marketplace add --auto-update`）的市场每次启动时在后台连同其插件重新拉取，新版本从下次启动起生效，经过记录在 `~/.harness/plugins/auto-update.log`。不设置时，版本只在你更新时变动。
 - 插件的数据目录（`${CLAUDE_PLUGIN_DATA}`）是 `~/.harness/plugins/data/<id>`；`uninstall` 会删除它，除非加上 `--keep-data`。
-- `--plugin-dir DIR` 在本次运行中以 `<name>@inline` 加载 `DIR` 中的插件，与 Claude Code 的同名参数一致。
+- `--plugin-dir PATH` 接受插件目录、含多个插件的目录或 ZIP。`--plugin-url URL` 支持 Git 和 HTTPS ZIP。用 `harness plugin validate PATH [--strict]` 可检查插件而无需启动服务器。
 
 插件的各个部分都以插件名命名，与 Claude Code 相同：
 
@@ -756,7 +763,7 @@ harness --check-plugins                           # 全部加载一遍，说明�
 - `${CLAUDE_PLUGIN_ROOT}` 和 `${CLAUDE_PLUGIN_DATA}`（或 `${PLUGIN_ROOT}` 和 `${PLUGIN_DATA}`）会在 hook 命令、MCP 与语言服务器配置以及技能、命令和代理的文本中被替换；hook 和 stdio MCP 服务器、语言服务器还会以环境变量的形式拿到它们。
 - 插件的 `userConfig` 声明它需要的设置（`type`：`string`、`number`、`boolean`、`directory` 或 `file`；`title`、`description`、`default`、`sensitive`）。`install` 和 `configure` 会逐项询问；答案存入配置的 `pluginConfigs`，但 `sensitive` 的存到 `~/.harness/plugins/secrets.json`（仅你可读）。它们替换 hook 命令、MCP 与语言服务器配置中的 `${user_config.<key>}`，非敏感的也替换技能、命令和代理文本（模型会读到）中的；hook、MCP 与语言服务器还会以 `CLAUDE_PLUGIN_OPTION_<KEY>` 环境变量拿到它们。缺少答案且没有默认值的插件照常加载，但会给出警告，提示运行 `harness plugin configure`。
 - 插件代理按 Claude Code 的方式获得 `tools`，即这份列表就是代理能用的全部工具：除非声明 `permission: read-only`，否则可以写（`bash`、`edit`、`write`），不写 `tools` 则获得除子代理工具外的全部工具。这和你的[自定义代理](#子代理subagents)默认只读不同：插件是你启用的，它的代理也是按这套规则写的。harness 没有的工具（`WebSearch`、`TodoWrite`）会被跳过；`WebFetch` 对应 `web_fetch`。由于插件的技能、命令和代理用的是 Claude Code 的工具名（`Task`、`Bash`、`Read` 等），系统提示词（插件代理的也一样）会说明每个名字在这里对应哪个工具，以及哪些没有对应工具。
-- harness 用不了的部分会在启动时给出警告并略过，插件的其余部分照常加载：它不运行的 hook 事件或类型、MCP 包（`.mcpb`）、需要 OAuth 登录或被插件关闭（`enabled: false`）的 MCP 服务器、命令没有安装的语言服务器。MCP 服务器配置里 harness 用不上的键会被去掉（其中会改变行为的，如 Codex 的 `enabled_tools`，会给出警告），服务器照常运行；Codex 的 `bearer_token_env_var`、`http_headers` 和 `env_http_headers` 会变成它的 `headers`。manifest 里内联的 `hooks` 可以直接是事件（Claude Code 的写法），也可以放在 `hooks` 键下（Codex 的写法），hook 文件同样如此。输出风格、monitors、channels、默认的 `settings.json` 以及 `dependencies`（不会随之安装）不会被使用；`/plugins` 和 `--check-plugins` 会列出它们。
+- 插件支持 MCP 包（`.mcpb`、`.dxt`）和 OAuth。`userConfig` 校验类型、`multiple`、`options`、`min` 和 `max`。同名插件会给出警告。暂未支持自动安装依赖、输出样式、监控、频道、主题、工作流、插件默认设置和 ChatGPT 连接器。
 - `/plugins`（以及 Web UI 的环境页）列出每个插件提供的内容、被略过的部分，或它未能加载的原因。`harness --check-plugins`（也可加 `--plugin-dir`，用来试正在编写的插件）不启动会话，加载所有已启用插件、启动它们的 MCP 服务器、检查语言服务器的命令是否存在，说明哪些加载了、哪些被略过及原因；有插件或服务器失败时以非零退出码退出。
 - `/reload-plugins` 重新读取配置，重新加载插件、技能、命令、代理和 hook，以及插件的 MCP 服务器。一个会话的工具和系统提示词保持不变（这是提示词缓存的前缀），所以新内容对下一个会话生效：当前会话还是空的则立即生效，否则从 `/clear` 或 `/resume` 起生效。provider、沙箱和你自己的 MCP 服务器需要重启才生效，Web UI 也需要重启。
 - 插件会运行命令（hook、MCP 与语言服务器、命令中的 `!` 行），因此只有你的配置和命令行可以启用插件，项目不行。
@@ -811,6 +818,8 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
 
 ## 目录结构
 
+- `tests/mcp_oauth.rs` — 本地 OAuth 与 MCP 集成测试
+
 - `src/main.rs` — 启动：配置、`harness plugin`、`harness provider`、`harness chrome` 和 `--check-plugins`、沙箱，然后是 `setup.rs` 构建的内容；最后进入 CLI 或 web 前端
 - `src/setup.rs` — 会话由什么构成：插件及其技能、代理、hook、MCP 与语言服务器（由 `/reload-plugins` 重建）、用户的 MCP 服务器、工具集和系统提示词；`--check-plugins`；后台自动更新
 - `src/util.rs` — 共享的小工具：`~/.harness` 的位置、`${VAR}` 展开、JSON 合并、截短文本与时长、随机 token、`--bare`、工作目录锁
@@ -844,11 +853,14 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
   - `runtime.rs` — 一个会话的子代理：前台与后台运行、后续追问、停止、向主代理收件箱报告
 - `src/extensions/` — 配置及其启用的插件加进来的东西
   - `mcp.rs` — MCP 客户端：服务器配置、连接、`mcp__*` 工具适配器
+  - `mcp/oauth.rs` — OAuth 发现、PKCE 登录、凭据存储和刷新
   - `lsp.rs` — 插件语言服务器的 LSP 客户端：配置、按需启动、基于 stdio 的 JSON-RPC、诊断；`lsp` 工具
   - `hooks.rs` — hooks：配置中的 `hooks` 部分、matcher、Claude Code 工具名、运行命令（经过 `sh` 或直接启动）和 prompt hook，并解析其输出
+  - `hooks/actions.rs` — HTTP、MCP、只读审查钩子和会话环境文件
   - `skills.rs` — 技能发现、`SKILL.md` frontmatter 解析（含 `context: fork`）、命令、技能的渲染（`$ARGUMENTS`、`` !`command` ``）、`skill` 工具
   - `plugins/` — 插件：配置中的插件市场、`marketplace.json` 与 `plugin.json`、每个插件的技能、命令、代理、hook、MCP 与语言服务器、`userConfig` 的答案，以及未被使用的部分 (`mod.rs`)
     - `fetch.rs` — 从 git 或 npm 拉取到 `~/.harness/plugins` 的市场和插件，按版本存放；更新它们，并删除没有运行中进程使用的旧版本
+    - `archive.rs` — 归档下载、大小限制和解包
     - `manage.rs` — `harness plugin` 与 `/plugins …`：通过修改配置（及敏感设置文件）安装、启用、配置和移除插件与市场
 - `src/chrome/` — 通过扩展使用用户自己的 Chrome：`--chrome`、相关文件的位置、消息的帧格式（`mod.rs`）
   - `tools.rs` — `chrome_*` 工具：schema、输入检查，以及把扩展的回答转成工具输出

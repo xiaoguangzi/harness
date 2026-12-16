@@ -135,8 +135,8 @@ pub(super) async fn run_shown(
         }
     }
     term.end_turn(&result);
+    agent.finish_cancelled().await;
     if let Some(rec) = recorder {
-        agent.settle();
         sessions::save(agent, rec, out);
     }
     result
@@ -165,23 +165,6 @@ pub(super) async fn compact_shown(
     {
         sessions::save(agent, rec, out);
     }
-    result
-}
-
-/// Runs skill `skill`, which runs in a subagent, as the user typed it with
-/// `args`, until it is done or Ctrl-C or Esc interrupts it; returns the
-/// message handing its report to the model.
-pub(super) async fn run_fork(agent: &Agent, env: &Env, skill: &Skill, args: &str, out: &Output) -> Result<String, String> {
-    out.set_status(Some(&format!("Running /{} in a subagent…", skill.name)));
-    let mut keys = KeyWatch::start();
-    let run = env.forks.run_for_user(skill, args, agent.subagents().clone(), agent.client().clone());
-    let result = tokio::select! {
-        result = run => result,
-        _ = tokio::signal::ctrl_c() => Err("interrupted".into()),
-        _ = keys.pressed() => Err("interrupted".into()),
-    };
-    drop(keys);
-    out.set_status(None);
     result
 }
 

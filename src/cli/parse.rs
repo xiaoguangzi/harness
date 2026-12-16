@@ -140,18 +140,6 @@ pub(super) enum Input {
     Error(String),
 }
 
-/// Reads the skill a `/<skill> args` line runs into the prompt; one that
-/// runs in a subagent, and other input, passes through.
-pub(super) async fn render_skill(input: Input) -> Input {
-    match input {
-        Input::Skill(skill, args) if skill.fork.is_none() => match skill.invocation_prompt(&args).await {
-            Ok(prompt) => Input::Prompt(prompt),
-            Err(e) => Input::Error(e),
-        },
-        input => input,
-    }
-}
-
 /// Interprets a line of user input. `/<skill> args` is to load the skill's
 /// instructions directly into the prompt, saving the model a tool call.
 pub(super) fn parse_input(line: &str, skills: &[Skill]) -> Input {
@@ -268,8 +256,9 @@ mod tests {
         assert_eq!(parse_input("/plugins update", &skills), Input::Plugins { update: true });
         assert_eq!(parse_input("/plugins remove x@m", &skills), Input::ManagePlugins(vec!["remove".into(), "x@m".into()]));
         assert_eq!(parse_input("/reload-plugins", &skills), Input::ReloadPlugins);
-        match render_skill(parse_input("/greet  Bob ", &skills)).await {
-            Input::Prompt(p) => {
+        match parse_input("/greet  Bob ", &skills) {
+            Input::Skill(skill, args) => {
+                let p = skill.invocation_prompt(&args).await.unwrap();
                 assert!(p.starts_with("The user invoked the `greet` skill:"));
                 assert!(p.ends_with("Say hi.\n\nARGUMENTS: Bob"), "{p}");
             }

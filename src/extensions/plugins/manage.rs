@@ -29,6 +29,7 @@ Commands:
   enable <plugin>@<marketplace>    Turn an installed plugin on
   disable <plugin>@<marketplace>   Turn it off, keeping it installed
   configure <plugin>@<marketplace> Answer the settings it asks for again
+  validate PATH [--strict]         Check plugin files without starting tools or hooks
   update                           Fetch the latest version of every plugin and marketplace
   marketplace add <source> [--auto-update]
                                    Add a marketplace: owner/repo, a git URL (#ref picks a branch
@@ -65,7 +66,11 @@ impl Ask for TerminalAsk {
         eprint!("{question}");
         let _ = std::io::stderr().flush();
         let terminal = std::io::stdin().is_terminal();
-        let hidden = secret && terminal && stty("-echo");
+        let hidden = secret && terminal;
+        if hidden && !stty("-echo") {
+            eprintln!("could not turn off terminal echo; secret not read");
+            return None;
+        }
         let mut line = String::new();
         let read = std::io::stdin().lock().read_line(&mut line);
         if hidden {
@@ -135,6 +140,8 @@ impl Manager {
             ["disable", id] => self.switch(id, false),
             ["configure", id] => self.configure(id, (&Map::new(), &Map::new()), ask),
             ["update"] => self.update(),
+            ["validate", path] => self.validate(path, false),
+            ["validate", path, "--strict"] | ["validate", "--strict", path] => self.validate(path, true),
             ["marketplace", "add", source] => self.add_marketplace(source, false),
             ["marketplace", "add", source, "--auto-update"] | ["marketplace", "add", "--auto-update", source] => {
                 self.add_marketplace(source, true)
@@ -159,15 +166,43 @@ impl Manager {
         }
     }
 
-    fn context<'a>(&'a self, settings: &'a Settings) -> Context<'a> {
-        Context { settings, home: &self.home, personal: self.personal.as_deref(), secrets: read_secrets(&self.home) }
+    /// Serialize the pair, preserve unrelated entries, and roll back the
+    /// secret update if validating or publishing the settings fails.
+    fn edit_pair(&self, answers: impl IntoIterator<Item = (String, Map<String, Value>)>,
+        change: impl FnOnce(&mut Map<String, Value>) -> Result<()>) -> Result<()> {
+        let path = secrets_file(&self.home);
+        let _lock = crate::util::file_lock(&path)?;
+        let before = read_secrets(&self.home)?;
+        let mut after = before.clone();
+        for (id, values) in answers {
+            if values.is_empty() { after.remove(&id); } else { after.insert(id, Value::Object(values)); }
+        }
+        let write = |values: &Map<String, Value>| -> Result<()> {
+            let text = serde_json::to_string_pretty(values)? + "\n";
+            settings::write_private(&path, &text).with_context(|| format!("writing {}", path.display()))
+        };
+        let mut published = false;
+        let result = self.edit(|settings| {
+            change(settings)?;
+            if after != before {
+                write(&after)?;
+                published = true;
+            }
+            Ok(())
+        });
+        if result.is_err() && published { write(&before).context("restoring the previous plugin answers")?; }
+        result
+    }
+
+    fn context<'a>(&'a self, settings: &'a Settings) -> Result<Context<'a>> {
+        Ok(Context { settings, home: &self.home, personal: self.personal.as_deref(), secrets: read_secrets(&self.home)?, fetch: true })
     }
 
     /// Fetches plugin `id` from its marketplace and loads it, to see what
     /// it has.
     fn locate(&self, id: &str, settings: &Settings) -> Result<Plugin> {
         let (name, market) = split_id(id)?;
-        let context = self.context(settings);
+        let context = self.context(settings)?;
         let catalog = Catalog::open(market, &context).map_err(anyhow::Error::msg)?;
         let (root, entry, _) = catalog.locate(name, &self.home).map_err(anyhow::Error::msg)?;
         let mut loaded = Loaded::default();
@@ -188,7 +223,7 @@ impl Manager {
         if !available {
             return Ok(lines);
         }
-        let context = self.context(&settings);
+        let context = self.context(&settings)?;
         for name in self.marketplace_names(&settings) {
             lines.push(String::new());
             match Catalog::open(&name, &context) {
@@ -235,15 +270,29 @@ impl Manager {
     /// by key) or by asking, enables it and saves what came of it.
     pub fn install(&self, id: &str, preset: Preset<'_>, ask: &mut dyn Ask) -> Result<Vec<String>> {
         let settings = self.settings()?;
+        let (name, market) = split_id(id)?;
+        let catalog = Catalog::open(market, &self.context(&settings)?).map_err(anyhow::Error::msg)?;
+        if let Some(source) = catalog.plugins.iter().find(|p| p["name"] == name).and_then(|p| p["source"].as_object())
+            && source.get("source").is_some_and(|v| v == "command")
+        {
+            let fetched = super::fetched_source(source).map_err(anyhow::Error::msg)?;
+            let prompt = format!("Allow {id} to run `{}` to locate the plugin at install and update? [y/N] ",
+                source["command"].as_str().unwrap_or_default());
+            if !ask.ask(&prompt, false).is_some_and(|s| matches!(s.trim().to_lowercase().as_str(), "yes" | "y")) {
+                bail!("command source not approved");
+            }
+            let checkout = super::Checkout { label: id.to_string(),
+                dir: self.home.join("cache").join(market).join(sanitize(name)), source: fetched.source };
+            checkout.approve().map_err(anyhow::Error::msg)?;
+        }
         let plugin = self.locate(id, &settings)?;
         let mut lines = vec![describe("installed", &plugin)];
-        let (options, secrets) = ask_options(&plugin, &settings, &self.home, preset, ask);
-        self.edit(|s| {
+        let (options, secrets) = ask_options(&plugin, &settings, &self.home, preset, ask)?;
+        self.edit_pair([(id.to_string(), secrets)], |s| {
             settings::object(s, "enabledPlugins").insert(id.to_string(), true.into());
             save_options(s, id, options);
             Ok(())
         })?;
-        write_secrets(&self.home, id, secrets)?;
         let plugin = self.locate(id, &self.settings()?)?;
         lines.extend(plugin.warnings.iter().map(|w| format!("  ! {w}")));
         lines.extend(plugin.ignored.iter().map(|w| format!("  - not used: {w}")));
@@ -257,18 +306,17 @@ impl Manager {
         if !settings.enabled_plugins.contains_key(id) {
             bail!("{id} is not installed");
         }
-        self.edit(|s| {
+        self.edit_pair([(id.to_string(), Map::new())], |s| {
             settings::object(s, "enabledPlugins").remove(id);
             if let Some(Value::Object(configs)) = s.get_mut("pluginConfigs") {
                 configs.remove(id);
             }
             Ok(())
         })?;
-        write_secrets(&self.home, id, Map::new())?;
         let mut lines = vec![format!("uninstalled {id}")];
         let cache = self.home.join("cache").join(market).join(sanitize(name));
         if cache.is_dir() {
-            std::fs::remove_dir_all(&cache).with_context(|| format!("deleting {}", cache.display()))?;
+            super::fetch::retire(&cache)?;
         }
         let data = self.home.join("data").join(sanitize(id));
         if keep_data && data.is_dir() {
@@ -299,13 +347,40 @@ impl Manager {
         if plugin.options.is_empty() {
             return Ok(vec![format!("{id} has no settings")]);
         }
-        let (options, secrets) = ask_options(&plugin, &settings, &self.home, preset, ask);
-        self.edit(|s| {
+        let (options, secrets) = ask_options(&plugin, &settings, &self.home, preset, ask)?;
+        self.edit_pair([(id.to_string(), secrets)], |s| {
             save_options(s, id, options);
             Ok(())
         })?;
-        write_secrets(&self.home, id, secrets)?;
         Ok(vec![format!("saved the settings of {id}")])
+    }
+
+    fn validate(&self, path: &str, strict: bool) -> Result<Vec<String>> {
+        let path = super::expand_home(path);
+        let root = if path.file_name().is_some_and(|s| s == "plugin.json") {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            if parent.file_name().is_some_and(|s| s.to_string_lossy().ends_with("-plugin")) {
+                parent.parent().unwrap_or(parent)
+            } else { parent }
+        } else { &path };
+        let tmp = tempfile::tempdir()?;
+        let mut loaded = Loaded::default();
+        let settings = Settings::default();
+        let context = Context { settings: &settings, home: tmp.path(), personal: None, fetch: false, secrets: Map::new() };
+        for root in super::inline_roots(root, tmp.path())? {
+            loaded.add(None, &root, None, &context).map_err(anyhow::Error::msg)?;
+        }
+        let mut lines = Vec::new();
+        for plugin in loaded.plugins.list {
+            if plugin.outcome.as_ref().is_ok_and(Vec::is_empty) && plugin.ignored.is_empty()
+                && plugin.root.as_ref().is_none_or(|p| super::read_manifest(p).ok().flatten().is_none()) {
+                bail!("{} has neither manifest nor components", plugin.id);
+            }
+            lines.push(describe("validated", &plugin));
+        }
+        if strict && !loaded.warnings.is_empty() { bail!("{}", loaded.warnings.join("\n")); }
+        lines.extend(loaded.warnings);
+        Ok(lines)
     }
 
     pub fn update(&self) -> Result<Vec<String>> {
@@ -322,8 +397,8 @@ impl Manager {
         let source = parse_source(spec)?;
         let settings = self.settings()?;
         // Fetched under a name of its own first: the catalog names it.
-        let staging = format!(".adding-{}", std::process::id());
-        let catalog = Catalog::read(&staging, "the marketplace", &source, &self.home).map_err(anyhow::Error::msg)?;
+        let staging = format!(".adding-{}", crate::util::random_token());
+        let catalog = Catalog::read(&staging, "the marketplace", &source, &self.home, true).map_err(anyhow::Error::msg)?;
         let staged = self.home.join("marketplaces").join(&staging);
         let name = read_json(&catalog.file).ok().and_then(|c| c["name"].as_str().map(String::from)).unwrap_or_default();
         let result = (|| {
@@ -340,8 +415,7 @@ impl Manager {
             }
             if catalog.checkout.is_some() {
                 let target = self.home.join("marketplaces").join(&name);
-                let _ = std::fs::remove_dir_all(&target);
-                std::fs::rename(&staged, &target).with_context(|| format!("moving it to {}", target.display()))?;
+                super::fetch::publish(&staged, &target).with_context(|| format!("publishing {}", target.display()))?;
             }
             let mut entry = json!({"source": source_json(&source)});
             if auto_update {
@@ -370,7 +444,7 @@ impl Manager {
         }
         let suffix = format!("@{name}");
         let installed: Vec<String> = settings.enabled_plugins.keys().filter(|id| id.ends_with(&suffix)).cloned().collect();
-        self.edit(|s| {
+        self.edit_pair(installed.iter().map(|id| (id.clone(), Map::new())), |s| {
             settings::object(s, "extraKnownMarketplaces").remove(name);
             let enabled = settings::object(s, "enabledPlugins");
             for id in &installed {
@@ -381,11 +455,15 @@ impl Manager {
             }
             Ok(())
         })?;
-        for id in &installed {
-            write_secrets(&self.home, id, Map::new())?;
-        }
-        for dir in [self.home.join("marketplaces").join(name), self.home.join("cache").join(name)] {
-            let _ = std::fs::remove_dir_all(dir);
+        super::fetch::retire(&self.home.join("marketplaces").join(name))?;
+        let cache = self.home.join("cache").join(name);
+        if cache.is_dir() {
+            for entry in std::fs::read_dir(cache)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+                    super::fetch::retire(&entry.path())?;
+                }
+            }
         }
         let mut lines = vec![format!("removed marketplace {name}")];
         if !installed.is_empty() {
@@ -418,7 +496,7 @@ impl Manager {
     /// Fetches what the settings enable but the cache does not hold.
     pub fn installed_json(&self) -> Result<Vec<Value>> {
         let settings = self.settings()?;
-        let secrets = read_secrets(&self.home);
+        let secrets = read_secrets(&self.home)?;
         let mut out = Vec::new();
         for (id, enabled) in &settings.enabled_plugins {
             let plugin = match self.locate(id, &settings) {
@@ -435,7 +513,7 @@ impl Manager {
     pub fn details_json(&self, id: &str) -> Result<Value> {
         let settings = self.settings()?;
         let plugin = self.locate(id, &settings)?;
-        let secrets = read_secrets(&self.home);
+        let secrets = read_secrets(&self.home)?;
         let enabled = settings.enabled_plugins.get(id).copied().unwrap_or(false);
         Ok(plugin_json(&plugin, enabled, &settings, &secrets))
     }
@@ -485,7 +563,7 @@ impl Manager {
     /// marketplace's own.
     pub fn available_for(&self, name: &str) -> Result<Value> {
         let settings = self.settings()?;
-        let context = self.context(&settings);
+        let context = self.context(&settings)?;
         match Catalog::open(name, &context) {
             Err(e) => Ok(json!({"name": name, "error": format!("{e:#}"), "plugins": []})),
             Ok(catalog) => {
@@ -530,7 +608,11 @@ fn plugin_json(plugin: &Plugin, enabled: bool, settings: &Settings, secrets: &Ma
                 "description": o.description,
                 "kind": o.kind,
                 "sensitive": o.sensitive,
-                "default": o.default,
+                "default": if o.sensitive { None } else { o.default.as_ref() },
+                "multiple": o.multiple,
+                "options": o.options,
+                "min": o.min,
+                "max": o.max,
                 "configured": stored.is_some_and(|v| !v.is_null()),
             });
             if !o.sensitive
@@ -592,26 +674,24 @@ fn parse_source(spec: &str) -> Result<MarketplaceSource> {
         Some((repo, git_ref)) if !git_ref.is_empty() => (repo, Some(git_ref.to_string())),
         _ => (spec, None),
     };
+    if spec.starts_with("https://") && reqwest::Url::parse(spec).is_ok_and(|url| url.path().ends_with(".json")) {
+        return Ok(MarketplaceSource::Url { url: spec.into() });
+    }
     let url_like = ["https://", "http://", "ssh://", "git://", "file://", "git@"].iter().any(|p| repo.starts_with(p));
     if url_like || repo.ends_with(".git") {
-        return Ok(MarketplaceSource::Git { url: repo.to_string(), git_ref, path: None });
+        return Ok(MarketplaceSource::Git { url: repo.to_string(), git_ref, path: None, sparse: vec![] });
     }
     let shorthand = repo.split('/').count() == 2
         && repo.split('/').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
     if shorthand {
-        return Ok(MarketplaceSource::Github { repo: repo.to_string(), git_ref, path: None });
+        return Ok(MarketplaceSource::Github { repo: repo.to_string(), git_ref, path: None, sparse: vec![] });
     }
     bail!("`{spec}` is no directory, marketplace.json, git URL or GitHub owner/repo")
 }
 
 /// A source as the settings hold it.
 fn source_json(source: &MarketplaceSource) -> Value {
-    let mut value = match source {
-        MarketplaceSource::Github { repo, git_ref, path } => json!({"source": "github", "repo": repo, "ref": git_ref, "path": path}),
-        MarketplaceSource::Git { url, git_ref, path } => json!({"source": "git", "url": url, "ref": git_ref, "path": path}),
-        MarketplaceSource::Directory { path } => json!({"source": "directory", "path": path}),
-        MarketplaceSource::File { path } => json!({"source": "file", "path": path}),
-    };
+    let mut value = json!(source);
     if let Value::Object(map) = &mut value {
         map.retain(|_, v| !v.is_null());
     }
@@ -623,6 +703,9 @@ fn describe_source(source: &MarketplaceSource) -> String {
     match source {
         MarketplaceSource::Github { repo, git_ref, .. } => format!("github {repo}{}", at(git_ref)),
         MarketplaceSource::Git { url, git_ref, .. } => format!("git {url}{}", at(git_ref)),
+        MarketplaceSource::Url { url } => format!("url {url}"),
+        MarketplaceSource::Settings { .. } => "inline settings".into(),
+        MarketplaceSource::Npm { package, .. } => format!("npm {package}"),
         MarketplaceSource::Directory { path } => format!("directory {path}"),
         MarketplaceSource::File { path } => format!("file {path}"),
     }
@@ -637,9 +720,9 @@ pub type Preset<'a> = (&'a Map<String, Value>, &'a Map<String, Value>);
 /// default); returns the answers for the settings file and the sensitive
 /// ones, each as they all are now. An answer the preset holds is taken as
 /// it is, without asking.
-fn ask_options(plugin: &Plugin, settings: &Settings, home: &Path, preset: Preset<'_>, ask: &mut dyn Ask) -> (Map<String, Value>, Map<String, Value>) {
+fn ask_options(plugin: &Plugin, settings: &Settings, home: &Path, preset: Preset<'_>, ask: &mut dyn Ask) -> Result<(Map<String, Value>, Map<String, Value>)> {
     let mut options = settings.plugin_configs.get(&plugin.id).map(|c| c.options.clone()).unwrap_or_default();
-    let mut secrets = read_secrets(home).get(&plugin.id).and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut secrets = read_secrets(home)?.get(&plugin.id).and_then(Value::as_object).cloned().unwrap_or_default();
     if !plugin.options.is_empty() {
         eprintln!("{} asks for {} setting{}:", plugin.id, plugin.options.len(), if plugin.options.len() == 1 { "" } else { "s" });
     }
@@ -649,6 +732,7 @@ fn ask_options(plugin: &Plugin, settings: &Settings, home: &Path, preset: Preset
         let given = if option.sensitive { preset.1 } else { preset.0 };
         let Some(answer) = given.get(&option.key).filter(|value| !value.is_null()) else { continue };
         let store = if option.sensitive { &mut secrets } else { &mut options };
+        option.validate(answer).map_err(anyhow::Error::msg)?;
         let mut value = answer.clone();
         // A browser cannot expand `~`, and the desktop app sends an absolute
         // path already, so a path answer is expanded here and stored as it
@@ -673,7 +757,7 @@ fn ask_options(plugin: &Plugin, settings: &Settings, home: &Path, preset: Preset
             store.insert(option.key.clone(), value);
         }
     }
-    (options, secrets)
+    Ok((options, secrets))
 }
 
 /// Asks for one setting: `Some(None)` keeps what it is, `None` if nobody
@@ -683,6 +767,10 @@ fn ask_option(option: &OptionSpec, current: Option<&Value>, ask: &mut dyn Ask) -
     if let Some(description) = &option.description {
         eprintln!("  {description}");
     }
+    if let Some(choices) = &option.options { eprintln!("  choices: {}", choices.join(", ")); }
+    if let Some(min) = option.min { eprintln!("  minimum: {min}"); }
+    if let Some(max) = option.max { eprintln!("  maximum: {max}"); }
+    if option.multiple { eprintln!("  enter a JSON array of strings"); }
     let shown = match current {
         Some(_) if option.sensitive => " [set; Enter keeps it]".to_string(),
         Some(value) => format!(" [{}; Enter keeps it]", super::option_text(value)),
@@ -695,7 +783,8 @@ fn ask_option(option: &OptionSpec, current: Option<&Value>, ask: &mut dyn Ask) -
             return Some(None);
         }
         let value = match option.kind.as_str() {
-            "number" => answer.parse::<f64>().ok().map(|n| match n.fract() == 0.0 && n.abs() < 1e15 {
+            "string" if option.multiple => serde_json::from_str(answer).ok(),
+            "number" => answer.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| match n.fract() == 0.0 && n.abs() < 1e15 {
                 true => json!(n as i64),
                 false => json!(n),
             }),
@@ -707,7 +796,7 @@ fn ask_option(option: &OptionSpec, current: Option<&Value>, ask: &mut dyn Ask) -
             "directory" | "file" => Some(json!(super::expand_home(answer).display().to_string())),
             _ => Some(json!(answer)),
         };
-        match value {
+        match value.filter(|value| option.validate(value).is_ok()) {
             Some(value) => return Some(Some(value)),
             None => eprintln!("  that is not a {}", option.kind),
         }
@@ -726,23 +815,6 @@ fn save_options(settings: &mut Map<String, Value>, id: &str, options: Map<String
     if configs.is_empty() {
         settings.remove("pluginConfigs");
     }
-}
-
-/// Sets plugin `id`'s sensitive answers; none removes them.
-fn write_secrets(home: &Path, id: &str, answers: Map<String, Value>) -> Result<()> {
-    let mut secrets = read_secrets(home);
-    if answers.is_empty() && !secrets.contains_key(id) {
-        return Ok(());
-    }
-    if answers.is_empty() {
-        secrets.remove(id);
-    } else {
-        secrets.insert(id.to_string(), Value::Object(answers));
-    }
-    let file: PathBuf = secrets_file(home);
-    std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
-    let text = serde_json::to_string_pretty(&Value::Object(secrets))? + "\n";
-    settings::write_private(&file, &text).with_context(|| format!("writing {}", file.display()))
 }
 
 #[cfg(test)]
@@ -794,7 +866,7 @@ mod tests {
         let lines = run(&m, &format!("marketplace add {url}"), none).unwrap();
         assert_eq!(lines[0], "added marketplace team with 1 plugins");
         assert!(home.join("marketplaces/team/current").is_file());
-        assert!(std::fs::read_dir(home.join("marketplaces")).unwrap().count() == 1, "no staging copy left");
+        assert!(std::fs::read_dir(home.join("marketplaces")).unwrap().filter(|e| !e.as_ref().unwrap().file_name().to_string_lossy().starts_with('.')).count() == 1, "no staging copy left");
         assert!(run(&m, &format!("marketplace add {url}"), none).is_ok(), "adding it again is fine");
         assert!(run(&m, "marketplace list", none).unwrap()[0].starts_with("team  git file://"));
 
@@ -808,7 +880,7 @@ mod tests {
         assert!(settings.enabled_plugins["fmt@team"]);
         assert_eq!(settings.plugin_configs["fmt@team"].options["width"], 100);
         assert!(!std::fs::read_to_string(&file).unwrap().contains("s3cret"), "secrets stay out of the settings");
-        assert_eq!(read_secrets(&home)["fmt@team"]["token"], "s3cret");
+        assert_eq!(read_secrets(&home).unwrap()["fmt@team"]["token"], "s3cret");
 
         // Loaded, the command gets the answers.
         let loaded = super::super::load_from(&settings, &[], &home, None);
@@ -830,8 +902,9 @@ mod tests {
         let settings = Settings::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert!(settings.enabled_plugins.is_empty() && settings.extra_known_marketplaces.is_empty());
         assert!(settings.plugin_configs.is_empty());
-        assert!(read_secrets(&home).is_empty());
-        assert!(!home.join("marketplaces/team").exists());
+        assert!(read_secrets(&home).unwrap().is_empty());
+        assert!(!home.join("marketplaces/team/current").exists());
+        assert!(plugin.root.as_ref().unwrap().is_dir(), "a running session still holds the files");
     }
 
     #[test]
@@ -868,7 +941,7 @@ mod tests {
         let settings = Settings::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(settings.plugin_configs["fmt@team"].options["width"], 120);
         assert!(!settings.plugin_configs["fmt@team"].options.contains_key("style"));
-        assert_eq!(read_secrets(&home)["fmt@team"]["token"], "s3cret");
+        assert_eq!(read_secrets(&home).unwrap()["fmt@team"]["token"], "s3cret");
 
         // The detail says what it adds and whether each setting is answered;
         // a sensitive answer's value never leaves.
@@ -907,6 +980,33 @@ mod tests {
     }
 
     #[test]
+    fn broken_secrets_and_bad_values_do_not_change_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let file = tmp.path().join("settings.json");
+        let market = tmp.path().join("market");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(market.join("p/.claude-plugin")).unwrap();
+        std::fs::write(market.join("p/.claude-plugin/plugin.json"), r#"{"name":"p","userConfig":{
+            "n":{"type":"number","min":1,"max":4},
+            "many":{"type":"string","multiple":true},
+            "color":{"type":"string","options":["a","b"],"default":"a"}
+        }}"#).unwrap();
+        std::fs::write(&file, json!({"extraKnownMarketplaces":{"m":{"source":{"source":"directory","path":market}}}}).to_string()).unwrap();
+        std::fs::create_dir_all(market.join(".claude-plugin")).unwrap();
+        std::fs::write(market.join(".claude-plugin/marketplace.json"), r#"{"plugins":[{"name":"p","source":"p"}]}"#).unwrap();
+        let manager = Manager::for_tests(home.clone(), None, file.clone());
+        let before = std::fs::read(&file).unwrap();
+        for bad in [json!({"n":5}), json!({"n":"NaN"}), json!({"many":[false]}), json!({"color":"x"})] {
+            assert!(manager.install("p@m", (bad.as_object().unwrap(), &Map::new()), &mut NoAsk).is_err());
+        }
+        std::fs::write(secrets_file(&home), "{broken").unwrap();
+        assert!(manager.install("p@m", (&Map::new(), &Map::new()), &mut NoAsk).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(secrets_file(&home)).unwrap(), "{broken");
+    }
+
+    #[test]
     fn missing_settings_are_reported() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("p");
@@ -929,6 +1029,7 @@ mod tests {
         let path = dir.path().display().to_string();
         assert_eq!(parse_source(&path).unwrap(), MarketplaceSource::Directory { path: path.clone() });
         let github = |repo: &str, git_ref: Option<&str>| MarketplaceSource::Github {
+            sparse: vec![],
             repo: repo.into(),
             git_ref: git_ref.map(String::from),
             path: None,
@@ -936,7 +1037,7 @@ mod tests {
         assert_eq!(parse_source("org/plugins").unwrap(), github("org/plugins", None));
         assert_eq!(parse_source("org/plugins#v2").unwrap(), github("org/plugins", Some("v2")));
         let git = parse_source("https://git.example.com/x/y.git#main").unwrap();
-        assert_eq!(git, MarketplaceSource::Git { url: "https://git.example.com/x/y.git".into(), git_ref: Some("main".into()), path: None });
+        assert_eq!(git, MarketplaceSource::Git { url: "https://git.example.com/x/y.git".into(), git_ref: Some("main".into()), path: None, sparse: vec![] });
         assert!(parse_source("not a source").is_err());
         assert_eq!(source_json(&github("o/r", None)), json!({"source": "github", "repo": "o/r"}));
         assert!(split_id("a@b").is_ok() && split_id("ab").is_err() && split_id("@b").is_err());
