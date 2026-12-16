@@ -70,6 +70,14 @@ impl Permission {
     }
 }
 
+/// A subagent can be asked to work in a git worktree of its own: `agent`'s
+/// `isolation` input, or an agent definition's `isolation` frontmatter.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    #[serde(rename = "worktree")]
+    Worktree,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentDef {
     pub name: String,
@@ -88,6 +96,9 @@ pub struct AgentDef {
     /// `autoCompactWindow`: its conversation is compacted as if the model's
     /// context window were at most this many tokens.
     pub compact_window: Option<u64>,
+    /// `isolation: worktree`: run in a git worktree of its own unless the
+    /// call says otherwise.
+    pub isolation: Option<Isolation>,
     /// Where the definition came from; `None` for built-ins.
     pub path: Option<PathBuf>,
 }
@@ -132,6 +143,7 @@ pub fn explore() -> AgentDef {
         model: None,
         effort: None,
         compact_window: None,
+        isolation: None,
         path: None,
     }
 }
@@ -159,6 +171,7 @@ pub fn general_purpose() -> AgentDef {
         model: None,
         effort: None,
         compact_window: None,
+        isolation: None,
         path: None,
     }
 }
@@ -284,12 +297,17 @@ fn parse_def(text: &str, file: &Path, default: Permission) -> Result<AgentDef, S
         Some(n) => Some(n.trim().parse::<u64>().ok().filter(|&n| n > 0).ok_or(format!("`autoCompactWindow` is a number of tokens, not `{n}`"))?),
         None => None,
     };
+    let isolation = match fields.get("isolation").map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("none") => None,
+        Some("worktree") => Some(Isolation::Worktree),
+        Some(other) => return Err(format!("unknown isolation `{other}` (use `worktree`)")),
+    };
     let prompt = body.trim().to_string();
     if prompt.is_empty() {
         return Err("empty system prompt".into());
     }
     let path = std::path::absolute(file).ok();
-    Ok(AgentDef { name, description, prompt, permission, tools, disallowed, model, effort, compact_window, path })
+    Ok(AgentDef { name, description, prompt, permission, tools, disallowed, model, effort, compact_window, isolation, path })
 }
 
 /// Runs `context: fork` skills for the `skill` tool and the frontends,
@@ -377,9 +395,9 @@ impl AgentTool {
              guess what it will find. Every subagent gets an `agent_id`: `message_agent` continues \
              it with its context intact, `stop_agent` stops it. The report comes to you, not the \
              user; relay what matters. `effort` (low to max) sets how hard it thinks: lower for \
-             simple searches, higher for hard problems. With `isolation: \"worktree\"` a subagent that \
-             changes files works in a git worktree of its own, from the last commit; its report says where \
-             its changes are, for you to review and merge.\n\nAvailable agents:",
+             simple searches, higher for hard problems. With `isolation: \"worktree\"` (an agent definition's \
+             default too) a subagent that changes files works in a git worktree of its own, from the \
+             configured base commit; its report says where its changes are, for you to review and merge.\n\nAvailable agents:",
         );
         let mut tool = Self { defs, base, client, reporter, description: String::new() };
         for d in tool.defs.iter() {
@@ -481,12 +499,6 @@ struct Input {
     isolation: Option<Isolation>,
 }
 
-#[derive(Deserialize, PartialEq)]
-enum Isolation {
-    #[serde(rename = "worktree")]
-    Worktree,
-}
-
 #[async_trait]
 impl Tool for AgentTool {
     fn access(&self, _input: &Value) -> crate::tools::scheduling::Access {
@@ -525,7 +537,7 @@ impl Tool for AgentTool {
                 "isolation": {
                     "type": "string",
                     "enum": ["worktree"],
-                    "description": "worktree: work in a git worktree of its own, on its own branch from HEAD, so its changes do not touch yours or other subagents'. It sees committed files only, not uncommitted changes."
+                    "description": "worktree: work in a git worktree of its own, on its own branch from the configured base commit (HEAD by default), so its changes stay out of your checkout and other subagents'. It sees committed files only, not uncommitted changes."
                 }
             },
             "required": ["agent_type", "description", "prompt"],
@@ -551,7 +563,16 @@ impl Tool for AgentTool {
             Ok(effort) => effort,
             Err(e) => return ToolOutput::error(format!("{e:#}")),
         };
-        let worktree = match input.isolation {
+        let def = if input.agent_type == FORK {
+            None
+        } else {
+            let Some(def) = self.defs.iter().find(|d| d.name == input.agent_type) else {
+                return ToolOutput::error(format!("Unknown agent type: {}", input.agent_type));
+            };
+            Some(def)
+        };
+        let isolation = input.isolation.or_else(|| def.and_then(|d| d.isolation));
+        let worktree = match isolation {
             Some(Isolation::Worktree) => {
                 let name = crate::session::new_id();
                 // Read here: the blocking thread has no working directory of the task's.
@@ -567,9 +588,7 @@ impl Tool for AgentTool {
         if input.agent_type == FORK {
             return self.launch_fork(&input.description, input.prompt, input.run_in_background, effort, worktree).await;
         }
-        let Some(def) = self.defs.iter().find(|d| d.name == input.agent_type) else {
-            return ToolOutput::error(format!("Unknown agent type: {}", input.agent_type));
-        };
+        let def = def.expect("a non-fork agent was found above");
         let def = AgentDef { effort: effort.or(def.effort), ..def.clone() };
         let tools = self.registry_for(&def);
         self.launch(&def, tools, &input.description, input.prompt, input.run_in_background, worktree).await
@@ -987,7 +1006,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("fixer.md"),
-            "---\nname: fixer\ndescription: Fixes things\npermission: write\ntools:\n  - bash\n  - write\neffort: low\nautoCompactWindow: 80000\n---\nFix it.\n",
+            "---\nname: fixer\ndescription: Fixes things\npermission: write\ntools:\n  - bash\n  - write\neffort: low\nautoCompactWindow: 80000\nisolation: worktree\n---\nFix it.\n",
         )
         .unwrap();
         std::fs::write(dir.path().join("explore.md"), "---\ndescription: custom explore\n---\nMine.\n").unwrap();
@@ -1013,6 +1032,7 @@ mod tests {
         assert!(reviewer.allows("mcp__gh__list_issues") && !reviewer.allows("bash"));
         assert_eq!(reviewer.model.as_deref(), Some("claude-sonnet-5"));
         assert_eq!(by_name["fixer"].permission, Permission::Write);
+        assert_eq!(by_name["fixer"].isolation, Some(Isolation::Worktree));
         assert_eq!(by_name["fixer"].tools.as_deref(), Some(&["bash".to_string(), "write".into()][..]));
         assert_eq!((by_name["fixer"].effort, by_name["fixer"].compact_window), (Some(Effort::Low), Some(80_000)));
         assert_eq!((reviewer.effort, reviewer.compact_window), (None, None));
@@ -1134,6 +1154,40 @@ mod tests {
         let branch = snaps[0]["worktree"]["branch"].as_str().unwrap_or_default();
         assert!(branch.starts_with("harness/"), "its branch: {branch}");
         std::process::Command::new("git").arg("-C").arg(repo.path()).args(["worktree", "remove", "--force", dir]).output().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_subagent_of_a_worktree_conversation_inherits_that_worktree() {
+        use crate::agent::mock::gateway;
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "start"]);
+        let tree = worktree::Worktree::create(repo.path(), &format!("inherit-{}", std::process::id())).unwrap();
+        let dir = tree.dir.clone();
+        let (client, mut requests) = gateway(move |n| match n {
+            0 => (vec![json!({"type": "tool_use", "id": "a1", "name": "agent", "input": {
+                "agent_type": "general-purpose", "description": "make it", "prompt": "Make child.txt"}})], "tool_use", 10),
+            1 => (vec![json!({"type": "tool_use", "id": "w1", "name": "write", "input": {"path": "child.txt", "content": "x"}})], "tool_use", 10),
+            2 => (vec![json!({"type": "text", "text": "made it"})], "end_turn", 10),
+            _ => (vec![json!({"type": "text", "text": "ok"})], "end_turn", 10),
+        })
+        .await;
+        let mut registry = ToolRegistry::with_defaults(FileTracker::default());
+        let tool = AgentTool::new(Arc::new(vec![general_purpose()]), registry.clone(), client.clone(), Arc::new(|_: &Value| {}));
+        registry.register(tool);
+        let mut parent = Agent::new(client, registry, "sys");
+        let mut notices = crate::agent::tests::Notices::default();
+        let turn = Box::pin(parent.run_turn(vec![json!({"type": "text", "text": "go"})], &mut notices));
+        worktree::scope(&tree, turn).await.unwrap();
+        let _ = requests.recv().await;
+        let _ = requests.recv().await;
+        let _ = requests.recv().await;
+        let _ = requests.recv().await;
+        assert_eq!(std::fs::read_to_string(dir.join("child.txt")).unwrap(), "x");
+        assert!(!repo.path().join("child.txt").exists(), "the main checkout is untouched");
+        std::process::Command::new("git").arg("-C").arg(repo.path()).args(["worktree", "remove", "--force", &dir.display().to_string()]).output().unwrap();
+        let _ = std::process::Command::new("git").arg("-C").arg(repo.path()).args(["branch", "-D", &tree.branch]).output();
     }
 
     #[tokio::test]

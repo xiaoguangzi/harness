@@ -70,7 +70,7 @@ impl Events {
     pub fn init(&self, agent: &Agent, session_id: Option<&str>) {
         if self.stream {
             let tools: Vec<&str> = agent.tools().names().collect();
-            let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+            let cwd = crate::tools::workdir::get().display().to_string();
             print(&json!({"type": "init", "session_id": session_id, "model": agent.model(), "cwd": cwd, "tools": tools}));
         }
     }

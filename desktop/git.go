@@ -16,6 +16,9 @@ type gitBranch struct {
 	Name     string
 	Current  bool
 	Upstream string
+	// Where the branch is checked out in a linked worktree, if it is;
+	// git refuses to check out the same branch in two worktrees.
+	Worktree string
 }
 
 // gitState is what the workspace's checkout says: the branch checked out,
@@ -108,6 +111,24 @@ func listGitBranches(dir string) ([]gitBranch, error) {
 		}
 		return branches[i].Name < branches[j].Name
 	})
+	if out, err := runGit(dir, 10*time.Second, "worktree", "list", "--porcelain"); err == nil {
+		paths := map[string]string{}
+		path := ""
+		for _, line := range strings.Split(out, "\n") {
+			switch {
+			case strings.HasPrefix(line, "worktree "):
+				path = strings.TrimPrefix(line, "worktree ")
+			case strings.HasPrefix(line, "branch refs/heads/"):
+				paths[strings.TrimPrefix(line, "branch refs/heads/")] = path
+			}
+		}
+		for i := range branches {
+			if branches[i].Current {
+				continue
+			}
+			branches[i].Worktree = paths[branches[i].Name]
+		}
+	}
 	return branches, nil
 }
 
@@ -152,8 +173,21 @@ func (a *app) openBranchPicker() {
 					}
 					detail += "跟踪 " + b.Upstream
 				}
+				worktree := b.Worktree
+				if worktree != "" {
+					if detail != "" {
+						detail += " · "
+					}
+					detail += "已在 worktree " + truncate(worktree, 48) + " 中检出"
+				}
 				branch := b.Name
-				rows = append(rows, dialogRow{Label: b.Name, Detail: detail, Click: func() { a.checkoutBranch(branch) }})
+				rows = append(rows, dialogRow{Label: b.Name, Detail: detail, Click: func() {
+					if worktree != "" {
+						a.toast("这个分支已在 worktree " + worktree + " 中检出，请到那里查看、合并或删除")
+						return
+					}
+					a.checkoutBranch(branch)
+				}})
 			}
 		}
 		a.post(func() {

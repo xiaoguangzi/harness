@@ -14,19 +14,20 @@ import (
 
 // TaskSummary is what the harness web API says about a task.
 type TaskSummary struct {
-	ID             int64  `json:"id"`
-	Title          string `json:"title"`
-	Agent          string `json:"agent"`
-	Model          string `json:"model"`
-	Effort         string `json:"effort"`
-	SubagentModel  string `json:"subagent_model"`
-	Status         string `json:"status"`
-	Turns          int    `json:"turns"`
-	Created        int64  `json:"created"`
-	Active         bool   `json:"active"`
-	PendingTasks   int    `json:"pending_tasks"`
-	PermissionMode string `json:"permission_mode"`
-	SessionID      string `json:"session_id"`
+	ID             int64             `json:"id"`
+	Title          string            `json:"title"`
+	Agent          string            `json:"agent"`
+	Model          string            `json:"model"`
+	Effort         string            `json:"effort"`
+	SubagentModel  string            `json:"subagent_model"`
+	Status         string            `json:"status"`
+	Turns          int               `json:"turns"`
+	Created        int64             `json:"created"`
+	Active         bool              `json:"active"`
+	PendingTasks   int               `json:"pending_tasks"`
+	PermissionMode string            `json:"permission_mode"`
+	SessionID      string            `json:"session_id"`
+	Worktree       *SubagentWorktree `json:"worktree"`
 }
 
 // SessionSummary is a saved conversation the harness can resume, listed the
@@ -141,6 +142,7 @@ type SubagentSnapshot struct {
 type SubagentWorktree struct {
 	Branch string `json:"branch"`
 	Dir    string `json:"dir"`
+	Exists bool   `json:"exists"`
 }
 
 // Checkpoint is a prompt a conversation can be rewound back to.
@@ -274,7 +276,7 @@ func (c *client) deleteSession(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/api/sessions/"+url.PathEscape(id), nil, nil)
 }
 
-func (c *client) createTask(ctx context.Context, prompt, model, effort, subagentModel string, images []apiImage) (*TaskSummary, error) {
+func (c *client) createTask(ctx context.Context, prompt, model, effort, subagentModel string, images []apiImage, worktree bool) (*TaskSummary, error) {
 	var out TaskSummary
 	body := map[string]any{"prompt": prompt}
 	if model != "" {
@@ -288,6 +290,9 @@ func (c *client) createTask(ctx context.Context, prompt, model, effort, subagent
 	}
 	if len(images) > 0 {
 		body["images"] = images
+	}
+	if worktree {
+		body["worktree"] = true
 	}
 	if err := c.do(ctx, http.MethodPost, "/api/tasks", body, &out); err != nil {
 		return nil, err

@@ -493,6 +493,9 @@ func (a *app) taskRow(t TaskSummary) {
 				ui.Show(func() bool { return t.Agent != "" }, func() {
 					ui.Text(t.Agent).Style(tinyStyle, s.SingleLine(true))
 				})
+				ui.Show(func() bool { return t.Worktree != nil && t.Worktree.Exists }, func() {
+					ui.Text("worktree").Style(tinyStyle, s.SingleLine(true))
+				})
 			})
 		})
 	})

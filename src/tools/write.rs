@@ -71,6 +71,9 @@ impl Tool for WriteTool {
         };
         input.path = super::workdir::resolve(&input.path);
         let path = Path::new(&input.path);
+        if let Err(e) = crate::subagent::worktree::check_write(path) {
+            return ToolOutput::error(e);
+        }
         if path.is_dir() {
             return ToolOutput::error(format!("{} is a directory", input.path));
         }

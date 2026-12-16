@@ -149,6 +149,37 @@ func TestCheckoutGitBranch(t *testing.T) {
 	}
 }
 
+// TestListGitBranchesMarksWorktrees checks that a branch checked out in a
+// linked worktree names that worktree instead of looking switchable.
+func TestListGitBranchesMarksWorktrees(t *testing.T) {
+	dir := gitRepo(t)
+	worktree := filepath.Join(t.TempDir(), "feature-tree")
+	git := func(args ...string) {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("worktree", "add", "-q", "-b", "feature", worktree)
+	want, err := filepath.EvalSymlinks(worktree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branches, err := listGitBranches(dir)
+	if err != nil {
+		t.Fatalf("listGitBranches: %v", err)
+	}
+	for _, b := range branches {
+		if b.Name == "feature" && b.Worktree != want {
+			t.Errorf("feature worktree = %q, want %q", b.Worktree, want)
+		}
+		if b.Name == "main" && b.Worktree != "" {
+			t.Errorf("the current branch has a worktree: %+v", b)
+		}
+	}
+}
+
 // TestGitStateLabel checks the chip's text per checkout: branch, dirty
 // marker, and the detached commit.
 func TestGitStateLabel(t *testing.T) {

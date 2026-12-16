@@ -70,6 +70,7 @@ type subagentState struct {
 	// and directory, "" for one working in the conversation's checkout.
 	WorktreeBranch string
 	WorktreeDir    string
+	WorktreeExists bool
 }
 
 // chatItem is one row of the transcript. Its text, result and state are
@@ -137,34 +138,35 @@ type app struct {
 	be   *backend
 	win  *mygo.Window
 
-	tasks        *ui.Signal[[]TaskSummary]
-	sessions     *ui.Signal[[]SessionSummary]
-	selected     *ui.Signal[int64]
-	status       *ui.Signal[statusInfo]
-	items        *ui.Signal[[]*chatItem]
-	transcript   *ui.Memo[[]*chatItem]
-	changes      *ui.Memo[[]*chatItem]
-	review       *ui.Signal[*chatItem]
-	gallery      *ui.Signal[*imageGallery]
-	snippet      *ui.Signal[*codeSnippet]
-	draft        *ui.Signal[string]
-	draftEditor  *ui.Signal[uint64] // remounts the editor (including undo history) between drafts
-	busy         *ui.Signal[bool]
-	sendError    *ui.Signal[string]
-	opening      *ui.Signal[bool]
-	loadingChat  *ui.Signal[bool]
-	phase        *ui.Signal[string]
-	banner       *ui.Signal[string]
-	configErr    *ui.Signal[string]
-	configPath   *ui.Signal[string]
-	workspace    *ui.Signal[string]
-	git          *ui.Signal[gitState] // the workspace's checkout, for the sidebar's branch chip
-	query        *ui.Signal[string]   // the sidebar's search
-	sidebarOpen  *ui.Signal[bool]     // whether the sidebar shows
-	sidebarWidth *ui.Signal[float32]  // the split's first pane
-	models       *ui.Signal[[]string] // models the server offers
-	modelChoice  *ui.Signal[string]   // the model the composer picks
-	modeChoice   *ui.Signal[string]   // the permission mode the composer picks
+	tasks          *ui.Signal[[]TaskSummary]
+	sessions       *ui.Signal[[]SessionSummary]
+	selected       *ui.Signal[int64]
+	status         *ui.Signal[statusInfo]
+	items          *ui.Signal[[]*chatItem]
+	transcript     *ui.Memo[[]*chatItem]
+	changes        *ui.Memo[[]*chatItem]
+	review         *ui.Signal[*chatItem]
+	gallery        *ui.Signal[*imageGallery]
+	snippet        *ui.Signal[*codeSnippet]
+	draft          *ui.Signal[string]
+	draftEditor    *ui.Signal[uint64] // remounts the editor (including undo history) between drafts
+	busy           *ui.Signal[bool]
+	sendError      *ui.Signal[string]
+	opening        *ui.Signal[bool]
+	loadingChat    *ui.Signal[bool]
+	phase          *ui.Signal[string]
+	banner         *ui.Signal[string]
+	configErr      *ui.Signal[string]
+	configPath     *ui.Signal[string]
+	workspace      *ui.Signal[string]
+	git            *ui.Signal[gitState] // the workspace's checkout, for the sidebar's branch chip
+	query          *ui.Signal[string]   // the sidebar's search
+	sidebarOpen    *ui.Signal[bool]     // whether the sidebar shows
+	sidebarWidth   *ui.Signal[float32]  // the split's first pane
+	models         *ui.Signal[[]string] // models the server offers
+	modelChoice    *ui.Signal[string]   // the model the composer picks
+	modeChoice     *ui.Signal[string]   // the permission mode the composer picks
+	worktreeChoice *ui.Signal[bool]     // run a new task in a git worktree of its own
 
 	// The composer's model menu: the effort and the subagent model,
 	// applied to the task like the CLI's `/model` picker does.
@@ -355,6 +357,7 @@ func newApp(opts backendOptions) *app {
 		models:           ui.NewSignalFunc[[]string](nil, nil),
 		modelChoice:      ui.NewSignal(""),
 		modeChoice:       ui.NewSignal(""),
+		worktreeChoice:   ui.NewSignal(false),
 		effortChoice:     ui.NewSignal(""),
 		subagentChoice:   ui.NewSignal(""),
 		modelAsk:         ui.NewSignal(false),
@@ -1402,6 +1405,7 @@ func (a *app) fillSubagent(it *chatItem, ev map[string]any) {
 	if wt, ok := ev["worktree"].(map[string]any); ok {
 		st.WorktreeBranch = asString(wt["branch"])
 		st.WorktreeDir = asString(wt["dir"])
+		st.WorktreeExists = asBool(wt["exists"])
 	}
 	it.Sub.Set(st)
 }
@@ -1422,7 +1426,7 @@ func (a *app) applySubagent(snap SubagentSnapshot) {
 		ev["last_call"] = *snap.LastCall
 	}
 	if snap.Worktree != nil {
-		ev["worktree"] = map[string]any{"branch": snap.Worktree.Branch, "dir": snap.Worktree.Dir}
+		ev["worktree"] = map[string]any{"branch": snap.Worktree.Branch, "dir": snap.Worktree.Dir, "exists": snap.Worktree.Exists}
 	}
 	it := a.subagentCard(snap.ID, snap.Label)
 	a.fillSubagent(it, ev)
@@ -1566,6 +1570,7 @@ func (a *app) sendText(text string) {
 	original := a.draft.Peek()
 	images := a.takeImages(text)
 	model, effort, subagent := a.modelChoice.Peek(), a.effortChoice.Peek(), a.subagentChoice.Peek()
+	worktree := a.worktreeChoice.Peek()
 	mode, imgSeq := a.modeChoice.Peek(), a.imgSeq
 	a.busy.Set(true)
 	a.sendError.Set("")
@@ -1575,7 +1580,7 @@ func (a *app) sendText(text string) {
 		var summary *TaskSummary
 		var err error
 		if id == 0 {
-			summary, err = cl.createTask(ctx, text, model, effort, subagent, images)
+			summary, err = cl.createTask(ctx, text, model, effort, subagent, images, worktree)
 		} else {
 			summary, err = cl.sendMessage(ctx, id, text, images)
 		}

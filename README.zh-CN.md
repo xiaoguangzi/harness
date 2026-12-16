@@ -25,6 +25,7 @@ harness "list the files"                # 一次性模式
 harness -- -v is broken: fix it         # `--` 之后的全部内容都是提示（未知选项会报错）
 harness --continue                      # 继续当前目录最近的会话（见下文）
 harness --web                           # Web UI，地址 http://localhost:8787（见下文）
+harness --worktree=feature "..."        # 在仓库的 git worktree 中工作，分支 harness/feature（见下文）
 harness --sandbox                       # 在操作系统沙箱中运行模型的命令（见下文）
 harness --chrome                        # 让模型通过扩展使用你自己的 Chrome（见下文）
 harness --permission-mode default       # 运行会改动东西的工具调用前先询问（见下文）
@@ -83,6 +84,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `model`、`subagent_model`、`effort`、`max_tokens`、`context_window`、`providers` | 模型和 [LLM 网关](#llm-网关) |
 | `advisor_model` | 主模型咨询的[顾问](#顾问advisor) |
 | `git_status` | 设为 `false` 时，会话开头不带 [git 快照](#项目说明) |
+| `worktree` | 如何创建 worktree：`root`、`base_ref`、`copy`、`symlink_directories`、`setup`（见[子代理](#子代理subagents)） |
 | `code_mode` | 设为 `false` 时没有 `code` 工具：[Code mode](#code-mode) |
 | `chrome` | 设为 `true` 时模型获得 `chrome_*` 工具：[Chrome](#chrome) |
 | `deepseek` | `deepseek_search` 和 `deepseek_fetch` 用的 `api_key`：[网页](#网页) |
@@ -94,16 +96,32 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `statusLine` | REPL 的[状态栏](#状态栏) |
 | `enabledPlugins`、`extraKnownMarketplaces`、`pluginConfigs` | [插件](#插件plugins) |
 
-所有键都可省略，未知的键会报错。项目目录中的配置一概不读（包括项目的 `.mcp.json`）：否则仓库可以把带着你 API key 的请求发到它自己的服务器、启动 MCP 命令或 hook，或放宽沙箱。项目中的 `.harness/agents`、`.harness/skills`、`.claude/` 下的同名目录及 `.agents/skills` 仍会读取，因为它们只增加提示词（技能中的 `` !`command` `` 行与模型自己的 `bash` 命令一样运行，开启沙箱时在沙箱内）。插件的 hook 和 MCP 服务器会在沙箱外运行命令，因此只能在这里启用。旧版本读取 `~/.harness/providers.json`、`mcp.json` 和 `sandbox.json`；这些文件存在时 harness 会给出警告，其内容应移到上面对应的键下（`default_model` 改名为 `model`）。
+所有键都可省略，未知的键会报错。不读取任何能执行代码或放宽沙箱的项目配置（包括项目的 `.mcp.json`）：否则仓库可以把带着你 API key 的请求发到它自己的服务器、启动 MCP 命令或 hook，或放宽沙箱。项目中的 `.harness/agents`、`.harness/skills`、`.claude/` 下的同名目录及 `.agents/skills` 仍会读取，因为它们只增加提示词（技能中的 `` !`command` `` 行与模型自己的 `bash` 命令一样运行，开启沙箱时在沙箱内）；项目的 `.worktreeinclude` 只用来选择要复制进新 worktree 的 gitignore 文件。插件的 hook 和 MCP 服务器会在沙箱外运行命令，因此只能在这里启用。旧版本读取 `~/.harness/providers.json`、`mcp.json` 和 `sandbox.json`；这些文件存在时 harness 会给出警告，其内容应移到上面对应的键下（`default_model` 改名为 `model`）。
+
+`worktree` 部分控制[子代理](#子代理subagents)和任务可以使用的 git worktree：
+
+```json
+{
+  "worktree": {
+    "root": "~/.harness/worktrees",
+    "base_ref": "head",
+    "copy": [".env", ".env.local"],
+    "symlink_directories": ["node_modules"],
+    "setup": ["npm ci"]
+  }
+}
+```
+
+`root` 默认为 `~/.harness/worktrees`；相对路径相对于 harness 启动时所在的目录。`base_ref` 为 `head`（默认）或 `default`（`origin/HEAD`，取不到时用 `HEAD`）。`copy`（以及仓库的 `.worktreeinclude`）从主检出复制 gitignore 的文件，`symlink_directories` 从主检出链接目录，`setup` 命令以 `sh -c` 在新 worktree 的根目录运行，和 hook 一样不在沙箱内。setup 失败会让 worktree 创建失败。
 
 ## Web UI
 
 `harness --web`（或 `--web=ADDR`，默认 `127.0.0.1:8787`）启动浏览器 UI 而非 REPL：
 
-- **任务 (Tasks)**：把任务派发给主代理，或直接派发给某个子代理类型（`explore`、`general-purpose` 或自定义代理），也可指定模型。任务在后台运行，可以多个并发；每个任务都是独立的会话，流式展示文本、工具调用和结果。每个子代理有一张卡片，显示它的工具调用、状态、报告和停止按钮；任务空闲时，后台子代理的报告会自动开始新的一轮。可以用后续消息继续任务、切换模型、取消任务（运行中的 `bash` 命令和前台子代理会停止，后台子代理继续运行）或删除任务（其子代理也会停止）。`@路径` 提及、`/<skill> args`、`/init` 和 `/compact` 与 REPL 中一致。
+- **任务 (Tasks)**：把任务派发给主代理，或直接派发给某个子代理类型（`explore`、`general-purpose` 或自定义代理），也可指定模型，或让任务在独立的 git worktree 中运行（新任务表单中的 **worktree** 复选框；它的子代理继承同一个 worktree）。任务在后台运行，可以多个并发；每个任务都是独立的会话，流式展示文本、工具调用和结果。每个子代理有一张卡片，显示它的工具调用、状态、报告和停止按钮；任务空闲时，后台子代理的报告会自动开始新的一轮。可以用后续消息继续任务、切换模型、取消任务（运行中的 `bash` 命令和前台子代理会停止，后台子代理继续运行）或删除任务（其子代理也会停止）。`@路径` 提及、`/<skill> args`、`/init` 和 `/compact` 与 REPL 中一致。
 - 助手文本按 Markdown 流式渲染（代码块、列表、表格、链接）；工具调用的摘要行直接显示它的对象（`bash` 命令、文件路径、`grep` 模式）。切换模型和删除任务放在任务头部的 `⋯` 菜单里。
 - **工具 (Tools)**：列出所有已注册的工具（内置、技能、MCP、`agent`）及其描述和 schema；填入 JSON 输入即可直接调用。
-- **模型配置 (Models)**：当前生效的 provider 和模型，以及配置文件的表单或原始 JSON 编辑器。保存时会先结合环境变量校验，模型配置随即无需重启生效，空闲任务会切换过去（`mcpServers`、`sandbox` 和 `hooks` 的修改在下次启动时生效）。
+- **模型配置 (Models)**：当前生效的 provider 和模型，以及配置文件的表单或原始 JSON 编辑器。保存时会先结合环境变量校验，模型配置随即无需重启生效，空闲任务会切换过去（`mcpServers`、`sandbox`、`hooks` 和 `worktree` 的修改在下次启动时生效）。
 - **插件 (Plugins)**：像桌面端一样浏览和管理插件——已安装插件的启停、配置与卸载，市场的添加与移除，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置。改动写入配置文件，在服务器重启后生效。`/plugins` 这样的页面地址会直接打开这一页。
 - **Agents / Skills / MCP**：发现了哪些内容，以及哪些 MCP 服务器已连接。
 
@@ -114,7 +132,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `GET /api/info` | 生效的 provider、配置文件、agents、skills、MCP 状态 |
 | `POST /api/config` `{text}` | 校验、保存并应用配置文件 |
 | `GET /api/tools`、`POST /api/tools/{name}` `{input}` | 列出 / 调用工具 |
-| `GET/POST /api/tasks` `{prompt, agent?, model?, effort?, subagent_model?, title?}` | 列出 / 创建任务 |
+| `GET/POST /api/tasks` `{prompt, agent?, model?, effort?, subagent_model?, title?, worktree?}` | 列出 / 创建任务（`worktree: true` 为任务创建一个 worktree） |
 | `POST /api/tasks/{id}/messages` `{prompt}`、`/model` `{model}`、`/effort` `{effort}`、`/subagent-model` `{model}`、`/cancel`；`DELETE /api/tasks/{id}` | 驱动任务；`/effort` 与 `/subagent-model` 像 CLI 的 `/model` 一样设置本会话的思考强度和子代理模型（`null` 恢复配置默认）；删除任务时也会删除其已保存的对话 |
 | `GET /api/tasks/{id}/subagents`、`POST /api/tasks/{id}/subagents/{agent_id}/stop` | 列出 / 停止该任务的子代理 |
 | `POST /api/tasks/{id}/permissions/{question}` `{answer, message?}`、`/mode` `{mode}` | 回答 `permission` 事件（`allow`、`always`、`deny`），或设置该任务的[权限模式](#权限) |
@@ -131,7 +149,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 
 窗口在浅色和深色下都使用暖纸色底配单一的余烬色强调色；侧栏另有一层自己的纸色背景，Harness 标记是渐变的字母徽标，次要操作使用安静的文字按钮。
 
-终端和浏览器控制台能做的，桌面端都能做：输入框可以选择**模型**、**思考强度**和**子代理模型**（与 CLI 的 `/model` 一致）；`/` 打开命令菜单——内置命令、技能、`/model <模型>` 和 `/effort <级别>`；`@` 按 git 索引补全项目文件——两者都与 CLI 的菜单对齐；**Ctrl+V** 把剪贴板中的图片粘贴进草稿，与 REPL 一致：图片以 `[Image #n]` 占位，随消息发送，只要占位符还在。**文件 → 设置…**（⌘,）在应用内编辑配置文件：供应商与模型、MCP 服务（表单或粘贴 JSON 均可）、插件浏览器——已安装插件的启停、配置与卸载，市场管理，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置——还有服务器报告的 skills、agents 和工具。
+终端和浏览器控制台能做的，桌面端都能做：输入框可以选择**模型**、**思考强度**和**子代理模型**（与 CLI 的 `/model` 一致），并可用 **worktree** 复选框让新会话在独立的 worktree 中运行；`/` 打开命令菜单——内置命令、技能、`/model <模型>` 和 `/effort <级别>`；`@` 按 git 索引补全项目文件——两者都与 CLI 的菜单对齐；**Ctrl+V** 把剪贴板中的图片粘贴进草稿，与 REPL 一致：图片以 `[Image #n]` 占位，随消息发送，只要占位符还在。**文件 → 设置…**（⌘,）在应用内编辑配置文件：供应商与模型、MCP 服务（表单或粘贴 JSON 均可）、插件浏览器——已安装插件的启停、配置与卸载，市场管理，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置——还有服务器报告的 skills、agents 和工具。
 
 ```sh
 cargo build --release          # 桌面端会在 target/ 下找到这个程序
@@ -503,8 +521,8 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 
 `harness --sandbox`（或 `HARNESS_SANDBOX=1`，或在配置的 `sandbox` 部分写 `"enabled": true`）让模型的 `bash` 命令和 `grep` / `glob` 搜索在操作系统沙箱里运行：macOS 用系统自带的 Seatbelt（`sandbox-exec`），Linux 用 [bubblewrap](https://github.com/containers/bubblewrap)（`apt install bubblewrap` / `dnf install bubblewrap`；它需要非特权用户命名空间，有些容器里没有）。`--no-sandbox` 或 `HARNESS_SANDBOX=0` 可以单次关闭。沙箱无法启动时，harness 直接退出，不会在没有沙箱的情况下运行。
 
-- **读**：除 `deny_read` 和 `~/.harness/chrome/run`（[Chrome](#chrome) 工具连接浏览器所用的 socket）以外都可读。
-- **写**：只能写工作目录、临时目录（`/tmp`、`/var/tmp`、`$TMPDIR`，macOS 上还有每用户的临时和缓存目录）以及 `allow_write`。工作目录中的 `.harness/`、`.claude/`、`.mcp.json`，以及 git 仓库中的 `.git/hooks/`、`.git/config`、`.git/config.worktree` 和 `.git/commondir`（它指明 git 读取哪个仓库的配置）保持只读，因为它们会让代码之后在沙箱外运行（MCP 服务器、hooks、`core.fsmonitor`）；每个关联 worktree 的 `.git/worktrees/<id>/` 中的 `commondir` 和 `config.worktree` 同样只读。`.git` 和这些 worktree 目录不能被重命名或删除（因此 `git worktree remove` 要在沙箱外运行）。Linux 上 bwrap 会在尚不存在的受保护路径处挂载占位；缺失的 `.git/commondir` 的占位是内容为 `.` 的文件（git 照旧读取 `.git`；空文件会让 git 无法运行），由 harness 在沙箱命令运行期间创建、结束后删除：这期间 `git rev-parse --git-common-dir` 会输出绝对路径，harness 被杀掉时这个文件会留到它下一次运行沙箱命令。
+- **读**：除 `deny_read`、`~/.harness/chrome/run`（[Chrome](#chrome) 工具连接浏览器所用的 socket）和 `~/.harness/worktree-owners`（worktree 的所有权记录）以外都可读。
+- **写**：只能写工作目录、临时目录（`/tmp`、`/var/tmp`、`$TMPDIR`，macOS 上还有每用户的临时和缓存目录）、`allow_write`，以及 worktree 根目录（默认 `~/.harness/worktrees`，主代理用来管理 worktree）。在一个 worktree 中运行的子代理规则更窄：它可以写自己的 worktree 和提交所需的共享 git 元数据（主检出的 index/HEAD、config 和 hooks 除外），但不能写主检出或其他 worktree。工作目录中的 `.harness/`、`.claude/`、`.mcp.json`，以及 git 仓库中的 `.git/hooks/`、`.git/config`、`.git/config.worktree` 和 `.git/commondir`（它指明 git 读取哪个仓库的配置）保持只读，因为它们会让代码之后在沙箱外运行（MCP 服务器、hooks、`core.fsmonitor`）；每个关联 worktree 的 `.git/worktrees/<id>/` 中的 `commondir` 和 `config.worktree` 同样只读。`.git` 和这些 worktree 目录不能被重命名或删除（因此 `git worktree remove` 要在沙箱外运行）。Linux 上 bwrap 会在尚不存在的受保护路径处挂载占位；缺失的 `.git/commondir` 的占位是内容为 `.` 的文件（git 照旧读取 `.git`；空文件会让 git 无法运行），由 harness 在沙箱命令运行期间创建、结束后删除：这期间 `git rev-parse --git-common-dir` 会输出绝对路径，harness 被杀掉时这个文件会留到它下一次运行沙箱命令。
 - **网络**：只允许回环地址（本地服务和测试可用，DNS 和外连会失败），除非设置 `"network": true`。
 - 命令在没有终端的新会话中运行。Linux 上还有独立的 PID 命名空间，后台任务随命令一起结束；macOS 上无法运行 setuid 程序（`sudo`、`ps`）。
 
@@ -521,7 +539,7 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 }
 ```
 
-路径支持 `~/` 和 `${VAR}`，相对路径相对于工作目录。规则重叠时更深的路径优先，所以 `"deny_read": ["~"]` 会隐藏主目录，但其中的工作目录仍可正常使用。配置只来自你自己的配置文件，仓库无法关闭沙箱。git 元数据不在工作目录内时（worktree，或工作目录是仓库的子目录），需要把它的路径加入 `allow_write` 才能提交。Linux 上，尚不存在的受保护路径在命令运行期间由一个空的占位替身覆盖，没有命令运行后即删除。
+路径支持 `~/` 和 `${VAR}`，相对路径相对于工作目录。规则重叠时更深的路径优先，所以 `"deny_read": ["~"]` 会隐藏主目录，但其中的工作目录仍可正常使用。配置只来自你自己的配置文件，仓库无法关闭沙箱。git 元数据不在工作目录内时（没有使用 worktree、而工作目录是仓库的子目录），需要把它的路径加入 `allow_write` 才能提交；worktree 会话的共享元数据会自动允许。Linux 上，尚不存在的受保护路径在命令运行期间由一个空的占位替身覆盖，没有命令运行后即删除。
 
 ## MCP 服务器
 
@@ -661,6 +679,7 @@ Claude Code 的命令（技能的旧形式）同样可用：`.harness/commands/`
   model: claude-sonnet-5     # 可选
   effort: low                # 可选；思考力度（low … max）
   autoCompactWindow: 100000  # 可选；按这么大的窗口压缩它的会话
+  isolation: worktree        # 可选；除非调用另行指定，否则在 git worktree 中运行
   ---
   You are a code reviewer...
   ```
@@ -678,7 +697,7 @@ Claude Code 的命令（技能的旧形式）同样可用：`.harness/commands/`
 - **后续追问**：每个子代理都保留自己的会话。`message_agent` 让已完成或已停止的子代理带着原有上下文处理一条新消息（等待其报告，或在后台运行）；仍在运行的子代理会在下一步收到这条消息，主代理同时得知它的进度（工具调用次数、耗时、最近的一次调用）。`stop_agent` 停止子代理，它已做的修改会保留。
 - `/tasks` 列出本会话的子代理；`/stop <id>` 停止一个，`/stop` 停止所有运行中的。你停止的子代理会随你的下一条消息告知主代理。Web UI 中每张子代理卡片都有停止按钮。
 - 同时运行的代理（主代理、它的子代理、Web 任务）逐个修改文件：如果某个文件在本代理读过之后被另一个代理改过，`edit` 和 `write` 会拒绝修改，而不是覆盖对方的改动（依据修改时间、大小和内容哈希判断，因为 Linux 常给相隔一毫秒的两次写入同一个时间）。
-- **worktree 隔离**：`agent` 调用带上 `isolation: "worktree"` 时，子代理在自己的 git worktree 中工作：从当前检出的提交新建分支 `harness/<id>`，放在 `$TMPDIR/harness-<uid>/worktrees/`（沙箱允许命令写入这里）；它的相对路径和命令都从那里开始，并且位于仓库中相同的子目录。它只能看到已提交的文件，看不到未提交的改动。结束时，如果它在 worktree 中什么都没改，worktree 会被删除；子代理没能启动、被丢弃（`/clear`、会话结束、超过 32 个时最早的一个让位）或 harness 退出（包括 Ctrl-C）时，没有改动的 worktree 也会被删除。进程被强行杀死时会留下 worktree；下一个创建 worktree 的进程会删除其中没有改动的（连同分支），对于目录已被临时文件清理程序删掉的，则清除它的登记和没有新提交的分支（`~/.harness/worktrees/` 记录了每个 worktree 由哪个进程创建，沙箱中的命令写不到那里；只有 worktree 的 `.git` 仍指向原仓库时才会在其中运行 git，并且不运行 fsmonitor 程序）。否则它的报告会说明改动在哪里（文件、提交、分支）以及如何审阅、合并和删除，这些由主代理决定；没做完就被停止的子代理会原样保留它的 worktree，并告诉主代理它在哪里。用 `message_agent` 追问时会继续在同一个 worktree 中工作。需要一个至少有一次提交的 git 仓库；`lsp` 仍然查看主检出目录。
+- **worktree 隔离**：`agent` 调用带上 `isolation: "worktree"`，或代理定义的 frontmatter 写了 `isolation: worktree`（调用未覆盖时），子代理就在自己的 git worktree 中工作：从当前检出的提交新建分支 `harness/<name>`（`worktree.base_ref: "default"` 使用 `origin/HEAD`，取不到时用 `HEAD`），默认放在 `~/.harness/worktrees`（`worktree.root` 可改），并且位于仓库中相同的子目录。它只能看到已提交的文件，看不到未提交的改动。它会得到匹配 `worktree.copy` 或仓库 `.worktreeinclude` 的 gitignore 文件、主检出中 `worktree.symlink_directories` 的目录，再运行 `worktree.setup` 命令。它受约束：`edit` 和 `write` 拒绝主检出或其他 worktree 中的路径，`bash` 不能 `cd` 进去，也不能用 `git` 指向那里（开启沙箱时写权限也只在当前 worktree 和提交所需的共享 git 元数据，主检出的 index/HEAD、config 和 hooks 保持只读）；只有开启沙箱时，自己打开绝对路径的程序才会被拦住；MCP 工具和 hooks 同样不在沙箱内，仍可能写绝对路径。一轮结束时，什么都没改的 worktree 会被删除，除非子代理还有后台命令在那里运行；分支本身有提交时永远不删。进程被强行杀死会留下 worktree；下一个创建 worktree 的进程会清理其中没有改动的（连同分支），并清除目录已被删掉的 worktree 的登记和没有提交的分支（所有权文件在 `~/.harness/worktree-owners`，对沙箱隐藏；只有 worktree 的 `.git` 仍指向原仓库时才会在其中运行 git，且关闭 fsmonitor，清理时还关闭 hooks）。否则报告会说明改动在哪里（文件、提交、实际检出的分支、未跟踪文件）以及如何审阅、合并和删除，由主代理决定；没做完就被停止的子代理会原样保留 worktree，并告诉主代理它在哪里。用 `message_agent` 追问时会继续在同一个 worktree 中工作；已保存的会话恢复时回到它启动时所在的目录，不会自动回到 worktree。`harness --worktree[=NAME]` 可以在 worktree 中启动会话；Web 或桌面任务也可以在 worktree 中启动，其子代理会继承。它需要一个至少有一次提交的 git 仓库；它的 `lsp` 工具会为 worktree 自己的根目录启动语言服务器。
 - 每个会话最多同时运行 8 个子代理，保留最近的 32 个用于后续追问。它们只存在于内存中：`/clear`、`/resume`、删除 Web 任务或退出程序都会停止并遗忘它们。
 
 ## 插件（Plugins）
@@ -819,7 +838,7 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
   - `shell.rs` — 为规则解读 `bash` 命令：拆分复合命令、去掉包装命令、识别只读的命令
   - `sandbox.rs` — 操作系统沙箱：配置、Seatbelt 配置文件与 bwrap 参数、`read`、`edit` 和 `write` 检查的路径规则
 - `src/subagent/` — 子代理定义（`explore`、`general-purpose`、自定义文件）、权限、`agent`、`message_agent` 和 `stop_agent` 工具 (`mod.rs`)
-  - `worktree.rs` — `isolation: "worktree"` 子代理的 git worktree：创建、结算与删除
+  - `worktree.rs` — 子代理和会话的 git worktree、相关设置、隔离约束、创建、结算与删除
   - `runtime.rs` — 一个会话的子代理：前台与后台运行、后续追问、停止、向主代理收件箱报告
 - `src/extensions/` — 配置及其启用的插件加进来的东西
   - `mcp.rs` — MCP 客户端：服务器配置、连接、`mcp__*` 工具适配器

@@ -72,6 +72,9 @@ pub struct Settings {
     pub shell: bash::Config,
     #[serde(default)]
     pub hooks: hooks::Config,
+    /// How subagent worktrees are made and kept.
+    #[serde(default)]
+    pub worktree: crate::subagent::worktree::Config,
     /// `"<plugin>@<marketplace>": true` for each plugin to load.
     #[serde(default, rename = "enabledPlugins")]
     pub enabled_plugins: BTreeMap<String, bool>,
@@ -278,6 +281,7 @@ mod tests {
               "mcpServers": {"exa": {"url": "https://mcp.exa.ai/mcp"}},
               "sandbox": {"enabled": true, "allow_write": ["~/.cache"]},
               "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]},
+              "worktree": {"root": ".worktrees", "base_ref": "default", "copy": [".env"], "symlink_directories": ["node_modules"], "setup": ["true"]},
               "enabledPlugins": {"fmt@team": true, "old@team": false},
               "extraKnownMarketplaces": {"team": {"source": {"source": "github", "repo": "org/plugins"}, "autoUpdate": true}},
               "pluginConfigs": {"fmt@team": {"options": {"width": 100}}},
@@ -292,6 +296,11 @@ mod tests {
         assert_eq!(s.mcp_servers.keys().collect::<Vec<_>>(), ["exa"]);
         assert_eq!(s.sandbox.enabled, Some(true));
         assert_eq!(s.hooks.len(), 1);
+        assert_eq!(s.worktree.root.as_deref(), Some(".worktrees"));
+        assert_eq!(s.worktree.base_ref, crate::subagent::worktree::BaseRef::Default);
+        assert_eq!(s.worktree.copy, [".env"]);
+        assert_eq!(s.worktree.symlink_directories, ["node_modules"]);
+        assert_eq!(s.worktree.setup, ["true"]);
         assert_eq!(s.enabled_plugins.len(), 2);
         assert_eq!(s.extra_known_marketplaces.keys().collect::<Vec<_>>(), ["team"]);
         assert_eq!(s.plugin_configs["fmt@team"].options["width"], 100);
@@ -300,6 +309,8 @@ mod tests {
         assert!(Settings::parse("  ").unwrap().providers.is_empty());
         assert!(Settings::parse(r#"{"default_model": "gw/m"}"#).is_err(), "unknown keys are rejected");
         assert!(Settings::parse(r#"{"sandbox": {"netwrok": true}}"#).is_err());
+        assert!(Settings::parse(r#"{"worktree": {"unknown": true}}"#).is_err());
+        assert!(Settings::parse(r#"{"worktree": {"base_ref": "main"}}"#).is_err());
         assert!(Settings::parse(r#"{"deepseek": {"apikey": "k"}}"#).is_err());
         assert!(Settings::parse(r#"{"hooks": {"Stop": [{"hooks": [{"type": "command"}]}]}}"#).is_err());
         let market = |source: &str| format!(r#"{{"extraKnownMarketplaces": {{"m": {{"source": {source}}}}}}}"#);

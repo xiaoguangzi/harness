@@ -84,6 +84,9 @@ impl Tool for EditTool {
             Err(e) => return e,
         };
         input.path = super::workdir::resolve(&input.path);
+        if let Err(e) = crate::subagent::worktree::check_write(Path::new(&input.path)) {
+            return ToolOutput::error(e);
+        }
         if input.old_string.is_empty() {
             return ToolOutput::error("`old_string` is empty; to create a file, use `write`");
         }

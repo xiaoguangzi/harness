@@ -70,7 +70,7 @@ MCP servers with keys the harness does not know.
 
 ### Agents
 
-- [ ] Frontmatter that is not read: `maxTurns` (3 uses), `skills`, `isolation`, `background`, `memory`,
+- [ ] Frontmatter that is not read: `maxTurns` (3 uses), `skills`, `background`, `memory`,
   `initialPrompt`, `color`. (read)
 - [ ] Tools the harness has no counterpart for are dropped from a plugin agent's list without a word
   (`WebSearch`, `TodoWrite`, `NotebookRead`, `Task*`): on purpose today, but an agent that lists only
@@ -215,8 +215,6 @@ other harness's docs or source before acting on an entry. All findings here are 
 - [ ] Not verified: two harness processes sandboxing one repository on Linux. Stand-ins are tracked per process,
   so one's cleanup removes a stand-in (`.mcp.json`, `.git/commondir`) the other's running command has mounted,
   which Linux is believed to unmount there, leaving the path open to that command. (read)
-- [ ] `lsp` starts its servers at, and shows paths relative to, the directory the harness started in, so a worktree
-  subagent's `lsp` looks at the main checkout (lsp.rs:212, 513; the README says so). (read)
 - [ ] `FileTracker` keys are not normalized (`..`, symlinks), and a partial read counts
   as a full one for `write`. `edit`/`write` are not atomic (no temp file and rename).
 - [ ] `tool_search` gets no guidance line (the `<deferred-tools>` notice explains it).

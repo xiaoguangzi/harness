@@ -621,6 +621,7 @@ function showNewTask() {
   const chips = h("div", { class: "chips" });
   const agentHint = h("div", { class: "note", style: "margin:8px 0 0" });
   const model = modelSelect("", "默认模型", { title: "本任务使用的模型" });
+  const worktree = h("input", { type: "checkbox", title: "在一个独立的 git worktree 和分支里运行这个任务" });
   const syncHint = () => {
     chips.replaceChildren(...[h("button", { class: "chip" + (agentName === "main" ? " active" : ""), onclick: () => { agentName = "main"; syncHint(); prompt.focus(); } }, "main"),
       ...agents.map(a => h("button", { class: "chip" + (agentName === a.name ? " active" : ""), title: a.description, onclick: () => { agentName = a.name; syncHint(); prompt.focus(); } }, a.name))]);
@@ -637,7 +638,7 @@ function showNewTask() {
     if (!prompt.value.trim()) return;
     send.disabled = true;
     try {
-      const t = await api("POST", "/api/tasks", { prompt: prompt.value, agent: agentName, model: model.value });
+      const t = await api("POST", "/api/tasks", { prompt: prompt.value, agent: agentName, model: model.value, worktree: worktree.checked });
       openTask(t.id);
     } catch (e) { toast(e.message, true); }
     send.disabled = false;
@@ -671,6 +672,7 @@ function showNewTask() {
       h("div", { class: "composer-card" }, prompt,
         h("div", { class: "composer-foot" },
           model,
+          h("label", { class: "hint-enter", title: "在一个独立的 git worktree 和分支里运行这个任务" }, worktree, " worktree"),
           h("span", { class: "hint-enter" }, "Enter 发送 · Shift+Enter 换行"),
           send)))));
   prompt.focus();
@@ -708,6 +710,7 @@ function openTask(id) {
     h("span", { class: "title", id: "task-title" }, t.title),
     h("span", { class: "badge " + t.status, id: "task-status" }, STATUS[t.status] || t.status),
     h("span", { class: "muted", id: "task-agent" }, t.agent),
+    t.worktree && t.worktree.exists !== false ? h("span", { class: "muted", title: "任务在独立的 git worktree 中运行：" + t.worktree.dir }, "worktree " + t.worktree.branch) : null,
     h("button", { class: "btn", id: "task-cancel", onclick: async () => {
       try { await api("POST", `/api/tasks/${id}/cancel`); refreshTasks(); } catch (e) { toast(e.message, true); } } }, "取消"),
     h("details", { class: "menu" }, h("summary", { title: "更多" }, "⋯"),
@@ -994,7 +997,7 @@ function renderEvent(ev) {
           card.body.append(h("div", { class: "sub" }, `${label} · ${ev.model} · ${ev.tool_calls} 次工具调用 · ${ev.seconds}s`));
           // An isolated subagent's changes live in its own worktree, on a
           // branch of its own: say where they are.
-          if (ev.worktree) card.body.append(h("div", { class: "sub" }, `它的改动在 git worktree ${ev.worktree.dir}（分支 ${ev.worktree.branch}）`));
+          if (ev.worktree && ev.worktree.exists !== false) card.body.append(h("div", { class: "sub" }, `它的改动在 git worktree ${ev.worktree.dir}（分支 ${ev.worktree.branch}）`));
           if (ev.report) card.body.append(h("pre", {}, ev.report));
         }
         break;

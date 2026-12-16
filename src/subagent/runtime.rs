@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 
-use super::worktree::Worktree;
+use super::worktree::{Isolation, Worktree};
 use super::{ForkBase, MAX_RESULT_BYTES, Reporter};
 use crate::agent::{Agent, Inbox, Observer, UsageLog};
 use crate::extensions::hooks::Hooks;
@@ -95,8 +95,6 @@ pub struct Child {
     pub agent_type: String,
     pub description: String,
     pub model: String,
-    /// The git worktree it works in, with `isolation: "worktree"`.
-    worktree: Option<Worktree>,
     agent: tokio::sync::Mutex<Agent>,
     /// The child's own inbox: messages sent to it while it runs.
     inbox: Arc<Inbox>,
@@ -107,6 +105,14 @@ pub struct Child {
     last_call: Mutex<Option<String>>,
     state: Mutex<State>,
     changed: Notify,
+    /// The git worktree it works in, with `isolation: "worktree"`. Kept
+    /// last so the agent's background commands stop before it is removed.
+    worktree: Option<Worktree>,
+    /// The worktree context of the conversation that started it, for a
+    /// subagent without a worktree of its own (a conversation working in
+    /// one).
+    inherited_isolation: Option<Isolation>,
+    inherited_workdir: Option<std::path::PathBuf>,
 }
 
 struct State {
@@ -200,6 +206,8 @@ impl Subagents {
     ) -> Result<Run> {
         let mut children = self.children.lock().unwrap();
         check_capacity(&children)?;
+        let (inherited_isolation, inherited_workdir) =
+            (super::worktree::current_isolation(), crate::tools::workdir::current());
         agent.set_usage(self.usage.clone());
         agent.set_file_history(self.history.clone());
         // Let go of after the lock: a worktree with nothing in it is removed then.
@@ -223,6 +231,8 @@ impl Subagents {
             tool_calls: AtomicUsize::new(0),
             last_call: Mutex::new(None),
             changed: Notify::new(),
+            inherited_isolation,
+            inherited_workdir,
             state: Mutex::new(State {
                 status: Status::Stopped,
                 run: 0,
@@ -401,10 +411,18 @@ impl Child {
         if let Some((_, Err(e))) = &worktree {
             content = vec![json!({"type": "text", "text": format!("Your git worktree could not be made again ({e:#}); stop and report that.")})];
         }
-        let workdir = worktree.as_ref().map(|(w, _)| w.workdir.clone());
         loop {
-            let turn = agent.run_turn(std::mem::take(&mut content), &mut observer);
-            let result = crate::tools::workdir::scope(workdir.clone(), turn).await;
+            let turn = Box::pin(agent.run_turn(std::mem::take(&mut content), &mut observer));
+            let result = if let Some((tree, _)) = &worktree {
+                super::worktree::scope(tree, turn).await
+            } else if let Some(isolation) = &self.inherited_isolation {
+                let workdir = self.inherited_workdir.clone().unwrap_or_else(crate::tools::workdir::get);
+                super::worktree::scope_isolated(isolation.clone(), workdir, turn).await
+            } else if let Some(workdir) = &self.inherited_workdir {
+                crate::tools::workdir::scope(Some(workdir.clone()), turn).await
+            } else {
+                turn.await
+            };
             {
                 let state = self.state.lock().unwrap();
                 if state.run != run || state.status != Status::Running {
@@ -418,7 +436,8 @@ impl Child {
             let mut output = outcome(&agent, start, result, self.tool_calls.load(Ordering::Relaxed));
             // Git runs outside the lock, which others take to look at the run.
             if let Some((worktree, _)) = &worktree {
-                output.content.push_str(&format!("\n\n({})", worktree.settle()));
+                let running = agent.shells().list().iter().any(|(_, _, running)| *running);
+                output.content.push_str(&format!("\n\n({})", worktree.settle(running)));
             }
             let mut state = self.state.lock().unwrap();
             if state.run != run || state.status != Status::Running {
@@ -509,10 +528,7 @@ impl Child {
             // Where an isolated subagent's changes live, so a frontend can
             // point the user at its branch; null for one working in the
             // conversation's own checkout.
-            "worktree": self.worktree.as_ref().map(|w| json!({
-                "branch": w.branch,
-                "dir": w.dir.display().to_string(),
-            })),
+            "worktree": self.worktree.as_ref().map(Worktree::summary),
         })
     }
 

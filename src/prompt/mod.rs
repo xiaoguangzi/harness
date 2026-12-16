@@ -146,7 +146,7 @@ pub fn main(tools: &ToolRegistry) -> String {
         section.push_str(&claude_code_names(tools.names().collect()));
     }
     let prompt = TEMPLATE.replace("{{tools}}", &section).replace("{{environment}}", &environment());
-    prompt + &user_notes() + &project_notes(&std::env::current_dir().unwrap_or_default())
+    prompt + &user_notes() + &project_notes(&crate::tools::workdir::get())
 }
 
 /// The prompt `/init` sends: write or improve `AGENTS.md`, with what the

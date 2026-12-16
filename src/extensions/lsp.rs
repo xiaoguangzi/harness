@@ -113,7 +113,7 @@ type Started = Result<Arc<Server>, (String, Instant)>;
 pub struct Manager {
     configs: BTreeMap<String, ServerConfig>,
     /// Each server started so far.
-    started: tokio::sync::Mutex<HashMap<String, Started>>,
+    started: tokio::sync::Mutex<HashMap<(String, PathBuf), Started>>,
 }
 
 impl Manager {
@@ -135,19 +135,21 @@ impl Manager {
             let known: Vec<String> = self.configs.values().flat_map(|c| c.extensions.keys().map(|e| format!(".{e}"))).collect();
             return Err(format!("no language server handles `.{ext}` files (they handle {})", known.join(", ")));
         };
+        let root = crate::tools::workdir::get();
+        let key = (name.to_string(), root.clone());
         let mut started = self.started.lock().await;
-        if let Some(Ok(server)) = started.get(name)
+        if let Some(Ok(server)) = started.get(&key)
             && server.is_running()
         {
             return Ok((server.clone(), language));
         }
-        if let Some(Err((e, at))) = started.get(name)
+        if let Some(Err((e, at))) = started.get(&key)
             && at.elapsed() < RETRY_AFTER
         {
             return Err(e.clone());
         }
-        let server = Server::start(name, config).await.map(Arc::new);
-        started.insert(name.clone(), server.clone().map_err(|e| (e, Instant::now())));
+        let server = Server::start(name, config, &root).await.map(Arc::new);
+        started.insert(key, server.clone().map_err(|e| (e, Instant::now())));
         server.map(|s| (s, language))
     }
 
@@ -185,7 +187,7 @@ struct Diagnostics {
 }
 
 impl Server {
-    async fn start(name: &str, config: &ServerConfig) -> Result<Self, String> {
+    async fn start(name: &str, config: &ServerConfig, root: &Path) -> Result<Self, String> {
         let log = std::fs::File::create(log_path(name)).map_err(|e| format!("creating its log: {e}"))?;
         let command = expand_env(&config.command);
         let mut cmd = Command::new(&command);
@@ -209,7 +211,7 @@ impl Server {
             exited: Arc::default(),
         };
         server.read_messages(stdout, config.settings.clone());
-        let root = std::env::current_dir().unwrap_or_default();
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let root_uri = path_uri(&root);
         let params = json!({
             "processId": std::process::id(),
@@ -510,7 +512,7 @@ impl Sources {
 
 /// `path` relative to the working directory when it is inside it.
 fn display_path(path: &Path) -> String {
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd = crate::tools::workdir::get();
     path.strip_prefix(&cwd).unwrap_or(path).display().to_string()
 }
 
@@ -731,7 +733,7 @@ impl Tool for LspTool {
             Ok(i) => i,
             Err(e) => return e,
         };
-        let path = PathBuf::from(&input.path);
+        let path = PathBuf::from(crate::tools::workdir::resolve(&input.path));
         if let Some(sandbox) = crate::security::sandbox::active()
             && let Err(e) = sandbox.check_read(&path)
         {

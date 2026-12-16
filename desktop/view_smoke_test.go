@@ -52,7 +52,7 @@ func TestViewRendersEveryCard(t *testing.T) {
 	a.applyEvent(0, map[string]any{"type": "subagent_status", "id": "a1", "label": "探索支付流程",
 		"agent_type": "explore", "model": "anthropic/claude-sonnet-4", "status": "running",
 		"tool_calls": 4, "seconds": 12, "background": true, "last_call": "grep pay",
-		"worktree": map[string]any{"branch": "harness/pay", "dir": "/tmp/harness-501/worktrees/demo-pay"}})
+		"worktree": map[string]any{"branch": "harness/pay", "dir": "/tmp/harness-501/worktrees/demo-pay", "exists": true}})
 	a.applyEvent(0, map[string]any{"type": "tool_call", "id": "e1", "name": "edit",
 		"input": map[string]any{"path": "/repo/src/pay.rs",
 			"old_string": "fn pay() {\n    old_pay()\n}\n",

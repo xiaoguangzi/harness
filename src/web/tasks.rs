@@ -18,6 +18,7 @@ use crate::extensions::skills::Skill;
 use crate::llm::{Client, Effort};
 use crate::security::permissions::{Answer, Asker, Request};
 use crate::session::{self, Recorder, Store};
+use crate::subagent::worktree::Worktree;
 use crate::subagent::{AgentDef, Forks, Subagents};
 use crate::tools::shells::Shells;
 use crate::tools::{FileTracker, ToolOutput};
@@ -106,6 +107,8 @@ pub struct Task {
     /// Where the conversation is saved, as the REPL's are; `None` without
     /// a home directory.
     recorder: Mutex<Option<Recorder>>,
+    /// The git worktree a task started with `worktree: true` works in.
+    worktree: Option<Worktree>,
 }
 
 /// The image and PDF blocks in a tool result: for browser screenshots,
@@ -232,10 +235,18 @@ impl Asker for WebAsker {
 impl Task {
     /// A task for `agent`. Its subagents' progress goes to the task's log,
     /// and a background subagent's report starts a turn when none runs.
-    pub fn new(id: u64, title: String, def: Option<AgentDef>, files: FileTracker, agent: Agent, forks: Forks) -> Arc<Self> {
+    pub fn new(
+        id: u64,
+        title: String,
+        def: Option<AgentDef>,
+        files: FileTracker,
+        agent: Agent,
+        forks: Forks,
+        worktree: Option<Worktree>,
+    ) -> Arc<Self> {
         let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
         let recorder = Store::default_location().map(|store| Recorder::new(store, cwd));
-        Self::recording(id, title, def, files, agent, forks, recorder)
+        Self::recording(id, title, def, files, agent, forks, recorder, worktree)
     }
 
     /// A task for `agent` that goes on with the saved conversation `meta`,
@@ -245,11 +256,12 @@ impl Task {
         let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
         let recorder = Recorder::new(store, cwd);
         recorder.resume(meta);
-        let task = Self::recording(id, title, None, files, agent, forks, Some(recorder));
+        let task = Self::recording(id, title, None, files, agent, forks, Some(recorder), None);
         task.meta.lock().unwrap().turns = 0;
         task
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn recording(
         id: u64,
         title: String,
@@ -258,6 +270,7 @@ impl Task {
         mut agent: Agent,
         forks: Forks,
         recorder: Option<Recorder>,
+        worktree: Option<Worktree>,
     ) -> Arc<Self> {
         if let Some(rec) = &recorder {
             // Titled from the start, for the saves made while a turn runs.
@@ -312,6 +325,7 @@ impl Task {
                 user_questions: Mutex::new(std::collections::BTreeMap::new()),
                 next_question: std::sync::atomic::AtomicU64::new(1),
                 recorder: Mutex::new(recorder),
+                worktree,
             }
         })
     }
@@ -418,6 +432,7 @@ impl Task {
             "pending_tasks": self.subagents.running_in_background() + self.shells.pending(),
             "permission_mode": self.permissions.mode().as_str(),
             "session_id": self.session_id(),
+            "worktree": self.worktree.as_ref().map(Worktree::summary),
         })
     }
 
@@ -523,21 +538,28 @@ impl Task {
         let run = async move {
             let mut agent = task.agent.lock().await;
             let observer = &mut WebObserver { task: &task };
-            let result = match work {
-                Work::Turn(content) => {
-                    if let Some(command) = &command {
-                        agent.set_prompt_label(command);
+            let turn = Box::pin(async {
+                match work {
+                    Work::Turn(content) => {
+                        if let Some(command) = &command {
+                            agent.set_prompt_label(command);
+                        }
+                        agent.run_turn(content, observer).await
                     }
-                    agent.run_turn(content, observer).await
-                }
-                Work::Compact(focus) => agent.compact(focus.as_deref(), observer).await,
-                Work::Fork(skill, args) => {
-                    let (subagents, client) = (agent.subagents().clone(), agent.client().clone());
-                    match task.forks.run_for_user(&skill, &args, subagents, client).await {
-                        Ok(prompt) => agent.run_turn(vec![json!({"type": "text", "text": prompt})], observer).await,
-                        Err(e) => Err(anyhow::anyhow!(e)),
+                    Work::Compact(focus) => agent.compact(focus.as_deref(), observer).await,
+                    Work::Fork(skill, args) => {
+                        let (subagents, client) = (agent.subagents().clone(), agent.client().clone());
+                        match task.forks.run_for_user(&skill, &args, subagents, client).await {
+                            Ok(prompt) => agent.run_turn(vec![json!({"type": "text", "text": prompt})], observer).await,
+                            Err(e) => Err(anyhow::anyhow!(e)),
+                        }
                     }
                 }
+            });
+            let result = if let Some(tree) = task.worktree.as_ref() {
+                crate::subagent::worktree::scope(tree, turn).await
+            } else {
+                turn.await
             };
             agent.settle();
             task.save(&agent);
@@ -695,12 +717,19 @@ mod tests {
     use crate::llm::config::tests::{file, no_env};
     use crate::tools::ToolRegistry;
 
+    /// A task with no recorder: tests must not save into the real
+    /// `~/.harness/sessions`, which would fill its history with test
+    /// conversations, and must not need a HOME to run at all.
+    fn test_task(id: u64, title: &str, files: FileTracker, agent: Agent, worktree: Option<Worktree>) -> Arc<Task> {
+        Task::recording(id, title.into(), None, files, agent, Forks::default(), None, worktree)
+    }
+
     #[tokio::test]
     async fn user_questions_validate_answers_replay_and_disappear_on_cancellation() {
         use crate::tools::question::{Request, Answer as UserAnswer};
         let (client, _requests) = crate::agent::mock::gateway(|_| (vec![], "end_turn", 1)).await;
         let agent = Agent::new(client, ToolRegistry::new(), "sys");
-        let task = Task::new(1, "test".into(), None, FileTracker::default(), agent, Forks::default());
+        let task = test_task(1, "test", FileTracker::default(), agent, None);
         let request: Request = serde_json::from_value(json!({"question": "choose", "options": [
             {"label": "a", "description": "first"}, {"label": "b", "description": "second"}
         ]})).unwrap();
@@ -730,7 +759,7 @@ mod tests {
         }}));
         let client = Client::new(Providers::from_parts(&config, &no_env).unwrap()).unwrap();
         let agent = Agent::new(client, ToolRegistry::new(), "sys");
-        let task = Task::new(1, "test".into(), None, FileTracker::default(), agent, Forks::default());
+        let task = test_task(1, "test", FileTracker::default(), agent, None);
         // With no session override, the configured model shows in the summary.
         assert_eq!(task.summary()["subagent_model"], json!("mock/fast"));
 
@@ -759,7 +788,7 @@ mod tests {
         }}));
         let client = Client::new(Providers::from_parts(&config, &no_env).unwrap()).unwrap();
         let agent = Agent::new(client, ToolRegistry::new(), "sys");
-        let task = Task::new(1, "test".into(), None, FileTracker::default(), agent, Forks::default());
+        let task = test_task(1, "test", FileTracker::default(), agent, None);
         let (_, mut events) = task.subscribe(0);
         task.inbox.push("<subagent-notification>…</subagent-notification>".into(), true);
         let mut seen = Vec::new();
@@ -770,5 +799,38 @@ mod tests {
         assert!(seen[0].contains(r#""type":"wake""#), "{seen:?}");
         let agent = task.agent.lock().await;
         assert!(agent.messages()[0].content[0]["text"].as_str().unwrap().contains("subagent-notification"), "the report is kept");
+    }
+
+    #[tokio::test]
+    async fn a_task_in_a_worktree_runs_its_tools_there() {
+        let repo = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap().status.success());
+        run(&["init", "-q"]);
+        run(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "start"]);
+        let worktree = Worktree::create(repo.path(), &format!("task-{}", std::process::id())).unwrap();
+        let dir = worktree.dir.clone();
+        let branch = worktree.branch.clone();
+        let (client, _requests) = crate::agent::mock::gateway(|n| match n {
+            0 => (vec![json!({"type": "tool_use", "id": "w1", "name": "write", "input": {"path": "made.txt", "content": "x"}})], "tool_use", 10),
+            _ => (vec![json!({"type": "text", "text": "done"})], "end_turn", 10),
+        })
+        .await;
+        let agent = Agent::new(client, ToolRegistry::with_defaults(FileTracker::default()), "sys");
+        let task = test_task(1, "test", FileTracker::default(), agent, Some(worktree));
+        let (_, mut events) = task.subscribe(0);
+        task.start_turn(vec![json!({"type": "text", "text": "go"})], json!({"type": "user", "text": "go"})).unwrap();
+        let mut seen = Vec::new();
+        while !seen.iter().any(|event: &String| event.contains(r#""type":"done""#) || event.contains(r#""type":"error""#)) {
+            let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            seen.push(event.to_string());
+        }
+        assert!(dir.join("made.txt").exists(), "the write landed in the worktree");
+        assert!(!repo.path().join("made.txt").exists(), "not in the main checkout");
+        let summary = task.summary();
+        assert_eq!(summary["worktree"]["dir"], json!(dir.display().to_string()));
+        assert_eq!(summary["worktree"]["exists"], json!(true));
+        assert!(!seen.iter().any(|event| event.contains(r#""type":"error""#)), "{seen:?}");
+        let _ = std::process::Command::new("git").arg("-C").arg(repo.path()).args(["worktree", "remove", "--force", &dir.display().to_string()]).output();
+        let _ = std::process::Command::new("git").arg("-C").arg(repo.path()).args(["branch", "-D", &branch]).output();
     }
 }

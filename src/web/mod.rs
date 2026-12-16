@@ -707,6 +707,9 @@ struct NewTask {
     #[serde(default)]
     images: Vec<PastedImage>,
     title: Option<String>,
+    /// Run the task in a git worktree of its own.
+    #[serde(default)]
+    worktree: bool,
 }
 
 async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> ApiResult<Json<Value>> {
@@ -726,6 +729,17 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
         None => None,
     };
     let files = FileTracker::default();
+    let worktree = if req.worktree {
+        let name = crate::session::new_id();
+        let cwd = std::env::current_dir().map_err(|e| bad_request(format!("finding the working directory: {e}")))?;
+        match tokio::task::spawn_blocking(move || crate::subagent::worktree::Worktree::create(&cwd, &name)).await {
+            Ok(Ok(tree)) => Some(tree),
+            Ok(Err(e)) => return Err(bad_request(format!("Could not make a git worktree: {e:#}"))),
+            Err(e) => return Err(bad_request(format!("Could not make a git worktree: {e}"))),
+        }
+    } else {
+        None
+    };
     let agent = {
         let live = state.live.read().unwrap();
         let client = live.client()?;
@@ -742,16 +756,16 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
         }
         // A subagent type dispatch carries no subagents: only a main-agent
         // task has a subagent model to choose.
-        if def.is_none() {
-            if let Some(model) = req.subagent_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                client.set_subagent_model(Some(model)).map_err(|e| bad_request(format!("{e:#}")))?;
-            }
+        if def.is_none()
+            && let Some(model) = req.subagent_model.as_deref().map(str::trim).filter(|m| !m.is_empty())
+        {
+            client.set_subagent_model(Some(model)).map_err(|e| bad_request(format!("{e:#}")))?;
         }
         let tools = task_tools(&live, def.as_ref(), &files);
-        let system = match &def {
+        let system = crate::tools::workdir::sync(worktree.as_ref().map(|tree| tree.workdir.clone()), || match &def {
             Some(def) => crate::prompt::subagent(def),
             None => crate::prompt::main(&tools),
-        };
+        });
         let mut agent = Agent::new(client, tools, system);
         agent.set_git_status(true);
         agent
@@ -759,7 +773,7 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
     let (work, user) = user_message(&state, prompt, &files, &req.images).await?;
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let title = req.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| title_for(prompt));
-    let task = Task::new(id, title, def, files, agent, state.forks.clone());
+    let task = Task::new(id, title, def, files, agent, state.forks.clone(), worktree);
     state.tasks.lock().unwrap().insert(id, task.clone());
     task.start(work, user).map_err(bad_request)?;
     Ok(Json(task.summary()))

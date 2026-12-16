@@ -128,7 +128,7 @@ fn ask(out: &Output, question: &str, max: usize) -> Result<Option<usize>> {
 
 /// What restoring the code would do to each file.
 fn change_lines(out: &Output, changes: &[Change]) -> Vec<String> {
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd = crate::tools::workdir::get();
     let mut lines = vec![format!("  the code goes back in {} {}:", changes.len(), text::plural(changes.len(), "file"))];
     for change in changes.iter().take(LISTED_FILES) {
         let path = change.path.strip_prefix(&cwd).unwrap_or(&change.path);

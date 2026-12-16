@@ -698,8 +698,13 @@ impl Output {
                     event["tool_calls"].as_u64().unwrap_or(0),
                     elapsed(event["seconds"].as_u64().unwrap_or(0)),
                 );
+                let worktree = event["worktree"]
+                    .as_object()
+                    .filter(|worktree| worktree["exists"] != false)
+                    .map(|worktree| format!(" · worktree {}", worktree["branch"].as_str().unwrap_or("")))
+                    .unwrap_or_default();
                 let prefix = format!("  ◦ {} › ", text::fit(label, 48));
-                self.line(format!("{}{}{}", self.paint(DIM, &prefix), self.paint(color, status), self.paint(DIM, &detail)));
+                self.line(format!("{}{}{}{}", self.paint(DIM, &prefix), self.paint(color, status), self.paint(DIM, &detail), self.paint(DIM, &worktree)));
             }
             _ => {}
         }

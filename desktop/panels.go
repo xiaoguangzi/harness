@@ -358,10 +358,14 @@ func (a *app) openSubagentList() {
 			}
 			if snap.Worktree != nil {
 				// Where its changes live: a worktree of its own, on a
-				// branch of its own, kept after the run.
-				detail += " · 分支 " + snap.Worktree.Branch
-				if snap.Worktree.Dir != "" {
-					detail += "（" + truncate(snap.Worktree.Dir, 48) + "）"
+				// branch of its own, kept after the run while it exists.
+				if snap.Worktree.Exists {
+					detail += " · 分支 " + snap.Worktree.Branch
+					if snap.Worktree.Dir != "" {
+						detail += "（" + truncate(snap.Worktree.Dir, 48) + "）"
+					}
+				} else {
+					detail += " · worktree 已删除"
 				}
 			}
 			rows = append(rows, dialogRow{Label: label, Detail: detail})

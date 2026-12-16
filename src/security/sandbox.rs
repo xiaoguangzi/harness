@@ -15,6 +15,7 @@
 //! cannot loosen it.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::hash::BuildHasher;
 use std::path::{Component, Path, PathBuf};
@@ -132,7 +133,7 @@ struct Rule {
     access: Access,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Sandbox {
     backend: Backend,
     cwd: PathBuf,
@@ -148,9 +149,41 @@ pub struct Sandbox {
 
 static ACTIVE: OnceLock<Sandbox> = OnceLock::new();
 
+tokio::task_local! {
+    /// The sandbox a worktree subagent runs under: the process's sandbox,
+    /// with writes confined to its worktree and the repository metadata
+    /// that git needs.
+    static SCOPED: &'static Sandbox;
+}
+
 /// The sandbox, if it is on.
 pub fn active() -> Option<&'static Sandbox> {
+    if let Ok(scoped) = SCOPED.try_with(|sandbox| *sandbox) {
+        return Some(scoped);
+    }
     ACTIVE.get()
+}
+
+/// Runs `future` under `sandbox`, for a worktree subagent.
+pub async fn scope<F: std::future::Future>(sandbox: &'static Sandbox, future: F) -> F::Output {
+    SCOPED.scope(sandbox, future).await
+}
+
+/// The sandbox for one worktree subagent, cached by its worktree: writes
+/// may reach that worktree and the repository's git metadata, and not the
+/// main checkout or another worktree.
+pub fn for_worktree(worktree: &Path, root: &Path, repo: &Path, common: &Path) -> Option<&'static Sandbox> {
+    let base = ACTIVE.get()?;
+    let key = resolve(worktree);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static Sandbox>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sandbox) = cache.get(&key) {
+        return Some(*sandbox);
+    }
+    let sandbox: &'static Sandbox = Box::leak(Box::new(base.confined(worktree, root, repo, common)));
+    cache.insert(key, sandbox);
+    Some(sandbox)
 }
 
 /// Takes `--sandbox` and `--no-sandbox` out of the command line.
@@ -192,6 +225,14 @@ pub async fn init(flag: Option<bool>, config: &Config) -> Result<Option<&'static
     }
     let cwd = std::env::current_dir().context("finding the working directory")?;
     let mut sandbox = Sandbox::new(Backend::native()?, &cwd, home.as_deref(), config);
+    // Worktrees live outside the working directory (under ~/.harness by
+    // default) and are the main agent's to manage; the ownership files are
+    // not for commands to touch.
+    let (worktree_root, worktree_owners) = crate::subagent::worktree::sandbox_paths();
+    sandbox.add_rule(&worktree_root, Access::Write);
+    if let Some(owners) = worktree_owners {
+        sandbox.add_rule(&owners, Access::Hidden);
+    }
     sandbox.startup = sandbox.probe().await?;
     Ok(Some(ACTIVE.get_or_init(|| sandbox)))
 }
@@ -239,6 +280,51 @@ impl Sandbox {
         unique.sort_by_key(|r| r.path.components().count());
         let auto_allow_bash = config.auto_allow_bash.unwrap_or(true);
         Self { backend, cwd, network: config.network, rules: unique, auto_allow_bash, startup: Duration::ZERO }
+    }
+
+    fn add_rule(&mut self, path: &Path, access: Access) {
+        let path = resolve(path);
+        self.rules.retain(|rule| rule.path != path);
+        self.rules.push(Rule { path, access });
+        self.rules.sort_by_key(|rule| rule.path.components().count());
+    }
+
+    /// The same sandbox for a worktree subagent: its worktree, and the
+    /// shared git metadata it needs to commit, may be written; the main
+    /// checkout and every other worktree may not.
+    fn confined(&self, worktree: &Path, root: &Path, repo: &Path, common: &Path) -> Sandbox {
+        let mut sandbox = self.clone();
+        sandbox.add_rule(repo, Access::ReadOnly { stand_in: StandIn::Nothing });
+        sandbox.add_rule(root, Access::ReadOnly { stand_in: StandIn::Nothing });
+        sandbox.add_rule(worktree, Access::Write);
+        sandbox.add_rule(common, Access::Write);
+        sandbox.protect_git(common);
+        sandbox
+    }
+
+    /// The repository's own git metadata that runs programs or names what
+    /// git reads, including the metadata of its linked worktrees.
+    fn protect_git(&mut self, common: &Path) {
+        let git = resolve(common);
+        self.add_rule(&git.join("hooks"), Access::ReadOnly { stand_in: StandIn::Dir });
+        self.add_rule(&git.join("config"), Access::ReadOnly { stand_in: StandIn::File });
+        self.add_rule(&git.join("config.worktree"), Access::ReadOnly { stand_in: StandIn::File });
+        self.add_rule(&git.join("commondir"), Access::ReadOnly { stand_in: StandIn::Here });
+        self.add_rule(&git.join("index"), Access::ReadOnly { stand_in: StandIn::Nothing });
+        self.add_rule(&git.join("HEAD"), Access::ReadOnly { stand_in: StandIn::Nothing });
+        let worktrees = git.join("worktrees");
+        let Ok(entries) = std::fs::read_dir(&worktrees) else { return };
+        self.add_rule(&worktrees, Access::Pinned);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let dir = entry.path();
+            for (name, stand_in) in WORKTREE_PROTECTED {
+                self.add_rule(&dir.join(name), Access::ReadOnly { stand_in });
+            }
+            self.add_rule(&dir, Access::Pinned);
+        }
     }
 
     /// Runs `true` in the sandbox, to fail at startup rather than on every
@@ -772,6 +858,24 @@ mod tests {
         // bwrap's own stand-in would be empty, which stops git.
         assert!(!args.contains(&format!("{c}/.git/commondir")), "{args}");
         assert!(!cwd.join(".git/commondir").exists());
+    }
+
+    #[test]
+    fn a_worktree_sandbox_writes_its_worktree_and_git_metadata_only() {
+        let dir = repo();
+        let cwd = resolve(dir.path());
+        let root = cwd.join("worktrees");
+        let worktree = root.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let base = sandbox(Backend::Seatbelt, &cwd, "{}");
+        let confined = base.confined(&worktree, &root, &cwd, &cwd.join(".git"));
+        assert!(confined.check_write(&worktree.join("src/main.rs")).is_ok());
+        assert!(confined.check_write(&cwd.join("src/main.rs")).unwrap_err().contains("read-only"));
+        assert!(confined.check_write(&root.join("other/src/main.rs")).unwrap_err().contains("read-only"));
+        assert!(confined.check_write(&cwd.join(".git/worktrees/wt/index")).is_ok());
+        assert!(confined.check_write(&cwd.join(".git/hooks/pre-commit")).unwrap_err().contains("read-only"));
+        assert!(confined.check_write(&cwd.join(".git/index")).unwrap_err().contains("read-only"));
+        assert!(confined.check_write(&cwd.join(".git/refs/heads/main")).is_ok());
     }
 
     #[test]

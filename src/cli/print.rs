@@ -17,7 +17,7 @@ use crate::subagent::AgentDef;
 use crate::tools::ToolRegistry;
 
 pub(super) fn banner(agent: &Agent, skills: &[Skill], env: &Env, out: &Output) {
-    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    let cwd = crate::tools::workdir::get().display().to_string();
     let home = std::env::var("HOME").unwrap_or_default();
     let cwd = match cwd.strip_prefix(&home) {
         Some(rest) if !home.is_empty() => format!("~{rest}"),
@@ -320,6 +320,9 @@ pub(super) fn tasks(out: &Output, subagents: &[Value], shells: &[(String, String
         ];
         if s["background"] == true {
             info.push("background".into());
+        }
+        if let Some(worktree) = s["worktree"].as_object().filter(|worktree| worktree["exists"] != false) {
+            info.push(format!("worktree {}", worktree["branch"].as_str().unwrap_or("")));
         }
         if let Some(last) = s["last_call"].as_str().filter(|_| status == "running") {
             info.push(format!("latest {}", text::printable(last)));

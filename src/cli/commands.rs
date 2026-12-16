@@ -447,7 +447,7 @@ fn task_items(view: &View, running_only: bool) -> Vec<(String, Item)> {
         let id = s["id"].as_str().unwrap_or("").to_string();
         let (model, time) = (s["model"].as_str().unwrap_or(""), output::elapsed(s["seconds"].as_u64().unwrap_or(0)));
         let label = s["label"].as_str().unwrap_or("");
-        let item = Item::new(&id, format!("{status} · {label} · {time}"))
+        let mut item = Item::new(&id, format!("{status} · {label} · {time}"))
             .mark(mark(running, status))
             .field("Task", label)
             .field("Status", status)
@@ -456,6 +456,18 @@ fn task_items(view: &View, running_only: bool) -> Vec<(String, Item)> {
             .field("Time", time)
             .field("Latest call", s["last_call"].as_str().unwrap_or("—"))
             .field("Runs in", if s["background"] == true { "the background" } else { "the foreground" });
+        if let Some(worktree) = s["worktree"].as_object() {
+            let branch = worktree["branch"].as_str().unwrap_or("");
+            let dir = worktree["dir"].as_str().unwrap_or("");
+            item = item.field(
+                "Worktree",
+                if worktree["exists"] == false {
+                    format!("{branch} (removed)")
+                } else {
+                    format!("{branch} ({dir})")
+                },
+            );
+        }
         items.push((id, item));
     }
     for (id, command, running) in view.shells.list() {

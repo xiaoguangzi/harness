@@ -505,7 +505,7 @@ func (a *app) subagentRow(it *chatItem) {
 				})
 				// An isolated subagent's changes live on its worktree's
 				// branch, not in the checkout: name where they are.
-				ui.Show(func() bool { return it.Sub.Get().WorktreeBranch != "" }, func() {
+				ui.Show(func() bool { return it.Sub.Get().WorktreeBranch != "" && it.Sub.Get().WorktreeExists }, func() {
 					ui.Text(func() string { return "分支 " + it.Sub.Get().WorktreeBranch }).
 						Style(pillStyle, tinyStyle, s.SingleLine(true)).
 						Tooltip(func() string {

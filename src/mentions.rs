@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::llm::Message;
 use crate::tools::{FileTracker, number_lines};
+use crate::tools::workdir;
 
 const MAX_TEXT_LINES: usize = 2000;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
@@ -133,7 +134,10 @@ fn resolve(token: &str) -> Option<Mention> {
     }
     cuts.into_iter()
         .filter_map(|cut| parse_mention(&token[..cut]))
-        .find(|m| Path::new(&m.path).exists())
+        .find_map(|m| {
+            let path = workdir::resolve(&m.path);
+            Path::new(&path).exists().then_some(Mention { path, lines: m.lines })
+        })
 }
 
 /// Splits an optional `#L<start>[-<end>]` suffix off a path.
@@ -278,7 +282,7 @@ pub fn reattach(path: &Path, max_bytes: usize, files: &FileTracker) -> Option<Va
         body.truncate(cut);
         shown = body.lines().count();
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd = workdir::get();
     let name = path.strip_prefix(&cwd).unwrap_or(path).display();
     let (attr, note) = match shown < total {
         true => (format!(" lines=\"1-{shown}\""), format!("... ({total} lines in all; read the rest if you need it)\n")),

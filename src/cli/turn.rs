@@ -241,7 +241,7 @@ pub(super) fn paste_clipboard(out: &Output) {
     match clipboard::read() {
         Ok(Some(Clip::Image(image))) => { out.edit_input(|typing| typing.draft.paste_image(image)); }
         Ok(Some(Clip::Files(paths))) => {
-            let cwd = std::env::current_dir().unwrap_or_default();
+            let cwd = crate::tools::workdir::get();
             out.edit_input(|typing| typing.draft.paste(&repl::file_mentions(&paths, &cwd)));
         }
         Ok(None) => {

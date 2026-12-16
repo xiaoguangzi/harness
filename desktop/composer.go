@@ -30,6 +30,11 @@ func (a *app) composer() {
 				a.iconButton(iconAttach, "引用文件…", a.attachFiles)
 				a.modelPicker()
 				a.modePicker()
+				ui.Show(func() bool { return a.selected.Get() == 0 }, func() {
+					ui.Checkbox(a.worktreeChoice, "worktree").
+						Style(s.FontSize(12)).
+						Tooltip("在独立的 git worktree 和分支里运行这个任务，不改动当前检出")
+				})
 				ui.Box().Style(s.Grow(1))
 				ui.Show(a.busy.Get, func() { ui.Spinner() })
 				ui.Show(a.canStop, func() {

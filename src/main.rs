@@ -17,7 +17,7 @@ mod web;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 use agent::Agent;
@@ -48,6 +48,7 @@ Options:
       --plugin-dir DIR Load the plugin in DIR as well (repeatable)
       --check-plugins Load the plugins, report what loaded and what not, and exit
       --bare          Start without plugins, hooks, MCP servers, skills, custom agents and AGENTS.md
+      --worktree[=NAME]  Work in a git worktree of the repository, on branch harness/NAME
       --permission-mode MODE  default, acceptEdits, plan or bypassPermissions (see the permissions settings)
       --advisor MODEL The model to consult at decision points for this run (opus, fable, sonnet, a model id, or off)
       --output-format FORMAT  One-shot output: text (default), json or stream-json
@@ -100,6 +101,7 @@ async fn main() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let (plugin_dirs, args) = plugins::parse_flag(args)?;
+    let (worktree_flag, args) = subagent::worktree::parse_flag(args)?;
     let mut settings = Settings::load()?;
     let bare = args.iter().any(|a| a == "--bare");
     let args: Vec<String> = args.into_iter().filter(|a| a != "--bare").collect();
@@ -117,7 +119,7 @@ async fn main() -> Result<ExitCode> {
         warn(format!("{} is no longer read; move its settings into ~/.harness/settings.json", file.display()));
     }
     if args.iter().any(|a| a == "--check-plugins") {
-        if args.len() > 1 || prompt.is_some() {
+        if args.len() > 1 || prompt.is_some() || worktree_flag.is_some() {
             anyhow::bail!("--check-plugins takes no other arguments");
         }
         return Ok(setup::check_plugins(&settings, &plugin_dirs).await);
@@ -135,6 +137,7 @@ async fn main() -> Result<ExitCode> {
     cli::status_line::set(settings.status_line.take());
     let (advisor_flag, args) = llm::advisor::parse_flag(args)?;
     let (sandbox_flag, args) = sandbox::parse_flag(args);
+    subagent::worktree::configure(std::mem::take(&mut settings.worktree));
     sandbox::init(sandbox_flag, &settings.sandbox).await?;
     // MCP servers connect in the background: the REPL waits for them only
     // once the first prompt is in.
@@ -148,6 +151,9 @@ async fn main() -> Result<ExitCode> {
     let web_addr = web::parse_flag(&args)?;
     if web_addr.is_some() && prompt.is_some() {
         anyhow::bail!("--web takes no other arguments");
+    }
+    if web_addr.is_some() && worktree_flag.is_some() {
+        anyhow::bail!("--worktree cannot be used with --web (start a task in a worktree from the task page instead)");
     }
     // The web UI can fix a missing or broken provider setup, so it starts
     // without one.
@@ -182,10 +188,35 @@ async fn main() -> Result<ExitCode> {
     if env.mcp_connecting().is_none() {
         env.unknown_agent_tools(&client).iter().for_each(warn);
     }
-    let (registry, system) = env.conversation(&client);
+    let worktree = if let Some(name) = worktree_flag {
+        let cwd = std::env::current_dir().context("finding the working directory")?;
+        let name = name.unwrap_or_else(crate::session::new_id);
+        Some(subagent::worktree::Worktree::create(&cwd, &name)?)
+    } else {
+        None
+    };
+    if let Some(tree) = &worktree {
+        eprintln!("Working in git worktree {} (branch `{}`).", tree.dir.display(), tree.branch);
+    }
+    let (registry, system) = crate::tools::workdir::sync(worktree.as_ref().map(|tree| tree.workdir.clone()), || env.conversation(&client));
     let mut agent = Agent::new(client, registry, system);
     agent.set_git_status(true);
-    let result = cli::run(&mut agent, args, prompt, &mut env, out).await;
+    let run = Box::pin(cli::run(&mut agent, args, prompt, &mut env, out));
+    let result = match &worktree {
+        Some(tree) => subagent::worktree::scope(tree, run).await,
+        None => run.await,
+    };
+    if let Some(tree) = &worktree {
+        let keep = agent.shells().list().iter().any(|(_, _, running)| *running)
+            || agent.subagents().list().iter().any(|subagent| subagent["status"] == "running");
+        let _ = tree.settle(keep);
+        if tree.dir.exists() {
+            eprintln!("Worktree kept at {} (branch `{}`).", tree.dir.display(), tree.branch);
+            eprintln!("Its changes are not in your current checkout; review or merge them there.");
+        } else {
+            eprintln!("Worktree removed (no changes).");
+        }
+    }
     // The agent's tools hold the MCP connections; release them first.
     drop(agent);
     env.shutdown().await;

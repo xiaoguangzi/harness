@@ -65,6 +65,9 @@ The composer works like the CLI's input box:
   menu, choose an effort level, or set the subagent model. A running task
   switches at once; a new conversation carries the choice into its first
   message.
+- A new conversation can be started in a git worktree of its own with the
+  **worktree** checkbox beside the pickers; the task's subagents inherit
+  that worktree, and an isolated subagent's card names its branch.
 - `/` opens the command menu: the built-in commands (`/model`, `/effort`,
   `/clear`, `/compact`, `/init`, `/resume`, `/rewind`, `/tools`, `/skills`,
   `/agents`, `/mcp`, `/plugins`, `/tasks`, `/stop`, `/permissions`,
