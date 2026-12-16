@@ -120,7 +120,7 @@ func TestDeepSeekKeyField(t *testing.T) {
 	if !tt.HasText("DeepSeek API Key") {
 		t.Fatalf("the tab did not render its field; have %v", tt.Texts())
 	}
-	if err := tt.Focus("留空则用环境里的 DEEPSEEK_API_KEY；支持 ${ENV_VAR}"); err != nil {
+	if err := tt.Focus("sk-… 或 ${DEEPSEEK_API_KEY}"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Key(ui.Cmd, ui.KeyA)
@@ -347,12 +347,19 @@ func TestExpandEnv(t *testing.T) {
 	}
 }
 
-// TestMergeModelLines checks that fetching keeps the models already listed
-// and appends only the ids not held yet.
-func TestMergeModelLines(t *testing.T) {
-	got := mergeModelLines("claude-opus-5\nclaude-sonnet-4", []string{"claude-sonnet-4", "claude-haiku-4", ""})
-	if want := "claude-opus-5\nclaude-sonnet-4\nclaude-haiku-4"; got != want {
-		t.Errorf("mergeModelLines = %q, want %q", got, want)
+// TestProviderPickCandidates checks that the picker offers the models
+// already in the field first, then the fetched ones, without duplicates.
+func TestProviderPickCandidates(t *testing.T) {
+	got := providerPickCandidates(providerModelList("claude-opus-5\nclaude-sonnet-4"), []string{"claude-sonnet-4", "claude-haiku-4", ""})
+	want := []string{"claude-opus-5", "claude-sonnet-4", "claude-haiku-4"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("providerPickCandidates = %v, want %v", got, want)
+	}
+	if got := filterProviderModels(want, "SONNET"); !reflect.DeepEqual(got, []string{"claude-sonnet-4"}) {
+		t.Errorf("filterProviderModels = %v", got)
+	}
+	if got := filterProviderModels(want, " "); !reflect.DeepEqual(got, want) {
+		t.Errorf("blank filter = %v, want %v", got, want)
 	}
 }
 
@@ -428,7 +435,66 @@ func TestFetchDialogModelsNeedsURL(t *testing.T) {
 	if a.providerDlgFetchErr.Get() == "" {
 		t.Error("fetching without a base URL set no error")
 	}
-	if a.providerDlgFetching.Get() {
-		t.Error("fetching left the button busy")
+}
+
+// TestProviderModelPicker checks that fetching opens a picker instead of
+// writing every fetched model into the field: the field changes only when
+// the picker is confirmed, and only the checked models are written back.
+func TestProviderModelPicker(t *testing.T) {
+	a := testApp()
+	a.phase.Set("ready")
+	a.workspace.Set(t.TempDir())
+	a.providerAsk.Set(true)
+	a.providerDlgModels.Set("m1\ncustom")
+	current := providerModelList(a.providerDlgModels.Get())
+	a.resetProviderPickChecks(current)
+	a.setProviderPick(current, []string{"m2", "m1"})
+	a.providerPickQuery.Set("")
+	a.providerPickErr.Set("")
+	a.providerPickBusy.Set(false)
+	a.providerPickAsk.Set(true)
+
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.Frame()
+	if !tt.HasText("选择模型") {
+		t.Fatalf("picker not shown; have %v", tt.Texts())
+	}
+	if !tt.Checked("m1") || !tt.Checked("custom") || tt.Checked("m2") {
+		t.Errorf("initial checks: m1=%v custom=%v m2=%v",
+			tt.Checked("m1"), tt.Checked("custom"), tt.Checked("m2"))
+	}
+	if got := a.providerDlgModels.Peek(); got != "m1\ncustom" {
+		t.Errorf("fetching already rewrote the field: %q", got)
+	}
+	if err := tt.Click("清空"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.providerPickCount.Peek(); got != 0 {
+		t.Errorf("after 清空 the count is %d", got)
+	}
+	if err := tt.Click("全选"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.providerPickCount.Peek(); got != 3 {
+		t.Errorf("after 全选 the count is %d", got)
+	}
+	if err := tt.Click("m1"); err != nil {
+		t.Fatal(err)
+	}
+	if tt.Checked("m1") || !tt.Checked("m2") || !tt.Checked("custom") {
+		t.Errorf("after unchecking m1: m1=%v custom=%v m2=%v",
+			tt.Checked("m1"), tt.Checked("custom"), tt.Checked("m2"))
+	}
+	if err := tt.Click("确定"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.providerDlgModels.Peek(); got != "custom\nm2" {
+		t.Errorf("confirmed models %q, want %q", got, "custom\nm2")
+	}
+	if a.providerPickAsk.Peek() {
+		t.Error("the picker stayed open after 确定")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("signals read outside bindings at %v", u)
 	}
 }

@@ -75,6 +75,149 @@ func docEntriesEqual(a, b []docEntry) bool {
 // settingsTabJSON is the tab index of the raw JSON editor.
 const settingsTabJSON = 7
 
+// The settings dialog is a two-pane window: the sections on the left, the
+// chosen one's fields on the right. Its cards group related rows, with a
+// quiet header for each group and the save bar fixed at the bottom.
+var (
+	settingsPanelStyle = s.Of(
+		s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(1000), s.MaxHeight(760),
+		s.Padding(0), s.Gap(0), s.Radius(16), s.Overflow(s.Clip),
+		s.BorderWidth(1), s.BorderColor(hairline),
+		s.Shadow(s.BoxShadow{Y: 14, Blur: 44, Color: shadowMedium}),
+	)
+	settingsNavStyle = s.Of(
+		s.Width(204), s.Height(s.Fill), s.MinHeight(0), s.Gap(0),
+		s.Background(sidebarBg), s.BorderWidth(0, 1, 0, 0), s.BorderColor(hairline),
+	)
+	settingsNavItemStyle = s.Of(
+		s.Width(s.Fill), s.MinHeight(32), s.Padding(6, 9), s.Radius(8),
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(9), s.Justify(s.Start),
+		s.Background(s.RGBA(0, 0, 0, 0)), s.BorderWidth(0), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(sidebarHover)), s.Pressed(s.Background(sidebarHover)),
+	)
+	settingsNavActiveStyle = s.Of(s.Background(selectionBg))
+	settingsNavGroupStyle  = s.Of(
+		s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+		s.LetterSpacing(0.4), s.Padding(12, 10, 4, 10), s.SingleLine(true),
+	)
+	settingsContentStyle = s.Of(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0))
+	settingsHeaderStyle  = s.Of(s.Padding(14, 22, 12, 22), s.Gap(12), s.Align(s.Start))
+	settingsFooterStyle  = s.Of(s.Padding(12, 22, 14, 22), s.Gap(8))
+	settingsScrollStyle  = s.Of(s.Gap(18), s.Padding(16, 22, 18, 22))
+	settingsGroupStyle   = s.Of(
+		s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+		s.LetterSpacing(0.2), s.SingleLine(true),
+	)
+	settingsCardStyle = s.Of(
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline),
+		s.Radius(12), s.Gap(0), s.Overflow(s.Clip),
+	)
+	settingsBlockStyle = s.Of(
+		s.Padding(11, 13), s.Radius(12), s.BorderWidth(1), s.BorderColor(hairline),
+		s.Background(s.Palette.Surface), s.Gap(6),
+	)
+	settingsEmptyStyle = s.Of(
+		s.Padding(16), s.Radius(12), s.BorderWidth(1), s.BorderColor(hairline),
+		s.Background(s.Palette.Surface), s.Align(s.Center), s.Justify(s.Center),
+	)
+	settingsCardRowStyle  = s.Of(s.Padding(10, 13), s.Gap(10), s.Align(s.Center), s.MinWidth(0))
+	settingsFieldRowStyle = s.Of(s.Padding(12, 14), s.Gap(16), s.Align(s.Center), s.MinWidth(0))
+	settingsIconTileStyle = s.Of(
+		s.Width(26), s.Height(26), s.Radius(7), flexCenter,
+		s.Background(s.Palette.SurfaceHover), s.NoShrink(true),
+	)
+	settingsInputStyle = s.Of(
+		s.Background(s.Palette.Background), s.FontSize(12.5), s.MinHeight(30),
+	)
+)
+
+// settingsSectionMeta is the title and the one-line description the
+// dialog's header shows for a section.
+func settingsSectionMeta(tab int) (title, desc string) {
+	switch tab {
+	case 0:
+		return "模型配置", "默认模型、思考强度、顾问模型，以及模型供应商与它们的模型列表。"
+	case 1:
+		return "MCP 服务", "MCP 服务保存在 settings.json 的 mcpServers 里；改动在重启 harness 服务后生效。"
+	case 2:
+		return "插件", "插件由 harness 服务安装和管理，改动在重启服务后生效。"
+	case 3:
+		return "技能", "技能是技能目录下的 SKILL.md；在对话里用 /名称 调用。要增删技能，编辑对应目录。"
+	case 4:
+		return "Agents", "Agent 是 .harness/agents 或 .claude/agents 目录下的定义文件；要增删 Agent，编辑对应目录。"
+	case 5:
+		return "工具", "服务器向模型提供的全部工具；只读工具不会修改文件或执行命令。"
+	case 6:
+		return "DeepSeek", "deepseek_search 和 deepseek_fetch 用的 API Key，保存在 settings.json 的 deepseek.api_key 里，与模型供应商无关；密钥不会进入模型执行的 shell 命令。"
+	case settingsTabJSON:
+		return "JSON", "直接编辑 settings.json（保存时整个文件写回）。MCP、沙箱等改动需重启服务生效。"
+	}
+	return "设置", ""
+}
+
+// settingsSectionHead is a group's heading inside the content pane, with
+// optional actions or a count on its right.
+func settingsSectionHead(title string, trailing func()) {
+	ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+		ui.Text(title).Style(settingsGroupStyle, s.Grow(1))
+		if trailing != nil {
+			trailing()
+		}
+	})
+}
+
+// settingsChipButton is a quiet outlined button in a group's heading.
+func settingsChipButton(label string, svg *ui.SVG, onClick func()) ui.Element {
+	return ui.Button("").Label(label).Style(softChipStyle, s.Gap(5), s.FontSize(12)).
+		OnClick(onClick).Children(func() {
+		if svg != nil {
+			ui.Icon(svg).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+		}
+		ui.Text(label).Style(s.FontSize(12), s.TextColor(s.Palette.Text))
+	})
+}
+
+// settingsEmpty is the calm placeholder a section shows when it has no
+// entries.
+func settingsEmpty(text string) {
+	ui.Row().Style(settingsEmptyStyle).Children(func() {
+		ui.Text(text).Style(smallStyle)
+	})
+}
+
+// settingsErrorBanner shows a reactive error in the settings dialogs'
+// danger strip.
+func settingsErrorBanner(message func() string) {
+	ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Padding(8, 10), s.Radius(8),
+		s.Background(dangerSoft)).Children(func() {
+		ui.Icon(iconWarning).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Danger))
+		ui.Text(message).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.Grow(1), s.MinWidth(0))
+	})
+}
+
+// settingsIconTile is a list row's small leading icon.
+func settingsIconTile(svg *ui.SVG) ui.Element {
+	return ui.Row().Style(settingsIconTileStyle).Children(func() {
+		ui.Icon(svg).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+	})
+}
+
+// notLast is true while current is not the last key of list, so a row
+// draws its divider only between rows.
+func notLast[T any](list func() []T, key func(T) string, current string) func() bool {
+	return func() bool {
+		items := list()
+		return len(items) > 0 && key(items[len(items)-1]) != current
+	}
+}
+
+// settingsScroll wraps a section's body in the pane's scrolling area.
+func settingsScroll(fn func()) {
+	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(settingsScrollStyle).Children(fn)
+	})
+}
+
 // openSettings fetches the server's view of itself and opens the dialog.
 func (a *app) openSettings() {
 	cl := a.client()
@@ -123,6 +266,7 @@ func (a *app) fetchSettingsTools() {
 // loadSettings parses the settings file into the dialog's state.
 func (a *app) loadSettings(info *Info) {
 	a.info.Set(info)
+	a.configPath.Set(info.Config.Path)
 	text := info.Config.Text
 	if strings.TrimSpace(text) == "" {
 		text = "{}"
@@ -380,9 +524,11 @@ func (a *app) saveProviderDialog() {
 	a.providerAsk.Set(false)
 }
 
-// fetchDialogModels asks the provider in the dialog's fields for its model
-// list, as the CLI's `harness provider sync` does, and merges what comes
-// back into the dialog's models field.
+// fetchDialogModels opens the model picker for the provider in the dialog
+// and asks it for its /v1/models list, as the CLI's `harness provider sync`
+// does. The picker lists the provider's models beside the ones already
+// filled in, and only the models checked there reach the dialog's model
+// field when it is confirmed.
 func (a *app) fetchDialogModels() {
 	baseURL := strings.TrimSpace(expandEnv(a.providerDlgBaseURL.Get()))
 	if baseURL == "" {
@@ -391,22 +537,142 @@ func (a *app) fetchDialogModels() {
 	}
 	apiKey := strings.TrimSpace(expandEnv(a.providerDlgAPIKey.Get()))
 	protocol := strings.TrimSpace(a.providerDlgProtocol.Get())
+	current := providerModelList(a.providerDlgModels.Get())
 	a.providerDlgFetchErr.Set("")
-	a.providerDlgFetching.Set(true)
+	a.providerPickErr.Set("")
+	a.providerPickQuery.Set("")
+	a.providerPickModels.Set(nil)
+	a.providerPickBusy.Set(true)
+	a.resetProviderPickChecks(current)
+	a.providerPickAsk.Set(true)
+	a.providerPickGen++
+	gen := a.providerPickGen
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		models, err := listProviderModels(ctx, protocol, baseURL, apiKey)
 		a.post(func() {
-			a.providerDlgFetching.Set(false)
-			if err != nil {
-				a.providerDlgFetchErr.Set(err.Error())
+			if gen != a.providerPickGen {
 				return
 			}
-			a.providerDlgModels.Set(mergeModelLines(a.providerDlgModels.Get(), models))
-			a.toast(fmt.Sprintf("获取到 %d 个模型", len(models)))
+			a.providerPickBusy.Set(false)
+			if err != nil {
+				a.providerPickErr.Set(err.Error())
+				return
+			}
+			a.setProviderPick(current, models)
 		})
 	}()
+}
+
+// providerModelList reads the dialog's model field as the ordered, unique
+// list of model ids it names.
+func providerModelList(text string) []string {
+	return providerPickCandidates(nil, strings.Split(text, "\n"))
+}
+
+// providerPickCandidates lists the models the picker offers: the ones the
+// field already names, then the fetched ones it does not name yet.
+func providerPickCandidates(current, fetched []string) []string {
+	out := make([]string, 0, len(current)+len(fetched))
+	seen := map[string]bool{}
+	for _, list := range [][]string{current, fetched} {
+		for _, name := range list {
+			name = strings.TrimSpace(name)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// filterProviderModels keeps the models whose id contains query.
+func filterProviderModels(models []string, query string) []string {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return models
+	}
+	out := make([]string, 0, len(models))
+	for _, model := range models {
+		if strings.Contains(strings.ToLower(model), q) {
+			out = append(out, model)
+		}
+	}
+	return out
+}
+
+// providerPickCheck is the checked state of one model in the picker.
+func (a *app) providerPickCheck(name string) *ui.Signal[bool] {
+	sig := a.providerPickChecks[name]
+	if sig == nil {
+		sig = ui.NewSignal(false)
+		a.providerPickChecks[name] = sig
+	}
+	return sig
+}
+
+// resetProviderPickChecks starts a fetch with the field's current models
+// checked and everything else unchecked.
+func (a *app) resetProviderPickChecks(current []string) {
+	a.clearProviderPick()
+	for _, name := range current {
+		a.providerPickCheck(name).Set(true)
+	}
+	a.updateProviderPickCount()
+}
+
+// setProviderPick shows the field's models and the fetched ones in the
+// picker; the ones the field already names stay checked.
+func (a *app) setProviderPick(current, fetched []string) {
+	all := providerPickCandidates(current, fetched)
+	for _, name := range all {
+		a.providerPickCheck(name)
+	}
+	a.providerPickModels.Set(all)
+	a.updateProviderPickCount()
+}
+
+// updateProviderPickCount refreshes the picker's checked total.
+func (a *app) updateProviderPickCount() {
+	n := 0
+	for _, sig := range a.providerPickChecks {
+		if sig.Peek() {
+			n++
+		}
+	}
+	a.providerPickCount.Set(n)
+}
+
+// selectAllProviderPick checks every model the picker holds.
+func (a *app) selectAllProviderPick() {
+	for _, name := range a.providerPickModels.Peek() {
+		a.providerPickCheck(name).Set(true)
+	}
+	a.updateProviderPickCount()
+}
+
+// clearProviderPick unchecks every model the picker holds.
+func (a *app) clearProviderPick() {
+	for _, sig := range a.providerPickChecks {
+		sig.Set(false)
+	}
+	a.providerPickCount.Set(0)
+}
+
+// applyProviderPick writes the checked models back into the provider
+// dialog's model field.
+func (a *app) applyProviderPick() {
+	var picked []string
+	for _, name := range a.providerPickModels.Peek() {
+		if sig := a.providerPickChecks[name]; sig != nil && sig.Peek() {
+			picked = append(picked, name)
+		}
+	}
+	a.providerDlgModels.Set(strings.Join(picked, "\n"))
+	a.providerPickAsk.Set(false)
 }
 
 // removeProvider drops a provider from the settings file.
@@ -508,35 +774,109 @@ func (a *app) settingsDialog() {
 	ui.Dialog(a.settingsAsk, func(panel ui.Element) {
 		// The panel fills the window up to a cap, so the panes' fields
 		// stay inside the dialog however the window is sized.
-		panel.Style(s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(920), s.MaxHeight(700),
-			dialogPanelStyle)
+		panel.Style(settingsPanelStyle)
 		panel.Children(func() { a.settingsPane() })
 	})
 }
 
 func (a *app) settingsPane() {
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(8)).Children(func() {
-		ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Gap(0)).Children(func() {
+		a.settingsNav()
+		ui.Column().Style(settingsContentStyle).Children(func() {
+			a.settingsHeader()
+			ui.Box().Style(dividerStyle)
+			ui.TabPanels(a.settingsTab,
+				a.settingsModelsPane, a.settingsMcpPane, a.settingsPluginsPane,
+				a.settingsSkillsPane, a.settingsAgentsPane, a.settingsToolsPane,
+				a.settingsDeepSeekPane, a.settingsJsonPane,
+			)
+			ui.Box().Style(dividerStyle)
+			a.settingsFooter()
+		})
+	})
+}
+
+// settingsNav is the dialog's left column: the sections, grouped by what
+// they configure, with the chosen one tinted in the accent.
+func (a *app) settingsNav() {
+	ui.Column().Style(settingsNavStyle).Children(func() {
+		ui.Row().Style(s.Padding(14, 14, 11, 16), s.Gap(10), s.Align(s.Center)).Children(func() {
 			ui.Row().Style(iconBadgeStyle).Children(func() {
 				ui.Icon(iconSettings).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Accent))
 			})
-			ui.Column().Style(s.Grow(1), s.Gap(1), s.MinWidth(0)).Children(func() {
-				ui.Text("设置").Style(s.FontSize(17), s.FontWeight(s.Semibold))
-				ui.Text(func() string { return a.configPath.Get() }).
-					Style(tinyStyle, s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()
+			ui.Text("设置").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
+		})
+		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Padding(8, 10, 12, 10), s.Gap(1)).Children(func() {
+				ui.Text("模型").Style(settingsNavGroupStyle)
+				a.settingsNavItem("模型配置", iconModel, 0)
+				a.settingsNavItem("DeepSeek", iconKey, 6)
+				ui.Text("扩展").Style(settingsNavGroupStyle)
+				a.settingsNavItem("MCP 服务", iconPlug, 1)
+				a.settingsNavItem("插件", iconPuzzle, 2)
+				a.settingsNavItem("技能", iconBook, 3)
+				a.settingsNavItem("Agents", iconAgent, 4)
+				a.settingsNavItem("工具", iconWrench, 5)
+				ui.Text("高级").Style(settingsNavGroupStyle)
+				a.settingsNavItem("JSON", iconBraces, 7)
 			})
-			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).OnClick(func() { a.settingsAsk.Set(false) })
 		})
-		ui.Tabs(a.settingsTab, "模型配置", "MCP 服务", "插件", "技能", "Agents", "工具", "DeepSeek", "JSON")
-		ui.TabPanels(a.settingsTab,
-			a.settingsModelsPane, a.settingsMcpPane, a.settingsPluginsPane,
-			a.settingsSkillsPane, a.settingsAgentsPane, a.settingsToolsPane,
-			a.settingsDeepSeekPane, a.settingsJsonPane,
-		)
+	})
+}
+
+// settingsNavItem is one section in the left column.
+func (a *app) settingsNavItem(label string, svg *ui.SVG, index int) {
+	active := func() bool { return a.settingsTab.Get() == index }
+	ui.Button("").Label(label).Style(settingsNavItemStyle, s.Dynamic(func() s.Attr {
+		if active() {
+			return settingsNavActiveStyle
+		}
+		return s.Of()
+	})).OnClick(func() { a.settingsTab.Set(index) }).Children(func() {
+		ui.Icon(svg).Style(s.Width(15), s.Height(15), s.Dynamic(func() s.Attr {
+			if active() {
+				return s.TextColor(s.Palette.Accent)
+			}
+			return s.TextColor(s.Palette.TextMuted)
+		}))
+		ui.Text(label).Style(s.FontSize(13), s.Dynamic(func() s.Attr {
+			if active() {
+				return s.Of(s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+			}
+			return s.TextColor(s.Palette.Text)
+		}))
+	})
+}
+
+// settingsHeader names the chosen section and explains what it holds,
+// with the dialog's close control at the right.
+func (a *app) settingsHeader() {
+	ui.Row().Style(settingsHeaderStyle).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+			ui.Text(func() string {
+				title, _ := settingsSectionMeta(a.settingsTab.Get())
+				return title
+			}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.SingleLine(true))
+			ui.Text(func() string {
+				_, desc := settingsSectionMeta(a.settingsTab.Get())
+				return desc
+			}).Style(smallStyle, s.MaxLines(2))
+		})
+		a.iconButton(iconClose, "关闭设置", func() { a.settingsAsk.Set(false) })
+	})
+}
+
+// settingsFooter is the fixed save bar: the settings file's path, any
+// error, and the save actions.
+func (a *app) settingsFooter() {
+	ui.Column().Style(settingsFooterStyle).Children(func() {
 		ui.Show(func() bool { return a.settingsErr.Get() != "" }, func() {
-			ui.Text(func() string { return a.settingsErr.Get() }).Style(smallStyle, s.TextColor(s.Palette.Danger))
+			settingsErrorBanner(func() string { return a.settingsErr.Get() })
 		})
-		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+			ui.Icon(iconFile).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
+			ui.Text(func() string { return a.configPath.Get() }).
+				Style(tinyStyle, s.SingleLine(true), s.MinWidth(0), s.Grow(1)).TooltipTruncated()
 			ui.Show(func() bool { return a.settingsBusy.Get() }, func() { ui.Spinner() })
 			ui.Button("保存并重启服务").Style(s.FontSize(12), pickerStyle).
 				Tooltip("保存后重启 harness 服务，让 MCP 等改动生效").
@@ -580,11 +920,9 @@ func (a *app) providerDialogPane() {
 		ui.Column().Style(s.Gap(3)).Children(func() {
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 				ui.Text("模型（每行一个）").Style(smallStyle)
-				ui.Button("获取模型").Style(s.FontSize(12), pickerStyle).
-					Tooltip("从供应商的 /v1/models 拉取模型列表，合并进下面的列表").
-					Disabled(func() bool { return a.providerDlgFetching.Get() }).
+				ui.Button("获取模型…").Style(s.FontSize(12), pickerStyle).
+					Tooltip("从供应商的 /v1/models 拉取模型列表，再选择要保留的模型").
 					OnClick(a.fetchDialogModels)
-				ui.Show(func() bool { return a.providerDlgFetching.Get() }, func() { ui.Spinner() })
 			})
 			ui.TextArea(a.providerDlgModels).Lines(3, 8).Placeholder("claude-opus-5\nclaude-sonnet-4").
 				Style(s.FontSize(12), s.Font("monospace"))
@@ -616,6 +954,84 @@ func (a *app) dialogField(label string, value *ui.Signal[string], hint string, p
 	ui.Column().Style(s.Gap(3)).Children(func() {
 		ui.Text(label).Style(smallStyle)
 		ui.TextInput(value).Placeholder(hint).Password(password).Style(s.FontSize(12))
+	})
+}
+
+// providerPickDialog is the model picker over the provider dialog: the
+// provider's models plus the ones the dialog already names, each one
+// checked or not, written back only when the picker is confirmed.
+func (a *app) providerPickDialog() {
+	ui.Dialog(a.providerPickAsk, func(panel ui.Element) {
+		panel.Style(s.Width(600), s.MaxWidth(640), dialogPanelStyle)
+		panel.Children(func() { a.providerPickPane() })
+	})
+}
+
+func (a *app) providerPickPane() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Text("选择模型").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
+			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).
+				OnClick(func() { a.providerPickAsk.Set(false) })
+		})
+		ui.Text("模型来自供应商的 /v1/models；勾选要保留在模型列表里的项。").Style(smallStyle)
+		ui.Show(func() bool { return a.providerPickBusy.Get() }, func() {
+			ui.Row().Style(s.Padding(18, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+				ui.Spinner()
+				ui.Text("正在获取模型列表…").Style(smallStyle)
+			})
+		}, func() {
+			ui.Show(func() bool { return a.providerPickErr.Get() != "" }, func() {
+				ui.Column().Style(s.Gap(8)).Children(func() {
+					settingsErrorBanner(func() string { return a.providerPickErr.Get() })
+					ui.Row().Style(s.Gap(6)).Children(func() {
+						ui.Button("重试").Style(s.FontSize(12), pickerStyle).OnClick(a.fetchDialogModels)
+					})
+				})
+			}, func() {
+				ui.Show(func() bool { return len(a.providerPickModels.Get()) == 0 }, func() {
+					settingsEmpty("供应商没有返回可选的模型。")
+				}, func() {
+					ui.SearchField(a.providerPickQuery).Placeholder("搜索模型").
+						Style(s.FontSize(12.5), s.MinHeight(30), s.Background(s.Palette.Surface), s.BorderColor(hairline))
+					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+						ui.Text(func() string {
+							return fmt.Sprintf("已选 %d / 共 %d 个", a.providerPickCount.Get(), len(a.providerPickModels.Get()))
+						}).Style(smallStyle, s.Grow(1))
+						ui.Button("全选").Style(s.FontSize(12), pickerStyle).OnClick(a.selectAllProviderPick)
+						ui.Button("清空").Style(s.FontSize(12), pickerStyle).OnClick(a.clearProviderPick)
+					})
+					ui.ScrollView().Style(s.MaxHeight(360)).Children(func() {
+						ui.Show(func() bool { return len(a.providerPickShown.Get()) == 0 }, func() {
+							settingsEmpty("没有匹配的模型。")
+						}, func() {
+							ui.Column().Style(settingsCardStyle).Children(func() {
+								ui.For(a.providerPickShown, func(name string) string { return name }, func(name string) {
+									ui.Row().Style(settingsCardRowStyle).Children(func() {
+										ui.Checkbox(a.providerPickCheck(name), name).
+											Style(s.FontSize(12), s.Font("monospace"), s.Grow(1)).
+											OnChange(func() { a.updateProviderPickCount() })
+									})
+									ui.Show(notLast(a.providerPickShown.Get, func(name string) string { return name }, name), func() {
+										ui.Box().Style(dividerStyle)
+									})
+								})
+							})
+						})
+					})
+				})
+			})
+		})
+		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+			ui.Button("取消").Style(s.FontSize(12), pickerStyle).
+				OnClick(func() { a.providerPickAsk.Set(false) })
+			ui.PrimaryButton("确定").Style(s.FontSize(12)).
+				Disabled(func() bool {
+					return a.providerPickBusy.Get() || a.providerPickErr.Get() != "" ||
+						len(a.providerPickModels.Get()) == 0
+				}).
+				OnClick(a.applyProviderPick)
+		})
 	})
 }
 
@@ -772,50 +1188,61 @@ func (a *app) mcpImportPane() {
 // settingsModelsPane edits the default model, the effort, the advisor and
 // the providers, as the browser console's Models page does.
 func (a *app) settingsModelsPane() {
-	// The add row stays outside the scroll view: inside it, one provider's
-	// card already pushes the row past the viewport's bottom, where the
-	// scroll view clips it to no size and clicks reach nothing.
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(6)).Children(func() {
-		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Gap(10), s.Padding(2, 2, 10, 2)).Children(func() {
-				a.settingsField("默认模型", a.settingsModel, "provider/model，或留空用内置默认")
-				a.settingsField("子代理模型", a.settingsSubagent, "留空跟随配置或主模型")
-				ui.Column().Style(s.Gap(4)).Children(func() {
-					ui.Text("思考强度").Style(smallStyle)
-					effortChips(a.settingsEffort.Get, a.settingsEffort.Set)
-					ui.Text(func() string { return effortDesc(a.settingsEffort.Get()) }).Style(tinyStyle)
-				})
-				a.settingsField("顾问模型", a.settingsAdvisor, "留空不用顾问模型")
+	settingsScroll(func() {
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			settingsSectionHead("模型", nil)
+			ui.Column().Style(settingsCardStyle).Children(func() {
+				a.settingsModelField("默认模型", a.settingsModel, "provider/model，或留空用内置默认", "provider/model")
 				ui.Box().Style(dividerStyle)
-				ui.Text("供应商").Style(sectionStyle, s.Padding(0))
-				ui.For(a.providerItems, func(e docEntry) string { return e.Name }, func(e docEntry) {
-					a.providerCard(e)
+				a.settingsModelField("子代理模型", a.settingsSubagent, "留空跟随配置或主模型", "provider/model")
+				ui.Box().Style(dividerStyle)
+				ui.Column().Style(s.Padding(12, 14), s.Gap(8)).Children(func() {
+					ui.Column().Style(s.Gap(2)).Children(func() {
+						ui.Text("思考强度").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
+						ui.Text(func() string { return effortDesc(a.settingsEffort.Get()) }).Style(tinyStyle)
+					})
+					effortChips(a.settingsEffort.Get, a.settingsEffort.Set)
 				})
+				ui.Box().Style(dividerStyle)
+				a.settingsModelField("顾问模型", a.settingsAdvisor, "留空不用顾问模型", "provider/model")
 			})
 		})
-		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-			ui.Button("添加供应商").Style(s.FontSize(12), pickerStyle).
-				OnClick(func() { a.openProviderDialog("") })
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			settingsSectionHead("供应商", func() {
+				ui.Text(func() string { return fmt.Sprintf("%d 个", len(a.providerItems.Get())) }).Style(tinyStyle)
+				settingsChipButton("添加供应商", iconPlus, func() { a.openProviderDialog("") })
+			})
+			ui.Show(func() bool { return len(a.providerItems.Get()) == 0 }, func() {
+				settingsEmpty("还没有配置供应商。添加一个后，它的模型就能在默认模型里选用。")
+			}, func() {
+				ui.Column().Style(settingsCardStyle).Children(func() {
+					ui.For(a.providerItems, func(e docEntry) string { return e.Name }, func(e docEntry) {
+						a.providerRow(e)
+						ui.Show(notLast(a.providerItems.Get, func(e docEntry) string { return e.Name }, e.Name), func() {
+							ui.Box().Style(dividerStyle)
+						})
+					})
+				})
+			})
 		})
 	})
 }
 
-// providerCard is one provider's summary row: its name and a line of what
-// it is configured as. Editing happens in the provider dialog, which the
-// card's 编辑 opens.
-func (a *app) providerCard(e docEntry) {
+// providerRow is one provider in the settings list: its name and a line of
+// what it is configured as. Editing happens in the provider dialog, which
+// the row's 编辑 opens.
+func (a *app) providerRow(e docEntry) {
 	name := e.Name
-	ui.Column().Style(cardStyle).Children(func() {
-		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Box().Style(providerDotStyle, s.Background(providerColor(name)))
+	ui.Row().Style(settingsCardRowStyle).Children(func() {
+		ui.Box().Style(providerDotStyle, s.Background(providerColor(name)))
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Text(name).Style(boldStyle, s.FontSize(13), s.SingleLine(true))
-			ui.Box().Style(s.Grow(1))
-			ui.Button("编辑").Style(s.FontSize(12), pickerStyle).
-				OnClick(func() { a.openProviderDialog(name) })
-			ui.Button("移除").Style(s.FontSize(12), pickerStyle, s.TextColor(s.Palette.Danger)).
-				OnClick(func() { a.removeProvider(name) })
+			ui.Text(providerSummary(e)).Style(tinyStyle, s.SingleLine(true)).TooltipTruncated()
 		})
-		ui.Text(providerSummary(e)).Style(tinyStyle, s.SingleLine(true))
+		ui.Button("编辑").Style(s.FontSize(12), pickerStyle).
+			OnClick(func() { a.openProviderDialog(name) })
+		ui.Button("移除").Style(s.FontSize(12), pickerStyle, s.TextColor(s.Palette.Danger)).
+			OnClick(func() { a.removeProvider(name) })
 	})
 }
 
@@ -838,13 +1265,24 @@ func providerSummary(e docEntry) string {
 	return strings.Join(parts, " · ")
 }
 
-// settingsField is one labelled model field: free text, as the settings
-// file holds any "provider/model", with the server's models suggested as
-// it is typed.
-func (a *app) settingsField(label string, value *ui.Signal[string], hint string) {
-	ui.Column().Style(s.Gap(3), s.MaxWidth(560)).Children(func() {
-		ui.Text(label).Style(smallStyle)
-		ui.Autocomplete(value, a.modelOptionsFor(value)).Placeholder(hint).Style(s.FontSize(12))
+// settingsFieldRow is one setting: its label and hint on the left, its
+// control on the right.
+func (a *app) settingsFieldRow(label string, hint func() string, control func()) {
+	ui.Row().Style(settingsFieldRowStyle).Children(func() {
+		ui.Column().Style(s.Width(190), s.Gap(2)).Children(func() {
+			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
+			ui.Text(hint).Style(tinyStyle)
+		})
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Justify(s.End)).Children(control)
+	})
+}
+
+// settingsModelField is one free-text model field, with the server's
+// models suggested as it is typed.
+func (a *app) settingsModelField(label string, value *ui.Signal[string], hint, placeholder string) {
+	a.settingsFieldRow(label, func() string { return hint }, func() {
+		ui.Autocomplete(value, a.modelOptionsFor(value)).Placeholder(placeholder).
+			Style(settingsInputStyle, s.Width(300))
 	})
 }
 
@@ -865,43 +1303,65 @@ func (a *app) modelOptionsFor(current *ui.Signal[string]) func() []string {
 // what the server connected to. Servers come and go as JSON: the import
 // dialog takes a pasted mcpServers JSON, and the JSON tab edits the rest.
 func (a *app) settingsMcpPane() {
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(6)).Children(func() {
-		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Gap(10), s.Padding(2, 2, 10, 2)).Children(func() {
-				ui.Text("MCP 服务保存在 settings.json 的 mcpServers 里；改动在重启 harness 服务后生效。").Style(smallStyle)
-				ui.Text("已连接").Style(sectionStyle, s.Padding(0))
-				ui.For(a.mcpStatus, func(it statusItem) string { return it.Name }, func(it statusItem) {
-					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-						ui.Text(it.Name).Style(s.FontSize(12), s.Grow(1), s.SingleLine(true))
-						ui.Text(it.Detail).Style(tinyStyle)
+	settingsScroll(func() {
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			settingsSectionHead("已连接", nil)
+			ui.Show(func() bool { return len(a.mcpStatus.Get()) == 0 }, func() {
+				settingsEmpty("这个会话还没有连接 MCP 服务。")
+			}, func() {
+				ui.Column().Style(settingsCardStyle).Children(func() {
+					ui.For(a.mcpStatus, func(it statusItem) string { return it.Name }, func(it statusItem) {
+						ui.Row().Style(settingsCardRowStyle).Children(func() {
+							ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(s.Palette.Success))
+							ui.Text(it.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Grow(1), s.SingleLine(true))
+							ui.Text(it.Detail).Style(tinyStyle, s.SingleLine(true))
+						})
+						ui.Show(notLast(a.mcpStatus.Get, func(it statusItem) string { return it.Name }, it.Name), func() {
+							ui.Box().Style(dividerStyle)
+						})
 					})
 				})
-				ui.Show(func() bool { return len(a.mcpStatus.Get()) == 0 }, func() {
-					ui.Text("这个会话还没有连接 MCP 服务").Style(smallStyle)
-				})
-				ui.Box().Style(dividerStyle)
-				ui.Text("配置").Style(sectionStyle, s.Padding(0))
-				ui.For(a.mcpItems, func(e docEntry) string { return e.Name }, func(e docEntry) {
-					name := e.Name
-					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-						ui.Text(name).Style(smallStyle, s.Font("monospace"), s.SingleLine(true))
-						ui.Text(mcpSummary(e)).Style(tinyStyle, s.Grow(1), s.SingleLine(true))
-						ui.Button("移除").Style(s.FontSize(12), pickerStyle, s.TextColor(s.Palette.Danger)).
-							OnClick(func() { a.removeMcp(name) })
-					})
-				})
-				ui.Show(func() bool { return len(a.mcpItems.Get()) == 0 }, func() {
-					ui.Text("还没有配置 MCP 服务").Style(smallStyle)
-				})
-				ui.Text("环境变量、headers 等完整字段请在 JSON 标签页里编辑。").Style(tinyStyle)
 			})
 		})
-		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-			ui.Button("添加 MCP 服务").Style(s.FontSize(12), pickerStyle).
-				OnClick(a.openMcpAdd)
-			ui.Button("导入 JSON").Style(s.FontSize(12), pickerStyle).
-				OnClick(a.openMcpImport)
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			settingsSectionHead("配置", func() {
+				ui.Text(func() string { return fmt.Sprintf("%d 个", len(a.mcpItems.Get())) }).Style(tinyStyle)
+				settingsChipButton("添加 MCP 服务", iconPlus, a.openMcpAdd)
+				settingsChipButton("导入 JSON", iconFile, a.openMcpImport)
+			})
+			ui.Show(func() bool { return len(a.mcpItems.Get()) == 0 }, func() {
+				settingsEmpty("还没有配置 MCP 服务。可以从字段添加，也可以粘贴 mcpServers JSON 导入。")
+			}, func() {
+				ui.Column().Style(settingsCardStyle).Children(func() {
+					ui.For(a.mcpItems, func(e docEntry) string { return e.Name }, func(e docEntry) {
+						a.mcpRow(e)
+						ui.Show(notLast(a.mcpItems.Get, func(e docEntry) string { return e.Name }, e.Name), func() {
+							ui.Box().Style(dividerStyle)
+						})
+					})
+				})
+			})
+			ui.Text("环境变量、headers 等完整字段请在 JSON 标签页里编辑。").Style(tinyStyle)
 		})
+	})
+}
+
+// mcpRow is one configured MCP server: its transport, name and command
+// or URL.
+func (a *app) mcpRow(e docEntry) {
+	name := e.Name
+	svg := iconTerminal
+	if docString(e.Cfg, "url") != "" {
+		svg = iconGlobe
+	}
+	ui.Row().Style(settingsCardRowStyle).Children(func() {
+		settingsIconTile(svg)
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Text(name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Font("monospace"), s.SingleLine(true))
+			ui.Text(mcpSummary(e)).Style(tinyStyle, s.SingleLine(true)).TooltipTruncated()
+		})
+		ui.Button("移除").Style(s.FontSize(12), pickerStyle, s.TextColor(s.Palette.Danger)).
+			OnClick(func() { a.removeMcp(name) })
 	})
 }
 
@@ -919,20 +1379,29 @@ func mcpSummary(e docEntry) string {
 
 // settingsSkillsPane lists the skills, as the console's env page does.
 func (a *app) settingsSkillsPane() {
-	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-		ui.Column().Style(s.Gap(6), s.Padding(2, 2, 10, 2)).Children(func() {
-			ui.Text("技能是技能目录下的 SKILL.md；在对话里用 /名称 调用。要增删技能，编辑对应目录。").Style(smallStyle)
-			ui.For(a.skillItems, func(sk SkillInfo) string { return sk.Name }, func(sk SkillInfo) {
-				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-					ui.Text("/"+sk.Name).Style(smallStyle, s.Font("monospace"), s.Width(160), s.SingleLine(true))
-					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-						ui.Text(sk.Description).Style(tinyStyle, s.SingleLine(true))
-						ui.Text(sk.Dir).Style(tinyStyle, s.SingleLine(true))
-					})
-				})
+	settingsScroll(func() {
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			settingsSectionHead("已加载", func() {
+				ui.Text(func() string { return fmt.Sprintf("%d 个", len(a.skillItems.Get())) }).Style(tinyStyle)
 			})
 			ui.Show(func() bool { return len(a.skillItems.Get()) == 0 }, func() {
-				ui.Text("没有可用的技能").Style(smallStyle)
+				settingsEmpty("没有可用的技能。")
+			}, func() {
+				ui.Column().Style(settingsCardStyle).Children(func() {
+					ui.For(a.skillItems, func(sk SkillInfo) string { return sk.Name }, func(sk SkillInfo) {
+						ui.Row().Style(settingsCardRowStyle).Children(func() {
+							settingsIconTile(iconSparkles)
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Text("/"+sk.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Font("monospace"), s.SingleLine(true))
+								ui.Text(sk.Description).Style(tinyStyle, s.SingleLine(true))
+								ui.Text(sk.Dir).Style(tinyStyle, s.SingleLine(true))
+							})
+						})
+						ui.Show(notLast(a.skillItems.Get, func(sk SkillInfo) string { return sk.Name }, sk.Name), func() {
+							ui.Box().Style(dividerStyle)
+						})
+					})
+				})
 			})
 		})
 	})
@@ -940,24 +1409,33 @@ func (a *app) settingsSkillsPane() {
 
 // settingsAgentsPane lists the agent types, as the console's env page does.
 func (a *app) settingsAgentsPane() {
-	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-		ui.Column().Style(s.Gap(6), s.Padding(2, 2, 10, 2)).Children(func() {
-			ui.Text("Agent 是 .harness/agents 或 .claude/agents 目录下的定义文件；要增删 Agent，编辑对应目录。").Style(smallStyle)
-			ui.For(a.agentItems, func(ag AgentInfo) string { return ag.Name }, func(ag AgentInfo) {
-				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-					ui.Text(ag.Name).Style(smallStyle, s.Font("monospace"), s.Width(160), s.SingleLine(true))
-					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-						ui.Text(ag.Description).Style(tinyStyle, s.SingleLine(true))
+	settingsScroll(func() {
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			settingsSectionHead("已加载", func() {
+				ui.Text(func() string { return fmt.Sprintf("%d 个", len(a.agentItems.Get())) }).Style(tinyStyle)
+			})
+			ui.Show(func() bool { return len(a.agentItems.Get()) == 0 }, func() {
+				settingsEmpty("没有定义的 Agent。")
+			}, func() {
+				ui.Column().Style(settingsCardStyle).Children(func() {
+					ui.For(a.agentItems, func(ag AgentInfo) string { return ag.Name }, func(ag AgentInfo) {
 						detail := ag.Permission
 						if ag.Model != "" {
 							detail += " · " + shortModel(ag.Model)
 						}
-						ui.Text(detail).Style(tinyStyle, s.SingleLine(true))
+						ui.Row().Style(settingsCardRowStyle).Children(func() {
+							settingsIconTile(iconAgent)
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Text(ag.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Font("monospace"), s.SingleLine(true))
+								ui.Text(ag.Description).Style(tinyStyle, s.SingleLine(true))
+								ui.Text(detail).Style(tinyStyle, s.SingleLine(true))
+							})
+						})
+						ui.Show(notLast(a.agentItems.Get, func(ag AgentInfo) string { return ag.Name }, ag.Name), func() {
+							ui.Box().Style(dividerStyle)
+						})
 					})
 				})
-			})
-			ui.Show(func() bool { return len(a.agentItems.Get()) == 0 }, func() {
-				ui.Text("没有定义的 Agent").Style(smallStyle)
 			})
 		})
 	})
@@ -965,20 +1443,34 @@ func (a *app) settingsAgentsPane() {
 
 // settingsToolsPane lists the tools the server exposes, as `/tools` does.
 func (a *app) settingsToolsPane() {
-	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-		ui.Column().Style(s.Gap(6), s.Padding(2, 2, 10, 2)).Children(func() {
-			ui.Show(func() bool { return len(a.settingsTools.Get()) == 0 }, func() {
-				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-					ui.Spinner()
-					ui.Text("正在读取工具列表…").Style(smallStyle)
-				})
+	settingsScroll(func() {
+		ui.Show(func() bool { return len(a.settingsTools.Get()) == 0 }, func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Spinner()
+				ui.Text("正在读取工具列表…").Style(smallStyle)
 			})
-			ui.For(a.settingsTools, func(t ToolInfo) string { return t.Name }, func(t ToolInfo) {
-				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-					ui.Text(t.Name).Style(smallStyle, s.Font("monospace"), s.Width(160), s.SingleLine(true))
-					ui.Text(truncate(t.Description, 90)).Style(tinyStyle, s.Grow(1), s.SingleLine(true))
-					ui.Show(func() bool { return t.ReadOnly }, func() {
-						ui.Text("只读").Style(tinyStyle)
+		}, func() {
+			ui.Column().Style(s.Gap(8)).Children(func() {
+				settingsSectionHead("全部工具", func() {
+					ui.Text(func() string { return fmt.Sprintf("%d 个", len(a.settingsTools.Get())) }).Style(tinyStyle)
+				})
+				ui.Column().Style(settingsCardStyle).Children(func() {
+					ui.For(a.settingsTools, func(t ToolInfo) string { return t.Name }, func(t ToolInfo) {
+						ui.Row().Style(settingsCardRowStyle).Children(func() {
+							settingsIconTile(toolIcon(t.Name))
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+									ui.Text(t.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Font("monospace"), s.SingleLine(true))
+									ui.Show(func() bool { return t.ReadOnly }, func() {
+										ui.Text("只读").Style(pillStyle, tinyStyle)
+									})
+								})
+								ui.Text(truncate(t.Description, 140)).Style(tinyStyle, s.SingleLine(true))
+							})
+						})
+						ui.Show(notLast(a.settingsTools.Get, func(t ToolInfo) string { return t.Name }, t.Name), func() {
+							ui.Box().Style(dividerStyle)
+						})
 					})
 				})
 			})
@@ -990,11 +1482,26 @@ func (a *app) settingsToolsPane() {
 // deepseek_fetch tools run with. It is not one of the model's providers,
 // so it gets a tab of its own instead of a field in 模型配置.
 func (a *app) settingsDeepSeekPane() {
-	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-		ui.Column().Style(s.Gap(10), s.Padding(2, 2, 10, 2)).Children(func() {
-			ui.Text("deepseek_search 和 deepseek_fetch 用的 API Key，保存在 settings.json 的 deepseek.api_key 里，与模型供应商无关；密钥不会进入模型执行的 shell 命令。").Style(smallStyle)
-			a.dialogField("DeepSeek API Key", a.settingsDeepSeek, "留空则用环境里的 DEEPSEEK_API_KEY；支持 ${ENV_VAR}", true)
-			ui.Text(func() string { return a.deepSeekStatus() }).Style(tinyStyle)
+	settingsScroll(func() {
+		ui.Column().Style(settingsCardStyle).Children(func() {
+			ui.Column().Style(s.Padding(12, 14), s.Gap(5)).Children(func() {
+				ui.Text("DeepSeek API Key").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
+				ui.Text("留空则用环境里的 DEEPSEEK_API_KEY；支持 ${ENV_VAR}").Style(tinyStyle)
+				ui.TextInput(a.settingsDeepSeek).Placeholder("sk-… 或 ${DEEPSEEK_API_KEY}").Password(true).
+					Style(settingsInputStyle, s.Width(380), s.MarginTop(4))
+			})
+			ui.Box().Style(dividerStyle)
+			ui.Row().Style(settingsCardRowStyle).Children(func() {
+				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(func() s.Color {
+					info := a.info.Peek()
+					if info == nil || info.Config.DeepSeek == nil {
+						return s.Palette.Warning
+					}
+					return s.Palette.Success
+				}))
+				ui.Text(func() string { return a.deepSeekStatus() }).
+					Style(tinyStyle, s.Grow(1), s.MinWidth(0))
+			})
 		})
 	})
 }
@@ -1021,12 +1528,12 @@ func (a *app) deepSeekStatus() string {
 
 // settingsJsonPane edits the whole settings file as JSON.
 func (a *app) settingsJsonPane() {
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(4)).Children(func() {
-		ui.Text("直接编辑 settings.json（保存时整个文件写回）。MCP、沙箱等改动需重启服务生效。").Style(smallStyle)
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(10), s.Padding(16, 22, 18, 22)).Children(func() {
 		ui.TextArea(a.settingsText).Lines(12, 40).
 			Placeholder("{}").
 			OnChange(a.onSettingsJsonChange).
-			Style(s.FontSize(12), s.Font("monospace"), s.Grow(1))
+			Style(settingsInputStyle, s.Font("monospace"), s.Padding(10, 12),
+				s.Background(s.Palette.Surface), s.Grow(1), s.MinHeight(0))
 	})
 }
 

@@ -87,16 +87,24 @@ The composer works like the CLI's input box:
   while connected to the same server. Failed sends leave the draft in place.
   Drafts are not saved to disk or carried over to a restarted server.
 
-**文件 → 设置…** (⌘,) edits the settings file in the app — what the browser
-console's pages do, without leaving it: providers and models (protocol,
+**文件 → 设置…** (⌘,) opens a two-pane dialog — the sections sit in a left
+sidebar grouped under 模型, 扩展 and 高级, the chosen section's settings live
+in cards on the right, and the save bar at the bottom names the settings
+file. It edits that file in the app — what the browser console's pages do,
+without leaving it: providers and models (protocol,
 base URL, API key, model list, token limits), the default model, the
 subagent model, the effort and the advisor, MCP servers (added from fields
 — a stdio command with its args and env, or an HTTP URL with its headers —
 or imported as pasted JSON), a plugin browser, plus the skills, agents and
-tools the server reports. The **DeepSeek** tab is apart from the model
+tools the server reports. The **DeepSeek** section is apart from the model
 configuration: it holds the API key `deepseek_search` and `deepseek_fetch`
 run with (`deepseek.api_key`, or `DEEPSEEK_API_KEY` in the environment when
 the field is empty) and says which one is in effect now.
+
+The provider dialog's **获取模型…** fetches the provider's `/v1/models` list
+into a searchable picker rather than appending every model: the models
+already in the field start checked, the fetched ones start unchecked, and
+确定 writes back only the checked ones.
 
 The plugin browser is what `harness plugin …` does, in the app: **已安装**
 lists each plugin with what it adds or why it failed, and turns it on or
@@ -112,7 +120,7 @@ offers **保存并重启服务** for that. `/plugins` opens this browser.
 The model fields
 suggest the server's models as you type but accept any `provider/model`;
 the effort is picked from the same meter chips the model menu uses. A JSON
-tab edits the whole file; **保存并重启服务** applies MCP and sandbox changes,
+section edits the whole file; **保存并重启服务** applies MCP and sandbox changes,
 which only take effect on a restart.
 
 From a task's header menu you can **rewind to a checkpoint** or **delete**

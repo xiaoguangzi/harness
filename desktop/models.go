@@ -133,24 +133,3 @@ func listProviderModels(ctx context.Context, protocol, baseURL, apiKey string) (
 		after = page.LastID
 	}
 }
-
-// mergeModelLines keeps the models the form already lists and appends the
-// fetched ids it does not hold yet, so fetching never drops a model typed
-// by hand.
-func mergeModelLines(current string, fetched []string) string {
-	var lines []string
-	seen := map[string]bool{}
-	for _, line := range strings.Split(current, "\n") {
-		if model := strings.TrimSpace(line); model != "" && !seen[model] {
-			seen[model] = true
-			lines = append(lines, model)
-		}
-	}
-	for _, model := range fetched {
-		if model != "" && !seen[model] {
-			seen[model] = true
-			lines = append(lines, model)
-		}
-	}
-	return strings.Join(lines, "\n")
-}

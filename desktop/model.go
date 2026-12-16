@@ -265,9 +265,20 @@ type app struct {
 	providerDlgModels    *ui.Signal[string]
 	providerDlgMaxTokens *ui.Signal[string]
 	providerDlgCtxWindow *ui.Signal[string]
-	providerDlgFetching  *ui.Signal[bool]
 	providerDlgFetchErr  *ui.Signal[string]
 	providerDlgErr       *ui.Signal[string]
+
+	// The provider model picker: the models the provider reports plus the
+	// ones already filled in, which of them are checked, and the search.
+	providerPickAsk    *ui.Signal[bool]
+	providerPickModels *ui.Signal[[]string]
+	providerPickShown  *ui.Memo[[]string]
+	providerPickQuery  *ui.Signal[string]
+	providerPickBusy   *ui.Signal[bool]
+	providerPickErr    *ui.Signal[string]
+	providerPickCount  *ui.Signal[int]
+	providerPickChecks map[string]*ui.Signal[bool]
+	providerPickGen    int
 
 	// The MCP import dialog: the JSON a user pastes, and the name of a
 	// single server's config when the pasted JSON holds none.
@@ -429,9 +440,16 @@ func newApp(opts backendOptions) *app {
 		providerDlgModels:    ui.NewSignal(""),
 		providerDlgMaxTokens: ui.NewSignal(""),
 		providerDlgCtxWindow: ui.NewSignal(""),
-		providerDlgFetching:  ui.NewSignal(false),
 		providerDlgFetchErr:  ui.NewSignal(""),
 		providerDlgErr:       ui.NewSignal(""),
+
+		providerPickAsk:    ui.NewSignal(false),
+		providerPickModels: ui.NewSignalFunc[[]string](nil, nil),
+		providerPickQuery:  ui.NewSignal(""),
+		providerPickBusy:   ui.NewSignal(false),
+		providerPickErr:    ui.NewSignal(""),
+		providerPickCount:  ui.NewSignal(0),
+		providerPickChecks: map[string]*ui.Signal[bool]{},
 
 		mcpAsk:        ui.NewSignal(false),
 		mcpImportName: ui.NewSignal(""),
@@ -471,6 +489,9 @@ func newApp(opts backendOptions) *app {
 	a.providerItems = ui.NewMemoFunc(func() []docEntry {
 		return docEntries(a.settingsDoc.Get(), "providers")
 	}, docEntriesEqual)
+	a.providerPickShown = ui.NewMemoFunc(func() []string {
+		return filterProviderModels(a.providerPickModels.Get(), a.providerPickQuery.Get())
+	}, slices.Equal[[]string])
 	a.mcpItems = ui.NewMemoFunc(func() []docEntry {
 		return docEntries(a.settingsDoc.Get(), "mcpServers")
 	}, docEntriesEqual)

@@ -519,16 +519,8 @@ func optionValueText(raw json.RawMessage) string {
 // the harness server, which edits the settings file; the changes apply at
 // the next start or after the server restarts.
 func (a *app) settingsPluginsPane() {
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(6)).Children(func() {
-		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Gap(12), s.Padding(2, 2, 10, 2)).Children(func() {
-				ui.Text("插件由 harness 服务安装和管理，改动在重启服务后生效。").Style(smallStyle)
-				a.pluginInstalledSection()
-				a.pluginMarketSection()
-				a.pluginDiscoverSection()
-			})
-		})
-		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+	settingsScroll(func() {
+		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Justify(s.End)).Children(func() {
 			ui.Show(func() bool { return a.pluginBusy.Get() }, func() { ui.Spinner() })
 			ui.Button("更新全部").Style(s.FontSize(12), pickerStyle).
 				Disabled(func() bool { return a.pluginBusy.Get() }).
@@ -544,20 +536,28 @@ func (a *app) settingsPluginsPane() {
 				OnClick(a.refreshPluginCatalog)
 		})
 		ui.Show(func() bool { return a.pluginErr.Get() != "" }, func() {
-			ui.Text(func() string { return a.pluginErr.Get() }).Style(smallStyle, s.TextColor(s.Palette.Danger))
+			settingsErrorBanner(func() string { return a.pluginErr.Get() })
 		})
+		a.pluginInstalledSection()
+		a.pluginMarketSection()
+		a.pluginDiscoverSection()
 	})
 }
 
 // pluginInstalledSection lists the installed plugins with their state.
 func (a *app) pluginInstalledSection() {
-	ui.Column().Style(s.Gap(4)).Children(func() {
-		ui.Text("已安装").Style(sectionStyle, s.Padding(0))
-		ui.For(a.pluginList, func(p PluginInfo) string { return p.ID }, func(p PluginInfo) {
-			a.pluginInstalledRow(p)
+	ui.Column().Style(s.Gap(8)).Children(func() {
+		settingsSectionHead("已安装", func() {
+			ui.Text(func() string { return fmt.Sprintf("%d 个", len(a.pluginList.Get())) }).Style(tinyStyle)
 		})
 		ui.Show(func() bool { return len(a.pluginList.Get()) == 0 }, func() {
-			ui.Text("还没有安装插件；在「发现」里浏览，或先添加一个市场。").Style(smallStyle)
+			settingsEmpty("还没有安装插件；在「发现」里浏览，或先添加一个市场。")
+		}, func() {
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				ui.For(a.pluginList, func(p PluginInfo) string { return p.ID }, func(p PluginInfo) {
+					a.pluginInstalledRow(p)
+				})
+			})
 		})
 	})
 }
@@ -565,16 +565,16 @@ func (a *app) pluginInstalledSection() {
 // pluginInstalledRow is one installed plugin's card: its id, state and
 // actions, what it adds or why it failed, and its warnings.
 func (a *app) pluginInstalledRow(p PluginInfo) {
-	ui.Column().Style(cardStyle).Children(func() {
+	ui.Column().Style(settingsBlockStyle).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 			ui.Text(p.ID).Style(boldStyle, s.FontSize(13), s.SingleLine(true), s.Grow(1))
 			if p.Version != "" {
 				ui.Text("v" + p.Version).Style(tinyStyle)
 			}
 			if p.Enabled {
-				ui.Text("已启用").Style(tinyStyle)
+				ui.Text("已启用").Style(pillStyle, tinyStyle, s.TextColor(s.Palette.Success))
 			} else {
-				ui.Text("已停用").Style(tinyStyle)
+				ui.Text("已停用").Style(pillStyle, tinyStyle)
 			}
 			ui.Button("详情").Style(s.FontSize(12), pickerStyle).
 				OnClick(func() { a.openPluginDialog(p.ID, "detail") })
@@ -608,27 +608,36 @@ func (a *app) pluginInstalledRow(p PluginInfo) {
 
 // pluginMarketSection lists the marketplaces and adds a new one.
 func (a *app) pluginMarketSection() {
-	ui.Column().Style(s.Gap(4)).Children(func() {
-		ui.Text("市场").Style(sectionStyle, s.Padding(0))
-		ui.For(a.pluginMarkets, func(m MarketplaceInfo) string { return m.Name }, func(m MarketplaceInfo) {
-			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-				ui.Text(m.Name).Style(smallStyle, s.Font("monospace"), s.SingleLine(true))
-				badge := marketBadge(m)
-				ui.Text(strings.TrimSpace(badge+" "+m.Source)).Style(tinyStyle, s.Grow(1), s.SingleLine(true))
-				ui.Show(func() bool { return !m.Builtin }, func() {
-					ui.Button("移除").Style(s.FontSize(12), pickerStyle, s.TextColor(s.Palette.Danger)).
-						OnClick(func() { a.askRemoveMarket(m.Name) })
+	ui.Column().Style(s.Gap(8)).Children(func() {
+		settingsSectionHead("市场", func() {
+			ui.Text(func() string { return fmt.Sprintf("%d 个", len(a.pluginMarkets.Get())) }).Style(tinyStyle)
+		})
+		ui.Show(func() bool { return len(a.pluginMarkets.Get()) == 0 }, func() {
+			settingsEmpty("还没有市场；官方市场（claude-plugins-official、openai-curated）已内置。")
+		}, func() {
+			ui.Column().Style(settingsCardStyle).Children(func() {
+				ui.For(a.pluginMarkets, func(m MarketplaceInfo) string { return m.Name }, func(m MarketplaceInfo) {
+					ui.Row().Style(settingsCardRowStyle).Children(func() {
+						ui.Text(m.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Font("monospace"), s.SingleLine(true))
+						badge := marketBadge(m)
+						ui.Text(strings.TrimSpace(badge+" "+m.Source)).
+							Style(tinyStyle, s.Grow(1), s.SingleLine(true)).TooltipTruncated()
+						ui.Show(func() bool { return !m.Builtin }, func() {
+							ui.Button("移除").Style(s.FontSize(12), pickerStyle, s.TextColor(s.Palette.Danger)).
+								OnClick(func() { a.askRemoveMarket(m.Name) })
+						})
+					})
+					ui.Show(notLast(a.pluginMarkets.Get, func(m MarketplaceInfo) string { return m.Name }, m.Name), func() {
+						ui.Box().Style(dividerStyle)
+					})
 				})
 			})
 		})
-		ui.Show(func() bool { return len(a.pluginMarkets.Get()) == 0 }, func() {
-			ui.Text("还没有市场；官方市场（claude-plugins-official、openai-curated）已内置。").Style(smallStyle)
-		})
-		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Padding(4, 0, 0, 0)).Children(func() {
+		ui.Row().Style(settingsBlockStyle, s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center)).Children(func() {
 			ui.TextInput(a.pluginMarketSrc).Placeholder("owner/repo、git URL、目录或 marketplace.json").
-				Style(s.FontSize(12), s.Grow(1))
+				Style(settingsInputStyle, s.Grow(1), s.MinWidth(0))
 			ui.Checkbox(a.pluginMarketAuto, "自动更新").Style(s.FontSize(12))
-			ui.Button("添加市场").Style(s.FontSize(12), pickerStyle).OnClick(a.addMarket)
+			settingsChipButton("添加市场", iconPlus, a.addMarket)
 		})
 	})
 }
@@ -650,15 +659,15 @@ func marketBadge(m MarketplaceInfo) string {
 // pluginDiscoverSection lists what the chosen marketplace offers, filtered
 // by the search field.
 func (a *app) pluginDiscoverSection() {
-	ui.Column().Style(s.Gap(4)).Children(func() {
-		ui.Text("发现").Style(sectionStyle, s.Padding(0))
+	ui.Column().Style(s.Gap(8)).Children(func() {
+		settingsSectionHead("发现", nil)
 		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-			ui.Select(a.pluginAvailMarket, a.pluginMarketNames).Style(s.FontSize(12), s.Width(240))
-			ui.TextInput(a.pluginSearch).Placeholder("搜索插件").Style(s.FontSize(12), s.Grow(1))
+			ui.Select(a.pluginAvailMarket, a.pluginMarketNames).Style(settingsInputStyle, s.Width(200))
+			ui.TextInput(a.pluginSearch).Placeholder("搜索插件").
+				Style(settingsInputStyle, s.Grow(1), s.MinWidth(0))
 		})
 		ui.Show(func() bool { return a.selectedMarketErr() != "" }, func() {
-			ui.Text(func() string { return "⚠ " + truncate(a.selectedMarketErr(), 140) }).
-				Style(tinyStyle, s.TextColor(s.Palette.Danger))
+			settingsErrorBanner(func() string { return truncate(a.selectedMarketErr(), 140) })
 		})
 		ui.Show(func() bool {
 			return a.pluginBusy.Get() && len(a.pluginAvailable.Get()) == 0
@@ -669,10 +678,16 @@ func (a *app) pluginDiscoverSection() {
 			})
 		}, func() {
 			ui.Show(func() bool { return len(a.pluginAvailItems.Get()) == 0 }, func() {
-				ui.Text("这个市场没有可显示的插件；点「刷新目录」获取列表。").Style(smallStyle)
-			})
-			ui.For(a.pluginAvailItems, func(p AvailablePlugin) string { return p.ID }, func(p AvailablePlugin) {
-				a.pluginDiscoverRow(p)
+				settingsEmpty("这个市场没有可显示的插件；点「刷新目录」获取列表。")
+			}, func() {
+				ui.Column().Style(settingsCardStyle).Children(func() {
+					ui.For(a.pluginAvailItems, func(p AvailablePlugin) string { return p.ID }, func(p AvailablePlugin) {
+						a.pluginDiscoverRow(p)
+						ui.Show(notLast(a.pluginAvailItems.Get, func(p AvailablePlugin) string { return p.ID }, p.ID), func() {
+							ui.Box().Style(dividerStyle)
+						})
+					})
+				})
 			})
 		})
 	})
@@ -701,10 +716,10 @@ func marketplaceNames(available []AvailableMarketplace) []string {
 // pluginDiscoverRow is one plugin a marketplace offers: its name and
 // description, and the button its state calls for.
 func (a *app) pluginDiscoverRow(p AvailablePlugin) {
-	ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0), s.Padding(4, 0, 4, 0)).Children(func() {
+	ui.Row().Style(settingsCardRowStyle).Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-				ui.Text(p.Name).Style(smallStyle, s.FontWeight(s.Bold), s.SingleLine(true))
+				ui.Text(p.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
 				if p.Category != "" {
 					ui.Text(p.Category).Style(tinyStyle)
 				}

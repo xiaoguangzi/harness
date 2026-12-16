@@ -72,7 +72,27 @@ func TestDesktopPreviewMore(t *testing.T) {
 		"mcpServers": {"exa": {"command": "npx", "args": ["-y", "exa-mcp-server"]}},
 		"enabledPlugins": {"fmt@team": true}
 	}`
+	info.Config.Path = "~/.harness/settings.json"
+	info.Config.DeepSeek = &DeepSeekState{APIKey: "sk-a…wxyz", Source: "settings"}
+	info.MCP = []any{
+		map[string]any{"name": "exa", "tools": []any{map[string]any{"name": "search"}, map[string]any{"name": "fetch"}}},
+		map[string]any{"name": "github", "tools": []any{map[string]any{"name": "issues"}}},
+	}
+	info.Skills = []SkillInfo{
+		{Name: "review", Description: "审查当前改动，指出风险和遗漏", Dir: ".harness/skills/review"},
+		{Name: "release", Description: "整理发布说明", Dir: "~/.harness/skills/release"},
+	}
+	info.Agents = []AgentInfo{
+		{Name: "explore", Description: "只读探索代码库并汇报", Permission: "只读", Model: "anthropic/claude-sonnet-4"},
+		{Name: "general-purpose", Description: "执行一般任务", Permission: "读写"},
+	}
 	a.loadSettings(&info)
+	a.settingsTools.Set([]ToolInfo{
+		{Name: "bash", Description: "Run a shell command in the workspace"},
+		{Name: "read", Description: "Read a file and track it for edit and write", ReadOnly: true},
+		{Name: "edit", Description: "Replace a string in a file"},
+		{Name: "web_fetch", Description: "Fetch a URL and return its text"},
+	})
 	a.pluginList.Set([]PluginInfo{
 		{ID: "fmt@team", Enabled: true, Version: "1.2.0", Parts: []string{"2 个技能", "1 个命令"},
 			Description: "格式化与提交信息建议"},
@@ -90,20 +110,45 @@ func TestDesktopPreviewMore(t *testing.T) {
 		},
 	}})
 	a.pluginAvailMarket.Set("team")
-	a.settingsTab.Set(0)
 	a.settingsAsk.Set(true)
-	tt.Frame()
-	save(t, tt, "settings-models-light")
-	tt.SetDark(true)
-	save(t, tt, "settings-models-dark")
-	tt.SetDark(false)
-	a.settingsTab.Set(2)
-	tt.Frame()
-	save(t, tt, "settings-plugins-light")
-	tt.SetDark(true)
-	save(t, tt, "settings-plugins-dark")
-	tt.SetDark(false)
+	for _, tab := range []struct {
+		index int
+		name  string
+	}{
+		{0, "settings-models"},
+		{1, "settings-mcp"},
+		{2, "settings-plugins"},
+		{3, "settings-skills"},
+		{4, "settings-agents"},
+		{5, "settings-tools"},
+		{6, "settings-deepseek"},
+		{7, "settings-json"},
+	} {
+		a.settingsTab.Set(tab.index)
+		tt.Frame()
+		save(t, tt, tab.name+"-light")
+		tt.SetDark(true)
+		save(t, tt, tab.name+"-dark")
+		tt.SetDark(false)
+	}
 	a.settingsAsk.Set(false)
+
+	// The provider dialog with its model picker open, as 获取模型 shows it.
+	a.openProviderDialog("anthropic")
+	current := providerModelList(a.providerDlgModels.Get())
+	a.resetProviderPickChecks(current)
+	a.setProviderPick(current, []string{"claude-haiku-4", "claude-opus-4", "claude-sonnet-4"})
+	a.providerPickQuery.Set("")
+	a.providerPickErr.Set("")
+	a.providerPickBusy.Set(false)
+	a.providerPickAsk.Set(true)
+	tt.Frame()
+	save(t, tt, "provider-picker-light")
+	tt.SetDark(true)
+	save(t, tt, "provider-picker-dark")
+	tt.SetDark(false)
+	a.providerPickAsk.Set(false)
+	a.providerAsk.Set(false)
 
 	// The generic list dialog and the rewind dialog.
 	a.openList("继续会话", []dialogRow{
