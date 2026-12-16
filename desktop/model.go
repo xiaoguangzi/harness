@@ -184,8 +184,14 @@ type app struct {
 	sessionAsk     *ui.Signal[bool]
 	sessionID      *ui.Signal[string]
 	sessionTitle   *ui.Signal[string]
-	rewindAsk      *ui.Signal[bool]
-	checkpoints    *ui.Signal[[]Checkpoint]
+	// The history list's multi-select mode: whether it is on, the picked
+	// session IDs, and the batch delete confirmation's resolved items.
+	sessionSelecting *ui.Signal[bool]
+	sessionPicked    *ui.Signal[[]string]
+	batchAsk         *ui.Signal[bool]
+	batchItems       *ui.Signal[[]sessionDeletion]
+	rewindAsk        *ui.Signal[bool]
+	checkpoints      *ui.Signal[[]Checkpoint]
 
 	// The composer's completion menus: `/` commands and `@` files.
 	gitIndex      *ui.Signal[[]string] // the workspace's files, for `@`
@@ -326,9 +332,11 @@ type app struct {
 	navigateSeq        uint64
 	focusDraftOnMount  bool
 	focusSearchOnMount bool
-	composerEl         *ui.TextAreaElement
-	searchEl           ui.Element
-	chatList           *ui.ListElement[*chatItem, string]
+	// The session ID the next Shift-click's range starts from.
+	sessionAnchor string
+	composerEl    *ui.TextAreaElement
+	searchEl      ui.Element
+	chatList      *ui.ListElement[*chatItem, string]
 }
 
 // pastedImage is an image the clipboard held when Ctrl+V attached it: its
@@ -382,6 +390,10 @@ func newApp(opts backendOptions) *app {
 		sessionAsk:       ui.NewSignal(false),
 		sessionID:        ui.NewSignal(""),
 		sessionTitle:     ui.NewSignal(""),
+		sessionSelecting: ui.NewSignal(false),
+		sessionPicked:    ui.NewSignalFunc[[]string](nil, slices.Equal[[]string]),
+		batchAsk:         ui.NewSignal(false),
+		batchItems:       ui.NewSignalFunc[[]sessionDeletion](nil, slices.Equal[[]sessionDeletion]),
 		rewindAsk:        ui.NewSignal(false),
 		checkpoints:      ui.NewSignalFunc[[]Checkpoint](nil, nil),
 		gitIndex:         ui.NewSignalFunc[[]string](nil, nil),
@@ -706,6 +718,9 @@ func (a *app) restartBackend(workspace string) {
 		return
 	}
 	a.resetWorkspaceConversation()
+	a.exitSessionSelect()
+	a.batchAsk.Set(false)
+	a.batchItems.Set(nil)
 	a.tasks.Set(nil)
 	a.sessions.Set(nil)
 	a.gitIndex.Set(nil)
@@ -760,6 +775,7 @@ func (a *app) refresh() {
 			}
 			a.tasks.Set(tasks)
 			a.sessions.Set(sessions)
+			a.pruneSessionPicks(sessions)
 		})
 		a.mu.Lock()
 		gen := a.gen

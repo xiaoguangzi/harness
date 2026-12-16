@@ -416,6 +416,12 @@ impl Task {
         Ok(question.answer.send(answer).is_ok())
     }
 
+    /// Whether a turn runs or background work waits for it, as the desktop's
+    /// 任务 list shows: deleting the task would stop that work.
+    pub fn is_active(&self) -> bool {
+        matches!(self.meta.lock().unwrap().status, Status::Running | Status::Waiting)
+    }
+
     pub fn summary(&self) -> Value {
         let meta = self.meta.lock().unwrap();
         json!({

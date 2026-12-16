@@ -77,6 +77,24 @@ func shortcutLabel(key string) string {
 	return "Ctrl+" + key
 }
 
+// deleteKeyLabel names the shortcut that deletes the selected task or
+// the picked sessions.
+func deleteKeyLabel() string {
+	if runtime.GOOS == "darwin" {
+		return "⌘⌫"
+	}
+	return "Ctrl+Backspace"
+}
+
+// batchDeleteLabel names the shortcut that starts or confirms batch
+// deletion.
+func batchDeleteLabel() string {
+	if runtime.GOOS == "darwin" {
+		return "⌘⇧⌫"
+	}
+	return "Ctrl+Shift+Backspace"
+}
+
 // completeSend changes only the draft that submitted this request. If its
 // text was edited in flight, leave it (and any images it still uses) alone.
 func (a *app) completeSend(id int64, original string, err error) {

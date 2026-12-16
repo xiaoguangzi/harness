@@ -254,22 +254,75 @@ func (a *app) modePicker() ui.Element {
 	return btn
 }
 
-// dialogs are the window's modals: the delete confirmation, the rewind
+// confirmDialog asks before a delete: the delete button starts focused,
+// so Enter confirms and Escape cancels; ⌘Enter and ⌘⌫ confirm from
+// anywhere in the dialog.
+func confirmDialog(open *ui.Signal[bool], title, message func() string, onConfirm func()) {
+	ui.Dialog(open, func(panel ui.Element) {
+		panel.Role(ui.RoleAlertDialog).Label(title).
+			Style(s.Width(400), s.MaxWidth(560), dialogPanelStyle).
+			OnKey(func(k ui.KeyEvent) bool {
+				if k.Repeat {
+					return false
+				}
+				confirm := k.Key == ui.KeyEnter && k.Mods == ui.Cmd ||
+					(k.Key == ui.KeyBackspace || k.Key == ui.KeyDelete) && k.Mods == ui.Cmd
+				if !confirm {
+					return false
+				}
+				open.Set(false)
+				onConfirm()
+				return true
+			})
+		panel.Children(func() {
+			ui.Row().Style(s.Gap(9), s.Align(s.Center)).Children(func() {
+				ui.Row().Style(s.Padding(6), s.Radius(9), s.Background(dangerSoft), flexCenter).Children(func() {
+					ui.Icon(iconTrash).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Danger))
+				})
+				ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1), s.MinWidth(0))
+			})
+			ui.Text(message).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			ui.Row().Style(s.Gap(8), s.Justify(s.End), s.Padding(8, 0, 0, 0)).Children(func() {
+				ui.Button("").Label("取消").Style(s.Gap(8)).
+					OnClick(func() { open.Set(false) }).Children(func() {
+					ui.Text("取消")
+					ui.Text("Esc").Style(keycapStyle)
+				})
+				ui.Button("").Label("删除").Style(s.Gap(8), s.TextColor(s.Palette.Danger)).
+					AutoFocus().
+					OnClick(func() {
+						open.Set(false)
+						onConfirm()
+					}).Children(func() {
+					ui.Text("删除")
+					ui.Text("↵").Style(keycapStyle)
+				})
+			})
+		})
+	})
+}
+
+// dialogs are the window's modals: the delete confirmations, the rewind
 // picker, the model menu, the `/` commands' list dialog and the settings.
 func (a *app) dialogs() {
-	ui.AlertDialog(a.deleteAsk, "删除任务？",
+	confirmDialog(a.deleteAsk,
+		func() string { return "删除任务？" },
 		func() string {
 			return "任务「" + a.deleteTitle.Get() + "」会被删除，它已保存的对话也会一并移除。"
 		},
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{Label: "删除", Destructive: true, OnClick: a.deleteTask},
+		a.deleteTask,
 	)
-	ui.AlertDialog(a.sessionAsk, "删除会话？",
+	confirmDialog(a.sessionAsk,
+		func() string { return "删除会话？" },
 		func() string {
 			return "已保存的对话「" + a.sessionTitle.Get() + "」会被删除，无法恢复。"
 		},
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{Label: "删除", Destructive: true, OnClick: a.deleteSession},
+		a.deleteSession,
+	)
+	confirmDialog(a.batchAsk,
+		func() string { return batchDeleteTitle(a.batchItems.Get()) },
+		func() string { return batchDeleteMessage(a.batchItems.Get()) },
+		a.deletePicked,
 	)
 	ui.Dialog(a.rewindAsk, func(panel ui.Element) {
 		panel.Style(s.Width(620), s.MaxWidth(660), dialogPanelStyle)

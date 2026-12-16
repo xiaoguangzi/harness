@@ -139,6 +139,17 @@ conversation the whole window. A history session an open task still holds
 can only be removed through that task — its **删除** offers to delete the
 task, which the server allows.
 
+Deleting asks for confirmation in a dialog whose **删除** button starts
+focused: `Enter` confirms, `Esc` cancels, and `⌘Enter` / `⌘⌫` confirm from
+anywhere in it. `⌘⌫` (or **文件 → 删除当前任务**) deletes the selected task
+outside the dialog. **历史会话** also deletes in batches: **多选** (or
+right-clicking a session → **多选**, or `⌘`- / `Shift`-clicking a session,
+or `⌘⇧⌫`) starts picking; clicking rows toggles them, `Shift`-click picks a
+range, and **全选** / **取消全选** applies to what the search shows. A
+footer bar shows the count with **删除所选** (or `⌘⌫`, or `⌘⇧⌫` again) to
+open one confirmation for every picked session; a picked session held by
+an open task is deleted together with its task.
+
 ## Requirements
 
 - Go 1.27.3 or newer. The module declares the toolchain; Go downloads it when
@@ -227,8 +238,9 @@ keeps the server's stdout and stderr in a ring buffer for the error banner.
 ## What is not here yet
 
 - Documents such as PDFs and unsupported image formats have no preview.
-- Sessions can be deleted (right-click one → 删除), and deleting a task
-  deletes its saved conversation too; renaming a session is still not here.
+- Sessions can be deleted one at a time or in a batch picked from 历史会话
+  (right-click one → 删除 / 多选), and deleting a task deletes its saved
+  conversation too; renaming a session is still not here.
 - The diff is computed from the tool call's own input (`old_string` /
   `new_string` / `content`), because the web API does not send the tool's
   whole-file `before`/`after`. An edit therefore shows its changed hunk

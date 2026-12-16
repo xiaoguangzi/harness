@@ -97,7 +97,14 @@ func (a *app) menu() *mygo.Menu {
 					Label:       "删除当前任务",
 					Accelerator: "CmdOrCtrl+Backspace",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
-						a.askDeleteSelected()
+						a.post(a.deleteShortcut)
+					},
+				},
+				{
+					Label:       "批量删除会话…",
+					Accelerator: "CmdOrCtrl+Shift+Backspace",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.post(a.batchDeleteShortcut)
 					},
 				},
 				mygo.Separator(),

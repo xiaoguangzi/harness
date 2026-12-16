@@ -918,26 +918,48 @@ fn drop_session(id: Option<&str>) {
 }
 
 async fn delete_session(State(state): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let open = state
-        .tasks
-        .lock()
-        .unwrap()
-        .values()
-        .any(|t| t.session_id().as_deref() == Some(id.as_str()));
-    if open {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "the session is open in a task; delete that task instead",
-        ));
-    }
     let store =
         crate::session::Store::default_location().ok_or_else(|| bad_request("no home directory to find saved sessions in"))?;
-    let (meta, _) = store.load(&id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    let deleted = delete_session_from(&state, store, &id).await?;
+    Ok(Json(json!({"deleted": deleted})))
+}
+
+/// Deletes the saved conversation `id` from `store`. A finished task that
+/// still holds the conversation goes with it, so it cannot save the
+/// conversation again; a task that is still running must be stopped or
+/// deleted first.
+async fn delete_session_from(state: &Shared, store: crate::session::Store, id: &str) -> ApiResult<String> {
+    let (meta, _) = store.load(id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    let holders: Vec<Arc<Task>>;
+    {
+        let mut tasks = state.tasks.lock().unwrap();
+        holders = tasks
+            .values()
+            .filter(|t| t.session_id().as_deref() == Some(meta.id.as_str()))
+            .cloned()
+            .collect();
+        if holders.iter().any(|t| t.is_active()) {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "the session is in use by a running task; stop or delete that task first",
+            ));
+        }
+        // Take the finished tasks out first, so nothing can start a turn
+        // that saves the conversation while its file goes.
+        for task in &holders {
+            tasks.remove(&task.id);
+        }
+    }
+    for task in holders {
+        task.cancel();
+        task.subagents.reset();
+        task.agent.lock().await.end_session("other").await;
+    }
     store.remove(&meta.id).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
     if let Some(dir) = crate::session::checkpoint::session_dir(&meta.id) {
         let _ = std::fs::remove_dir_all(dir);
     }
-    Ok(Json(json!({"deleted": meta.id})))
+    Ok(meta.id)
 }
 
 #[derive(Deserialize)]
@@ -1005,6 +1027,39 @@ mod tests {
         assert_eq!(mask("sk-ant-api03-abcdefgh"), "sk-a…efgh");
     }
 
+    #[tokio::test]
+    async fn deleting_a_session_removes_the_finished_task_holding_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::Store::new(dir.path().join("sessions"));
+        let recorder = crate::session::Recorder::new(store.clone(), "/tmp".into());
+        let messages = [crate::llm::Message::user(vec![json!({"type": "text", "text": "hi"})])];
+        recorder.save(&messages, "mock/main").unwrap();
+        let meta = recorder.meta();
+        let (client, _) = crate::agent::mock::gateway(|_| (vec![], "end_turn", 1)).await;
+        let agent = Agent::new(client, ToolRegistry::new(), "sys");
+        let task = Task::resumed(1, FileTracker::default(), agent, Forks::default(), store.clone(), meta.clone());
+        let state = Arc::new(AppState {
+            base_tools: ToolRegistry::new(),
+            skills: Arc::new(Vec::new()),
+            agent_defs: Arc::new(Vec::new()),
+            mcp: Value::Null,
+            plugins: Value::Null,
+            reporter: Arc::new(|_: &Value| {}),
+            forks: Forks::default(),
+            live: RwLock::new(Live { model: Err("no model in this test".into()), tools: ToolRegistry::new() }),
+            tasks: Mutex::new(BTreeMap::new()),
+            next_id: AtomicU64::new(1),
+            token: "test".into(),
+            loopback: true,
+        });
+        state.tasks.lock().unwrap().insert(1, task);
+
+        // The finished task no longer holds the conversation once the
+        // session is deleted, and the conversation's file is gone.
+        assert_eq!(delete_session_from(&state, store.clone(), &meta.id).await.unwrap(), meta.id);
+        assert!(state.tasks.lock().unwrap().is_empty());
+        assert!(store.load(&meta.id).is_err());
+    }
 
     #[test]
     fn titles() {

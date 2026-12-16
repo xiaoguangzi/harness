@@ -70,6 +70,39 @@ var (
 		s.Padding(8, 10, 3, 10), s.SingleLine(true),
 	)
 
+	// historyHeadStyle is 历史会话's heading with its 多选 / 完成 toggle.
+	historyHeadStyle = s.Of(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6),
+		s.Padding(10, 10, 2, 10),
+	)
+	historyLabelStyle = s.Of(
+		s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+		s.SingleLine(true), s.LetterSpacing(0.3), s.Grow(1),
+	)
+	// sidebarLinkStyle is a small text action in the sidebar, as 多选,
+	// 全选 and 删除所选, quiet until hovered.
+	sidebarLinkStyle = s.Of(
+		s.FontSize(11), s.Padding(2, 6), s.Radius(6),
+		s.Background(s.RGBA(0, 0, 0, 0)), s.BorderWidth(0),
+		s.TextColor(s.Palette.TextMuted), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(sidebarHover), s.TextColor(s.Palette.Text)),
+	)
+	sidebarDangerLinkStyle = s.Of(
+		s.FontSize(11), s.Padding(2, 6), s.Radius(6), s.FontWeight(s.Medium),
+		s.Background(s.RGBA(0, 0, 0, 0)), s.BorderWidth(0),
+		s.TextColor(s.Palette.Danger), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(dangerSoft)),
+	)
+	// sessionCheckStyle is a history row's check box in multi-select.
+	sessionCheckStyle = s.Of(
+		s.Width(16), s.Height(16), s.Radius(5), flexCenter,
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1), s.BorderColor(hairline),
+	)
+	sessionCheckOnStyle = s.Of(
+		s.Background(s.Palette.Accent), s.BorderColor(s.Palette.Accent),
+	)
+
 	rowStyle = s.Of(
 		s.Padding(6, 8), s.Radius(9), s.Cursor(s.CursorPointer), s.Gap(6),
 		s.Hover(s.Background(sidebarHover)),
@@ -404,7 +437,18 @@ func (a *app) sidebarPane() {
 					})
 				})
 				ui.Show(func() bool { return len(sessions.Get()) > 0 }, func() {
-					ui.Text("历史会话").Style(sectionStyle)
+					ui.Row().Style(historyHeadStyle).Children(func() {
+						ui.Text("历史会话").Style(historyLabelStyle)
+						ui.Show(func() bool { return !a.sessionSelecting.Get() }, func() {
+							ui.Button("多选").Style(sidebarLinkStyle).
+								Tooltip("选择多个会话批量删除（" + batchDeleteLabel() + "）").
+								OnClick(a.enterSessionSelect)
+						}, func() {
+							ui.Button("完成").Style(sidebarLinkStyle).
+								Tooltip("结束多选").
+								OnClick(a.exitSessionSelect)
+						})
+					})
 					ui.For(groups, func(g sessionGroup) string { return g.Label }, func(g sessionGroup) {
 						ui.Text(g.Label).Style(groupStyle)
 						ui.For(g.Items, func(x SessionSummary) string { return x.ID }, func(x SessionSummary) {
@@ -422,7 +466,47 @@ func (a *app) sidebarPane() {
 				})
 			})
 		})
-		a.sidebarFooter()
+		ui.Show(a.sessionSelecting.Get, func() {
+			a.sessionSelectionBar()
+		}, func() {
+			a.sidebarFooter()
+		})
+	})
+}
+
+// sessionSelectionBar is the sidebar's footer while multi-select is on:
+// how many sessions are picked, 全选 / 取消全选, and 删除所选.
+func (a *app) sessionSelectionBar() {
+	selected := func() int {
+		return len(pickedSessions(a.sessionPicked.Get(), a.sessions.Get(), a.tasks.Get()))
+	}
+	ui.Row().Style(s.Padding(8, 10, 8, 14), s.Align(s.Center), s.Gap(6),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(hairline)).Children(func() {
+		ui.Text(func() string {
+			if n := selected(); n > 0 {
+				return fmt.Sprintf("已选 %d 个会话", n)
+			}
+			return "未选择会话"
+		}).Style(smallStyle, s.Grow(1), s.SingleLine(true))
+		ui.Button(func() string {
+			if allVisibleSessionsPicked(a.sessionPicked.Get(), a.filteredSessions()) {
+				return "取消全选"
+			}
+			return "全选"
+		}).Style(sidebarLinkStyle).OnClick(a.toggleAllSessionPicks)
+		ui.Button("").Label("删除所选").
+			Tooltip("删除选中的会话（" + deleteKeyLabel() + "）").
+			Style(sidebarDangerLinkStyle).
+			Disabled(func() bool { return selected() == 0 }).
+			OnClick(a.askDeletePicked).
+			Children(func() {
+				ui.Text(func() string {
+					if n := selected(); n > 0 {
+						return fmt.Sprintf("删除 (%d)", n)
+					}
+					return "删除"
+				})
+			})
 	})
 }
 
@@ -510,18 +594,40 @@ func (a *app) sessionRow(x SessionSummary) {
 	active := func() bool {
 		return a.status.Get().SessionID == x.ID || (x.Task != nil && *x.Task == a.selected.Get())
 	}
+	picked := func() bool {
+		return sessionPickedContains(a.sessionPicked.Get(), x.ID)
+	}
 	row := ui.Row().Style(rowStyle, s.Dynamic(func() s.Attr {
+		if a.sessionSelecting.Get() {
+			if picked() {
+				return rowActiveStyle
+			}
+			return s.Of()
+		}
 		if active() {
 			return rowActiveStyle
 		}
 		return s.Of()
-	})).OnClick(func() { a.resumeSession(x.ID) }).Children(func() {
-		ui.Box().Style(s.Width(2), s.Height(28), s.Radius(1), s.Dynamic(func() s.Attr {
-			if active() {
-				return s.Background(s.Palette.Accent)
-			}
-			return s.Background(s.Transparent)
-		}))
+	})).OnClick(func() { a.clickSessionRow(x) }).Children(func() {
+		ui.Show(a.sessionSelecting.Get, func() {
+			ui.Box().Style(sessionCheckStyle, s.Dynamic(func() s.Attr {
+				if picked() {
+					return sessionCheckOnStyle
+				}
+				return s.Of()
+			})).Children(func() {
+				ui.Show(picked, func() {
+					ui.Icon(iconCheck).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.AccentText))
+				})
+			})
+		}, func() {
+			ui.Box().Style(s.Width(2), s.Height(28), s.Radius(1), s.Dynamic(func() s.Attr {
+				if active() {
+					return s.Background(s.Palette.Accent)
+				}
+				return s.Background(s.Transparent)
+			}))
+		})
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 				title := x.Title
@@ -548,7 +654,28 @@ func (a *app) sessionRow(x SessionSummary) {
 		})
 	})
 	row.ContextMenu(func(m *ui.Menu) {
+		if a.sessionSelecting.Peek() {
+			if sessionPickedContains(a.sessionPicked.Peek(), x.ID) {
+				m.Item("取消选择").OnClick(func() { a.toggleSessionPick(x.ID) })
+			} else {
+				m.Item("选择").OnClick(func() { a.toggleSessionPick(x.ID) })
+			}
+			if allVisibleSessionsPicked(a.sessionPicked.Peek(), a.filteredSessions()) {
+				m.Item("取消全选").OnClick(a.toggleAllSessionPicks)
+			} else {
+				m.Item("全选").OnClick(a.toggleAllSessionPicks)
+			}
+			m.Separator()
+			m.Item("删除所选…").Danger().Disabled(len(a.pickedSessionItems()) == 0).OnClick(a.askDeletePicked)
+			m.Separator()
+			m.Item("结束多选").OnClick(a.exitSessionSelect)
+			return
+		}
 		m.Item("继续会话").OnClick(func() { a.resumeSession(x.ID) })
+		m.Item("多选").OnClick(func() {
+			a.enterSessionSelect()
+			a.toggleSessionPick(x.ID)
+		})
 		m.Separator()
 		if x.Task != nil {
 			// The server only deletes a session through the task holding
