@@ -101,7 +101,7 @@ pub(super) async fn resume(agent: &mut Agent, rec: &mut Recorder, id: &str, out:
     rec.resume(meta);
     attach(agent, rec);
     if show {
-        replay(out, agent.messages());
+        replay(out, &agent.conversation());
         let meta = rec.meta();
         let title = if meta.title.is_empty() { "conversation" } else { meta.title.as_str() };
         out.note(format!("resumed {} · {} · {}", text::printable(title), meta.id, agent.model()));
@@ -228,7 +228,7 @@ pub(super) fn attach(agent: &mut Agent, rec: &Recorder) {
 
 /// Saves the conversation and its checkpoints.
 pub(super) fn save(agent: &Agent, rec: &mut Recorder, out: &Output) {
-    if let Err(e) = rec.save(agent.messages(), agent.model()).and_then(|()| agent.file_history().save()) {
+    if let Err(e) = rec.save(&agent.conversation(), agent.model()).and_then(|()| agent.file_history().save()) {
         out.warn(format!("conversation not saved: {e:#}"));
     }
 }

@@ -160,6 +160,8 @@ pub struct Agent {
     tools: ToolRegistry,
     system: String,
     messages: Vec<Message>,
+    /// Messages removed from the model context by compaction, retained for CLI viewing.
+    archived_messages: Vec<Message>,
     /// History length when the running turn started; still set on the next
     /// turn only if the previous one was cancelled (its future dropped).
     turn_start: Option<usize>,
@@ -277,6 +279,7 @@ impl Agent {
             tools,
             system: system.into(),
             messages: Vec::new(),
+            archived_messages: Vec::new(),
             turn_start: None,
             inbox,
             subagents,
@@ -520,7 +523,7 @@ impl Agent {
     /// end reports it.
     fn save_round(&self) {
         if let Some(autosave) = &self.autosave
-            && autosave.save(&self.messages, self.client.spec()).is_ok()
+            && autosave.save(&self.conversation(), self.client.spec()).is_ok()
             && self.checkpoints
         {
             let _ = self.history.save();
@@ -559,6 +562,7 @@ impl Agent {
         self.shells.reset();
         self.inbox.clear();
         self.messages.clear();
+        self.archived_messages.clear();
         self.turn_start = None;
         self.context = None;
         self.forget_told();
@@ -576,11 +580,25 @@ impl Agent {
         &self.messages
     }
 
+    /// The full conversation for viewing, including turns removed from model context by compaction.
+    pub fn conversation(&self) -> Vec<Message> {
+        self.archived_messages.iter().chain(&self.messages).cloned().collect()
+    }
+
     /// Replaces the conversation with a saved one. Subagents it mentions
     /// are gone; the current ones are stopped.
     pub fn restore(&mut self, messages: Vec<Message>) {
         self.clear();
-        self.messages = messages;
+        // A saved viewing history can include turns from before compaction.
+        // Keep them visible, but only send the most recent compacted context
+        // (and its subsequent turns) to the model after resume.
+        let active = messages.iter().rposition(crate::agent::is_compacted);
+        if let Some(start) = active {
+            self.archived_messages = messages[..start].to_vec();
+            self.messages = messages[start..].to_vec();
+        } else {
+            self.messages = messages;
+        }
         self.started = None;
         self.session_start = Some("resume");
     }
@@ -593,6 +611,7 @@ impl Agent {
         self.settle();
         let checkpoint = self.history.checkpoints().into_iter().find(|c| c.message == message)?;
         self.messages.truncate(message);
+        self.archived_messages.clear();
         self.history.truncate(message);
         self.context = None;
         if let Some(files) = self.tools.files() {
@@ -1182,9 +1201,27 @@ pub(crate) mod tests {
         let slow = json!({"type": "tool_use", "id": "s1", "name": "bash", "input": {"command": "sleep 30"}});
         let (client, _requests) = compact::tests::gateway(move |_| (vec![quick.clone(), slow.clone()], "tool_use", 100)).await;
         let mut agent = Agent::new(client, ToolRegistry::with_defaults(crate::tools::FileTracker::default()), "sys");
-        let mut notices = Notices::default();
-        let turn = agent.run_turn(vec![text("go")], &mut notices);
-        assert!(tokio::time::timeout(Duration::from_secs(2), turn).await.is_err(), "interrupted while sleep runs");
+        // Signals the first finished tool call, so the turn is dropped once
+        // the quick call's result is in, not after a fixed wait.
+        struct FirstResult(tokio::sync::mpsc::UnboundedSender<String>);
+        impl Observer for FirstResult {
+            fn on_text_delta(&mut self, _: &str) {}
+            fn on_text_end(&mut self) {}
+            fn on_tool_call(&mut self, _: &str, _: &Value) {}
+            fn on_tool_result(&mut self, name: &str, _: &ToolOutput) {
+                let _ = self.0.send(name.to_string());
+            }
+        }
+        let (tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let mut observer = FirstResult(tx);
+        {
+            let turn = agent.run_turn(vec![text("go")], &mut observer);
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("the turn ended while sleep ran"),
+                name = results.recv() => assert_eq!(name.as_deref(), Some("glob"), "the quick call's result comes first"),
+            }
+        }
         agent.settle();
         let results = &agent.messages.last().unwrap().content;
         assert_eq!((results[0]["tool_use_id"].as_str(), results[0]["content"].as_str()), (Some("q1"), Some("No files found")));

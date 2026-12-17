@@ -109,7 +109,7 @@ pub fn copy(agent: &Agent, n: usize, out: &Output) {
 /// Writes the conversation as Markdown to `path`, or to
 /// `harness-<session>.md` in the working directory.
 pub fn export(agent: &Agent, path: Option<&str>, session: Option<&str>, out: &Output) {
-    if agent.messages().is_empty() {
+    if agent.conversation().is_empty() {
         print::failed(out, "Nothing to export yet");
         return;
     }
@@ -117,7 +117,7 @@ pub fn export(agent: &Agent, path: Option<&str>, session: Option<&str>, out: &Ou
         Some(path) => PathBuf::from(path),
         None => PathBuf::from(format!("harness-{}.md", session.unwrap_or("conversation"))),
     };
-    match std::fs::write(&path, markdown(agent.messages())) {
+    match std::fs::write(&path, markdown(&agent.conversation())) {
         Ok(()) => print::done(out, format!("Exported the conversation to {}", path.display())),
         Err(e) => print::failed(out, format!("Could not write {}: {e}", path.display())),
     }

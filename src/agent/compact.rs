@@ -173,6 +173,7 @@ impl Agent {
             self.history.rebase((pending == 1).then(|| self.messages.len() - 1), 1);
         }
         let loaded = super::deferred::loaded(replaced);
+        self.archived_messages.extend(replaced.iter().cloned());
         let pending = self.messages.pop().filter(|_| pending == 1);
         self.messages = vec![Message::user(content)];
         // The deferred tools, and those loaded, went with the history.
@@ -634,6 +635,11 @@ pub(crate) mod tests {
 
         assert!(is_compacted(&agent.messages[0]));
         assert_eq!(agent.messages.len(), 3);
+        let conversation = agent.conversation();
+        assert_eq!(conversation.len(), 5, "view history retains the two pre-compact messages");
+        assert_eq!(conversation[0].content, vec![text("first task")]);
+        assert_eq!(conversation[1].content, vec![text("done")]);
+        assert!(is_compacted(&agent.messages[0]));
         assert_eq!(seen.0.len(), 1);
         assert!(seen.0[0].0 >= 9_000 && seen.0[0].1 < 1_000, "{:?}", seen.0);
 
