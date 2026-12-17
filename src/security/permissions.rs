@@ -318,7 +318,7 @@ impl Permissions {
         if let Some(rule) = matching(&self.config.ask) {
             return Decision::Ask(format!("the rule `{rule}` asks for it"));
         }
-        let network = matches!(name, crate::tools::web_fetch::NAME | "deepseek_search" | "deepseek_fetch");
+        let network = matches!(name, crate::tools::web_fetch::NAME | "deepseek_search" | "deepseek_fetch" | "chrome_navigate");
         let reads = tool.is_some_and(|t| t.read_only()) && !network;
         let approval = tool.map(|t| t.approval()).unwrap_or_default();
         if approval == Approval::Prompt || (approval == Approval::Writes && !reads) {
@@ -420,7 +420,7 @@ impl Permissions {
     /// otherwise. None when they would not cover the whole command.
     pub fn suggestions(&self, tool: &str, input: &Value) -> Vec<String> {
         let name = hooks::hook_tool_name(tool);
-        if tool == "web_fetch"
+        if matches!(tool, "web_fetch" | "chrome_navigate")
             && let Some(host) = input["url"].as_str().and_then(hooks::url_host)
         {
             return vec![format!("{name}(domain:{host})")];
@@ -861,6 +861,7 @@ mod tests {
             "make < /etc/passwd",
             "make | tee /etc/x",
             "make | tee $LOG",
+            "make <<EOF\n> .env\nEOF",
         ] {
             assert!(matches!(decide(asks), Decision::Ask(_)), "{asks:?}");
         }
@@ -893,6 +894,22 @@ mod tests {
             assert!(matches!(p.decide(name, tool, &json!({}), None), Decision::Ask(_)), "{name} asks in plan mode");
             p.set_mode(Mode::Default);
         }
+    }
+
+    #[test]
+    fn chrome_navigate_rules_name_domains() {
+        let p = permissions(json!({"defaultMode": "default", "allow": ["chrome_navigate(domain:docs.rs)", "chrome_navigate(domain:*.github.com)"], "deny": ["chrome_navigate(domain:evil.com)"]}));
+        let decide = |url: &str| p.decide("chrome_navigate", None, &json!({"url": url}), None);
+        assert_eq!(decide("https://docs.rs/serde/latest"), Decision::Allow);
+        assert_eq!(decide("https://api.GitHub.com/repos"), Decision::Allow, "hosts are matched in lowercase");
+        assert!(matches!(decide("https://example.com/"), Decision::Ask(_)), "it can act as the user, so it asks");
+        assert!(matches!(decide("https://evil.com/x"), Decision::Deny(_)));
+        assert!(matches!(decide("https://EVIL.com./x"), Decision::Deny(_)), "the same host");
+        assert_eq!(p.suggestions("chrome_navigate", &json!({"url": "https://example.com/a"})), ["chrome_navigate(domain:example.com)"]);
+        p.set_mode(Mode::Plan);
+        assert!(matches!(decide("https://example.com/"), Decision::Ask(_)), "plan mode asks rather than refuse research");
+        assert_eq!(decide("https://docs.rs/"), Decision::Allow);
+        assert!(matches!(decide("back"), Decision::Ask(_)), "a history move names no domain, so no domain rule allows it");
     }
 
     #[tokio::test]

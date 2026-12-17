@@ -285,8 +285,10 @@ impl Condition {
                 .any(|part| {
                     !part.is_empty() && (pattern.is_match(part) || pattern.is_match(shell::strip_wrappers(part, true)))
                 }),
-            // `WebFetch(domain:docs.rs)`, `WebFetch(domain:*.github.com)`.
-            Some("web_fetch") => input["url"].as_str().and_then(url_host).is_some_and(|host| pattern.is_match(&format!("domain:{host}"))),
+            // `WebFetch(domain:docs.rs)`, `chrome_navigate(domain:*.github.com)`.
+            Some("web_fetch" | "chrome_navigate") => {
+                input["url"].as_str().and_then(url_host).is_some_and(|host| pattern.is_match(&format!("domain:{host}")))
+            }
             Some("read" | "edit" | "write" | "grep" | "glob") => {
                 let Some(written) = input["file_path"].as_str().or(input["path"].as_str()) else { return false };
                 // `./.env` and `src/../.env` are `.env` too.
@@ -493,6 +495,7 @@ pub(crate) const ALIASES: &[(&str, &[&str])] = &[
     ("agent", &["Agent", "Task"]),
     ("bash", &["Bash"]),
     ("bash_output", &["BashOutput"]),
+    ("deepseek_search", &["WebSearch"]),
     ("edit", &["Edit"]),
     // `LS` lists a directory; agents that list it get `glob` for that.
     ("glob", &["Glob", "LS"]),
@@ -1634,7 +1637,7 @@ pub(crate) mod tests {
         assert_eq!(tool_named("Glob"), Some("glob"));
         assert_eq!(tool_named("LS"), Some("glob"));
         assert_eq!(tool_named("WebFetch"), Some("web_fetch"));
-        assert_eq!(tool_named("WebSearch"), None);
+        assert_eq!(tool_named("WebSearch"), Some("deepseek_search"));
     }
 
     #[test]

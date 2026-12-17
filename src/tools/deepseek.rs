@@ -140,7 +140,7 @@ impl Tool for DeepSeekSearch {
         SEARCH
     }
     fn description(&self) -> &str {
-        "Search the web using DeepSeek's search API. Returns results with titles, URLs, snippets, summaries and, when requested, page content. Needs a DeepSeek API key (deepseek.api_key in the settings)."
+        "Search the web using DeepSeek's search API when you need current information or do not know the URL. Returns results with titles, URLs, snippets, summaries and, when requested, page content. Use it instead of searching through `bash`. Needs a DeepSeek API key (`deepseek.api_key` in the settings or `DEEPSEEK_API_KEY`)."
     }
     fn input_schema(&self) -> Value {
         json!({"type":"object","properties":{
@@ -209,7 +209,7 @@ impl Tool for DeepSeekFetch {
         FETCH
     }
     fn description(&self) -> &str {
-        "Fetch a page through DeepSeek's web fetch API and return its extracted content. Needs a DeepSeek API key (deepseek.api_key in the settings)."
+        "Fetch a page through DeepSeek's web fetch API and return its extracted content. Use it for a known URL when `web_fetch` fails or its extraction is more useful. Needs a DeepSeek API key (`deepseek.api_key` in the settings or `DEEPSEEK_API_KEY`)."
     }
     fn input_schema(&self) -> Value {
         json!({"type":"object","properties":{"url":{"type":"string","description":"The page's full public URL."}},"required":["url"],"additionalProperties":false})

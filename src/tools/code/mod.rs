@@ -52,8 +52,10 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-const DESCRIPTION: &str = "Run JavaScript that calls your other tools as functions, so that work taking many calls, \
-or whose results you need only part of, takes one call and returns only what the script prints.
+const DESCRIPTION: &str = "Prefer this over a series of direct tool calls when work takes several calls or you \
+need only part of the results: run JavaScript that calls your other tools as functions, so it takes one call and \
+returns only what the script prints. Use direct calls for a single lookup whose full result you need, or for tools \
+this cannot call.
 
 Scripts run in one persistent QuickJS context: what a script defines at its top level (variables, functions) is there \
 in the next call, so keep results you may need again in variables instead of reading a file or running a command \

@@ -348,10 +348,15 @@ pub(crate) struct Redirect {
 }
 
 /// The files `command` (one command of a compound one) redirects to or
-/// from; not the forms between descriptors (`2>&1`, `<&3`, `>&-`).
+/// from; not the forms between descriptors (`2>&1`, `<&3`, `>&-`). A
+/// heredoc's body is text, not commands, so redirections written inside one
+/// are not found.
 pub(crate) fn redirects(command: &str) -> Vec<Redirect> {
     let mut found = Vec::new();
     let mut chars = command.chars().peekable();
+    // Heredocs (delimiter, strip leading tabs with `<<-`) whose bodies begin
+    // after the next newline.
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
@@ -369,13 +374,26 @@ pub(crate) fn redirects(command: &str) -> Vec<Redirect> {
                     }
                 }
             }
+            '\n' => {
+                for (delimiter, strip_tabs) in heredocs.drain(..) {
+                    skip_heredoc(&mut chars, &delimiter, strip_tabs);
+                }
+            }
             '&' if chars.peek() == Some(&'>') => {}
             '>' | '<' => {
                 let output = c == '>';
-                if chars.next_if(|&n| n == c || (output && n == '|')).is_some() && !output {
+                if !output && chars.next_if_eq(&'<').is_some() {
                     // A heredoc or here-string: no file.
-                    chars.next_if_eq(&'<');
+                    if chars.next_if_eq(&'<').is_none() {
+                        let strip_tabs = chars.next_if_eq(&'-').is_some();
+                        while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+                        heredocs.push((target_word(&mut chars).0, strip_tabs));
+                    }
                     continue;
+                }
+                if output {
+                    // `>>`, `>|`: the same target.
+                    chars.next_if(|&n| n == '>' || n == '|');
                 }
                 // Not `>& file`, both outputs to the file.
                 if chars.next_if_eq(&'&').is_some() && chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {
@@ -390,6 +408,23 @@ pub(crate) fn redirects(command: &str) -> Vec<Redirect> {
         }
     }
     found
+}
+
+/// Skips the lines of a heredoc's body, up to and including the line that is
+/// `delimiter` (with leading tabs ignored for `<<-`).
+fn skip_heredoc(chars: &mut std::iter::Peekable<std::str::Chars>, delimiter: &str, strip_tabs: bool) {
+    let mut line = String::new();
+    for c in chars.by_ref() {
+        if c != '\n' {
+            line.push(c);
+            continue;
+        }
+        let seen = if strip_tabs { line.trim_start_matches('\t') } else { line.as_str() };
+        if seen == delimiter {
+            return;
+        }
+        line.clear();
+    }
 }
 
 /// The word a redirection names, read from `chars`, unquoted, and whether
@@ -560,6 +595,12 @@ mod tests {
         assert_eq!(found("make > 'a b' 2>>err &>all >|x <in"), [">a b", ">err", ">all", ">x", "<in"]);
         assert_eq!(found("make >$HOME/x >~/y >*.log >\"$(x)\" >& both"), [">$HOME/x?", ">~/y?", ">*.log?", ">$(x)?", ">both"]);
         assert_eq!(found("echo '>no' \"<no\" \\>no x<<EOF"), Vec::<String>::new());
+        assert_eq!(found("cat <<EOF\n> .env\nEOF\nmake > out"), [">out"], "a heredoc's body is text");
+        assert_eq!(found("cat <<'END'\n> .env\nEND\nmake > out"), [">out"], "a quoted delimiter");
+        assert_eq!(found("cat <<-EOF\n\t> .env\n\t>still\n\tEOF\nmake > out"), [">out"], "`<<-` ignores leading tabs");
+        assert_eq!(found("cat <<EOF > out\n> .env\nEOF\n"), [">out"], "redirects on the heredoc's line still count");
+        assert_eq!(found("cat <<A <<B\n> one\nA\n> two\nB\nmake > out"), [">out"], "two heredocs");
+        assert_eq!(found("cat <<< x > out"), [">out"], "a here-string has no body");
         assert_eq!(found("echo a>b"), [">b"]);
         assert_eq!(tee_targets("tee -a log out").unwrap().len(), 2);
         assert!(!tee_targets("tee $LOG").unwrap()[0].plain);
