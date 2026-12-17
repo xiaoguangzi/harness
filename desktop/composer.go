@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"runtime"
 	"slices"
 	"strconv"
@@ -143,41 +144,94 @@ func (a *app) composerHint() string {
 	case a.busy.Get():
 		return "正在发送…"
 	case a.canStop():
-		return "可继续发送补充说明"
+		return "任务运行中 · 可继续补充说明 · Enter 发送"
 	default:
 		return "Enter 发送   ·   Shift+Enter 换行   ·   / 命令   ·   @ 引用文件"
 	}
 }
 
 // Images still travel through the CLI-compatible placeholder syntax, but
-// the composer gives them their own removable row above the text.
+// the composer gives them their own removable, previewable thumbnails above
+// the text.
 func (a *app) draftAttachments() {
 	attachments := ui.NewMemoFunc(func() []int {
 		_ = a.draftEditor.Get()
-		text := a.draft.Get()
-		var present []int
-		for n := 1; n <= a.imgSeq; n++ {
-			if _, ok := a.imgData[n]; ok && strings.Contains(text, imagePlaceholder(n)) {
-				present = append(present, n)
-			}
-		}
-		return present
+		return a.draftImageNumbers(a.draft.Get())
 	}, slices.Equal[[]int])
 	ui.Show(func() bool { return len(attachments.Get()) > 0 }, func() {
-		ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
 			ui.For(attachments, func(n int) int { return n }, func(n int) {
 				label := "图片 " + strconv.Itoa(n)
-				ui.Button("").Label("移除"+label).Tooltip("移除"+label).Style(chipStyle, s.Gap(5)).OnClick(func() {
-					a.draft.Update(func(text string) string { return strings.ReplaceAll(text, imagePlaceholder(n), "") })
-					a.focusComposer()
-				}).Children(func() {
-					ui.Icon(iconImage).Style(s.Width(13), s.Height(13))
-					ui.Text(label).Style(tinyStyle)
-					ui.Text("×").Style(tinyStyle)
+				item, ok := a.draftImageItem(n)
+				if !ok {
+					return
+				}
+				ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+					ui.Button("").Label("预览"+label).Tooltip("点击预览"+label).Style(
+						s.Direction(s.Vertical), flexCenter, s.Width(64), s.Height(64), s.Padding(3),
+						s.Radius(10), s.Cursor(s.CursorPointer),
+						s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline),
+						s.Hover(s.BorderColor(s.Palette.Accent.Alpha(0.55)), s.Background(s.Palette.SurfaceHover)),
+					).OnClick(func() { a.previewDraftImage(n) }).Children(func() {
+						previewImage(item, 128)
+					})
+					ui.Button("×").Label("移除"+label).Tooltip("移除"+label).Style(
+						s.Width(20), s.Height(20), s.Radius(10), s.Padding(0), flexCenter,
+						s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Background(s.RGBA(0, 0, 0, 0)),
+						s.BorderWidth(0), s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+					).OnClick(func() {
+						a.draft.Update(func(text string) string { return strings.ReplaceAll(text, imagePlaceholder(n), "") })
+						a.focusComposer()
+					})
 				})
 			})
 		})
 	})
+}
+
+// draftImageNumbers lists the pasted images the draft still carries
+// placeholders for, in order.
+func (a *app) draftImageNumbers(text string) []int {
+	var present []int
+	for n := 1; n <= a.imgSeq; n++ {
+		if _, ok := a.imgData[n]; ok && strings.Contains(text, imagePlaceholder(n)) {
+			present = append(present, n)
+		}
+	}
+	return present
+}
+
+// draftImageItem turns pasted image n into one the previewer can decode.
+func (a *app) draftImageItem(n int) (toolAttachment, bool) {
+	img, ok := a.imgData[n]
+	if !ok {
+		return toolAttachment{}, false
+	}
+	item := toolAttachment{title: "图片 " + strconv.Itoa(n), data: base64.StdEncoding.EncodeToString(img.data)}
+	if img.mediaType != "image/png" && img.mediaType != "image/jpeg" {
+		item.note = "不支持的图片格式"
+	}
+	return item, true
+}
+
+// previewDraftImage opens the gallery at draft image n.
+func (a *app) previewDraftImage(n int) {
+	var items []toolAttachment
+	start := -1
+	for _, num := range a.draftImageNumbers(a.draft.Peek()) {
+		item, ok := a.draftImageItem(num)
+		if !ok {
+			continue
+		}
+		if num == n {
+			start = len(items)
+		}
+		items = append(items, item)
+	}
+	if start >= 0 {
+		a.gallery.Set(&imageGallery{images: items, start: start})
+	}
 }
 
 func (a *app) openModelPicker() {

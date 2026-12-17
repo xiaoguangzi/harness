@@ -122,6 +122,7 @@ func TestDesktopPreviewMore(t *testing.T) {
 		{4, "settings-agents"},
 		{5, "settings-tools"},
 		{6, "settings-deepseek"},
+		{8, "settings-notifications"},
 		{7, "settings-json"},
 	} {
 		a.settingsTab.Set(tab.index)

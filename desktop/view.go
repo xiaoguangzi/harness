@@ -357,7 +357,17 @@ func (a *app) banners() {
 }
 
 func (a *app) sidebarPane() {
-	tasks := ui.NewMemoFunc(func() []TaskSummary { return a.filteredTasks() }, slices.Equal)
+	tasks := ui.NewMemoFunc(func() []TaskSummary { return a.filteredTasks() }, func(x, y []TaskSummary) bool {
+		if len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if x[i].ID != y[i].ID || x[i].Title != y[i].Title || x[i].Status != y[i].Status || x[i].Active != y[i].Active || x[i].PendingTasks != y[i].PendingTasks || x[i].PendingPermissions != y[i].PendingPermissions || x[i].PendingQuestions != y[i].PendingQuestions {
+				return false
+			}
+		}
+		return true
+	})
 	sessions := ui.NewMemoFunc(func() []SessionSummary { return a.filteredSessions() }, slices.Equal)
 	// The history groups by date, as the desktop chat apps group theirs.
 	groups := ui.NewMemoFunc(func() []sessionGroup {
@@ -565,6 +575,9 @@ func (a *app) taskRow(t TaskSummary) {
 				ui.Show(func() bool { return taskActive(t) }, func() {
 					ui.Text(statusLabel(t.Status)).Style(tinyStyle, s.TextColor(stateColor(t.Status)))
 				})
+				ui.Show(func() bool { return t.PendingPermissions > 0 || t.PendingQuestions > 0 }, func() {
+					ui.Text(taskPendingLabel(t)).Style(tinyStyle, s.TextColor(s.Palette.Accent))
+				})
 				ui.Show(func() bool { return t.Model != "" }, func() {
 					ui.Row().Style(s.Gap(4), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 						ui.Box().Style(providerDotStyle, s.Width(6), s.Height(6),
@@ -588,6 +601,17 @@ func (a *app) taskRow(t TaskSummary) {
 		m.Separator()
 		m.Item("删除").Danger().OnClick(func() { a.askDeleteTask(t) })
 	})
+}
+
+func taskPendingLabel(task TaskSummary) string {
+	var pending []string
+	if task.PendingPermissions > 0 {
+		pending = append(pending, fmt.Sprintf("%d 项待批准", task.PendingPermissions))
+	}
+	if task.PendingQuestions > 0 {
+		pending = append(pending, fmt.Sprintf("%d 个问题待回答", task.PendingQuestions))
+	}
+	return strings.Join(pending, " · ")
 }
 
 func (a *app) sessionRow(x SessionSummary) {
@@ -784,6 +808,12 @@ func (a *app) taskHeader() {
 							}
 							if st.Pending > 0 {
 								meta = append(meta, fmt.Sprintf("%d 个后台任务", st.Pending))
+							}
+							if st.PendingPermissions > 0 {
+								meta = append(meta, fmt.Sprintf("%d 项待批准", st.PendingPermissions))
+							}
+							if st.PendingQuestions > 0 {
+								meta = append(meta, fmt.Sprintf("%d 个问题待回答", st.PendingQuestions))
 							}
 							return strings.Join(meta, " · ")
 						}).Style(tinyStyle, s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()

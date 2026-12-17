@@ -87,10 +87,19 @@ func TestViewDialogs(t *testing.T) {
 	a.listItems.Set([]dialogRow{{Label: "旧会话", Detail: "gpt-5-codex · 12 条消息"}})
 	a.listAsk.Set(true)
 	tt.Frame()
-	for _, want := range []string{"继续会话", "旧会话", "gpt-5-codex"} {
+	for _, want := range []string{"继续会话", "旧会话", "gpt-5-codex", "搜索会话"} {
 		if !tt.HasText(want) {
 			t.Errorf("list dialog missing %q; have %v", want, tt.Texts())
 		}
+	}
+	a.listItems.Set([]dialogRow{
+		{ID: "one", Label: "旧会话", Detail: "gpt-5-codex"},
+		{ID: "two", Label: "另一段对话", Detail: "claude-sonnet"},
+	})
+	a.resumeFilter.Set("GPT-5")
+	tt.Frame()
+	if !tt.HasText("旧会话") || tt.HasText("另一段对话") {
+		t.Errorf("resume search did not filter rows: %v", tt.Texts())
 	}
 }
 

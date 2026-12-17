@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -74,6 +75,10 @@ func docEntriesEqual(a, b []docEntry) bool {
 
 // settingsTabJSON is the tab index of the raw JSON editor.
 const settingsTabJSON = 7
+
+// settingsTabNotifications is the tab index of the desktop notification
+// preferences, kept on this machine rather than in settings.json.
+const settingsTabNotifications = 8
 
 // The settings dialog is a two-pane window: the sections on the left, the
 // chosen one's fields on the right. Its cards group related rows, with a
@@ -151,6 +156,8 @@ func settingsSectionMeta(tab int) (title, desc string) {
 		return "DeepSeek", "deepseek_search 和 deepseek_fetch 用的 API Key，保存在 settings.json 的 deepseek.api_key 里，与模型供应商无关；密钥不会进入模型执行的 shell 命令。"
 	case settingsTabJSON:
 		return "JSON", "直接编辑 settings.json（保存时整个文件写回）。MCP、沙箱等改动需重启服务生效。"
+	case settingsTabNotifications:
+		return "通知", "桌面通知的开关与系统权限状态。这里的偏好只保存在本机，立即生效，不写入 settings.json。"
 	}
 	return "设置", ""
 }
@@ -788,7 +795,7 @@ func (a *app) settingsPane() {
 			ui.TabPanels(a.settingsTab,
 				a.settingsModelsPane, a.settingsMcpPane, a.settingsPluginsPane,
 				a.settingsSkillsPane, a.settingsAgentsPane, a.settingsToolsPane,
-				a.settingsDeepSeekPane, a.settingsJsonPane,
+				a.settingsDeepSeekPane, a.settingsJsonPane, a.settingsNotificationsPane,
 			)
 			ui.Box().Style(dividerStyle)
 			a.settingsFooter()
@@ -817,8 +824,10 @@ func (a *app) settingsNav() {
 				a.settingsNavItem("技能", iconBook, 3)
 				a.settingsNavItem("Agents", iconAgent, 4)
 				a.settingsNavItem("工具", iconWrench, 5)
+				ui.Text("应用").Style(settingsNavGroupStyle)
+				a.settingsNavItem("通知", iconBell, settingsTabNotifications)
 				ui.Text("高级").Style(settingsNavGroupStyle)
-				a.settingsNavItem("JSON", iconBraces, 7)
+				a.settingsNavItem("JSON", iconBraces, settingsTabJSON)
 			})
 		})
 	})
@@ -867,24 +876,32 @@ func (a *app) settingsHeader() {
 }
 
 // settingsFooter is the fixed save bar: the settings file's path, any
-// error, and the save actions.
+// error, and the save actions. The notification tab edits local desktop
+// preferences that apply at once, so it shows a quiet note instead.
 func (a *app) settingsFooter() {
 	ui.Column().Style(settingsFooterStyle).Children(func() {
-		ui.Show(func() bool { return a.settingsErr.Get() != "" }, func() {
-			settingsErrorBanner(func() string { return a.settingsErr.Get() })
-		})
-		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-			ui.Icon(iconFile).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
-			ui.Text(func() string { return a.configPath.Get() }).
-				Style(tinyStyle, s.SingleLine(true), s.MinWidth(0), s.Grow(1)).TooltipTruncated()
-			ui.Show(func() bool { return a.settingsBusy.Get() }, func() { ui.Spinner() })
-			ui.Button("保存并重启服务").Style(s.FontSize(12), pickerStyle).
-				Tooltip("保存后重启 harness 服务，让 MCP 等改动生效").
-				Disabled(func() bool { return a.settingsBusy.Get() }).
-				OnClick(func() { a.saveSettings(true) })
-			ui.PrimaryButton("保存").Style(s.FontSize(12)).
-				Disabled(func() bool { return a.settingsBusy.Get() }).
-				OnClick(func() { a.saveSettings(false) })
+		ui.Show(func() bool { return a.settingsTab.Get() == settingsTabNotifications }, func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+				ui.Icon(iconBell).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text("桌面端偏好立即保存在本机，与 harness 服务的 settings.json 无关。").Style(tinyStyle, s.SingleLine(true))
+			})
+		}, func() {
+			ui.Show(func() bool { return a.settingsErr.Get() != "" }, func() {
+				settingsErrorBanner(func() string { return a.settingsErr.Get() })
+			})
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+				ui.Icon(iconFile).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return a.configPath.Get() }).
+					Style(tinyStyle, s.SingleLine(true), s.MinWidth(0), s.Grow(1)).TooltipTruncated()
+				ui.Show(func() bool { return a.settingsBusy.Get() }, func() { ui.Spinner() })
+				ui.Button("保存并重启服务").Style(s.FontSize(12), pickerStyle).
+					Tooltip("保存后重启 harness 服务，让 MCP 等改动生效").
+					Disabled(func() bool { return a.settingsBusy.Get() }).
+					OnClick(func() { a.saveSettings(true) })
+				ui.PrimaryButton("保存").Style(s.FontSize(12)).
+					Disabled(func() bool { return a.settingsBusy.Get() }).
+					OnClick(func() { a.saveSettings(false) })
+			})
 		})
 	})
 }
@@ -1534,6 +1551,55 @@ func (a *app) settingsJsonPane() {
 			OnChange(a.onSettingsJsonChange).
 			Style(settingsInputStyle, s.Font("monospace"), s.Padding(10, 12),
 				s.Background(s.Palette.Surface), s.Grow(1), s.MinHeight(0))
+	})
+}
+
+// settingsNotificationsPane holds the desktop app's notification switch,
+// system permission state and test actions. The preference lives in the
+// app's own preference file and applies immediately.
+func (a *app) settingsNotificationsPane() {
+	settingsScroll(func() {
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			settingsSectionHead("桌面通知", nil)
+			ui.Column().Style(settingsCardStyle).Children(func() {
+				a.settingsFieldRow("通知", func() string {
+					return "任务完成、遇到错误，或需要你批准操作/回答问题时提醒"
+				}, func() {
+					ui.Switch(a.notificationEnabled, "启用桌面通知").OnChange(func() {
+						a.setNotificationsEnabled(a.notificationEnabled.Peek())
+					})
+				})
+				ui.Box().Style(dividerStyle)
+				ui.Row().Style(settingsCardRowStyle).Children(func() {
+					ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(func() s.Color {
+						if !a.notificationEnabled.Get() {
+							return s.Palette.TextMuted
+						}
+						if !a.systemNotificationsSupported() || a.notificationDenied.Get() {
+							return s.Palette.Warning
+						}
+						return s.Palette.Success
+					}))
+					ui.Text(func() string { return a.notificationStatusText() }).
+						Style(tinyStyle, s.Grow(1), s.MinWidth(0))
+				})
+				ui.Box().Style(dividerStyle)
+				ui.Row().Style(settingsCardRowStyle).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+						ui.Text("测试与系统权限").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
+						ui.Text("发送一条测试通知，确认系统是否允许提醒；macOS 的权限开关在系统设置 → 通知 → Harness。").Style(tinyStyle)
+					})
+					ui.Button("发送测试通知").Style(s.FontSize(12), pickerStyle).
+						Disabled(func() bool { return !a.notificationEnabled.Get() }).
+						OnClick(a.sendTestNotification)
+					if runtime.GOOS == "darwin" {
+						ui.Button("打开系统通知设置").Style(s.FontSize(12), pickerStyle).
+							OnClick(a.openSystemNotificationSettings)
+					}
+				})
+			})
+			ui.Text("通知偏好保存在本机，立即生效。发送测试通知不会创建或修改会话。").Style(tinyStyle)
+		})
 	})
 }
 

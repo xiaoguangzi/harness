@@ -9,7 +9,9 @@ import (
 )
 
 func testApp() *app {
-	return newApp(backendOptions{Workspace: "/tmp/workspace"})
+	a := newApp(backendOptions{Workspace: "/tmp/workspace"})
+	a.notificationSupportCheck = func() bool { return true }
+	return a
 }
 
 func TestView(t *testing.T) {

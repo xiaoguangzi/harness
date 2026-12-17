@@ -146,9 +146,11 @@ screenshots, console, dialogs, stale refs).
 - [ ] Frames from another site are not read or acted on by ref (coordinates still work); `chrome_read_page` would
   need `allFrames` and a ref per frame. (read)
 - [ ] No file upload (`DOM.setFileInputFiles` needs the node behind a ref), no network log, no recording. (read)
-- [ ] With several browsers or profiles connected, the one started last is used; there is no way to choose. (read)
-- [ ] `chrome_navigate` has no rules by domain as `WebFetch(domain:…)` has, and is refused in plan mode rather
-  than asked for. (read)
+- [x] With several browsers or profiles connected, the one started last is used; there is no way to choose.
+  Done: each conversation pins its instance and `/chrome select <instance>` chooses one. (read)
+- [x] `chrome_navigate` has no rules by domain as `WebFetch(domain:…)` has, and is refused in plan mode rather
+  than asked for. Fixed then: `chrome_navigate(domain:…)` rules, a suggestion naming the domain, and it asks in
+  plan mode as network research. (read)
 - [ ] Browser zoom other than 100% may shift screenshot coordinates against the input events'. (read)
 - [ ] macOS and Linux only: no Windows registry entries or named pipe. (read)
 
@@ -173,8 +175,7 @@ other harness's docs or source before acting on an entry. All findings here are 
 - [ ] Bash allow rules are still narrower than Claude Code's (checked against its permissions docs; wrappers,
   leading assignments, a built-in set of commands that only read, and redirection and `tee` targets are handled
   since then): heredocs and comments are never allowed by a pattern; protected paths (`.git`, `.claude`) are not
-  checked for redirection targets; `cd` before a redirection is not followed; a heredoc's body is scanned for
-  redirections, so `> .env` written inside one is refused under an `Edit(.env)` deny rule. Deny and ask rules look past a wrapper only when its options are plain: `timeout --kill-after 5 10 rm x` keeps
+  checked for redirection targets; `cd` before a redirection is not followed. Deny and ask rules look past a wrapper only when its options are plain: `timeout --kill-after 5 10 rm x` keeps
   `timeout`, so `Bash(rm:*)` does not match it. Deny prefixes being easy to get around (`$(…)`, `bash -c`, `/bin/rm`) is a limit
   Claude Code documents too. (read)
 - [ ] Sessions are rewritten whole (after each round of tool calls and each turn), compaction overwrites the
@@ -198,8 +199,7 @@ other harness's docs or source before acting on an entry. All findings here are 
 
 - [ ] File locks cover one direction only: the main agent changing a file inside a running worktree does not wait
   for that worktree's commands, and "in the main checkout" means under the startup directory. Verify worktree
-  parallelism end to end (two background worktree subagents each running `sleep 3`). The interrupt test waits a
-  fixed 2 s; wait for the first result instead. (read)
+  parallelism end to end (two background worktree subagents each running `sleep 3`). (read)
 - [x] An interrupted response's text, streamed in part, is not kept in the history (the assistant message is
   pushed only once the response is whole).
 - [ ] Allow rules and session rules are checked before the mode, so they override plan mode. Claude Code's docs
@@ -217,8 +217,10 @@ other harness's docs or source before acting on an entry. All findings here are 
 - [ ] Not verified: two harness processes sandboxing one repository on Linux. Stand-ins are tracked per process,
   so one's cleanup removes a stand-in (`.mcp.json`, `.git/commondir`) the other's running command has mounted,
   which Linux is believed to unmount there, leaving the path open to that command. (read)
-- [ ] `FileTracker` keys are not normalized (`..`, symlinks), and a partial read counts
+- [x] `FileTracker` keys are not normalized (`..`, symlinks), and a partial read counts
   as a full one for `write`. `edit`/`write` are not atomic (no temp file and rename).
+  Fixed then: keys resolve through symlinks and `..`, a partial read allows `edit` but not `write`,
+  and both write through a temporary file and a rename, keeping permissions and symlinks.
 - [ ] `tool_search` gets no guidance line (the `<deferred-tools>` notice explains it).
 - [ ] The date in the system prompt goes stale in long-lived web tasks (each prompt carries the time, so the
   model can tell).

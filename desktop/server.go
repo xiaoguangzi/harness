@@ -267,12 +267,26 @@ func resolveWorkspace(explicit string) string {
 }
 
 func resolveHarnessBinary(workspace string) (string, error) {
-	if explicit := os.Getenv("HARNESS_BIN"); explicit != "" {
-		return executablePath(explicit)
+	var self os.FileInfo
+	if exe, err := os.Executable(); err == nil {
+		if st, err := os.Stat(exe); err == nil {
+			self = st
+		}
 	}
-	if path, err := exec.LookPath("harness"); err == nil {
+	if explicit := os.Getenv("HARNESS_BIN"); explicit != "" {
+		path, err := executablePath(explicit)
+		if err != nil {
+			return "", err
+		}
+		if isSelfBinary(path, self) {
+			return "", fmt.Errorf("%s is the Harness desktop app itself, not the harness program", path)
+		}
 		return path, nil
 	}
+	// Prefer a harness shipped with or built beside the app, then the
+	// workspace's own build, before an older harness installed on PATH: the
+	// desktop depends on the server exposing the task summary fields the
+	// notification watchers use (event_seq and pending input IDs).
 	var candidates []string
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
@@ -289,11 +303,29 @@ func resolveHarnessBinary(workspace string) (string, error) {
 		filepath.Join(workspace, "..", "target", "debug", "harness"),
 	)
 	for _, c := range candidates {
+		if isSelfBinary(c, self) {
+			continue
+		}
 		if isExecutableFile(c) {
 			return filepath.Clean(c), nil
 		}
 	}
+	if path, err := exec.LookPath("harness"); err == nil && !isSelfBinary(path, self) {
+		return path, nil
+	}
 	return "", fmt.Errorf("cannot find the harness program: build it with `cargo build --release`, put it on PATH, or pass --harness PATH")
+}
+
+// isSelfBinary reports whether path is the desktop app itself. Inside the
+// macOS bundle the executable is MacOS/Harness, and the case-insensitive
+// filesystem makes the "harness" candidate next to it match the app; running
+// it would pass the desktop's own flags a --web argument it does not accept.
+func isSelfBinary(path string, self os.FileInfo) bool {
+	if self == nil {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && os.SameFile(self, st)
 }
 
 func executablePath(path string) (string, error) {

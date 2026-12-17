@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/egoist/mygo"
@@ -135,6 +139,34 @@ func main() {
 	a := newApp(opts)
 
 	mygo.App.SetName("Harness")
+	if dir, err := mygo.App.Path(mygo.PathUserData); err == nil {
+		a.desktopPrefPath = filepath.Join(dir, "preferences.json")
+		a.loadDesktopPreferences()
+	}
+	mygo.App.OnNotificationClick(func(id string) {
+		taskID, ok := parseNotificationTaskID(id)
+		if !ok {
+			return
+		}
+		a.pendingNotificationTask.Store(taskID)
+		a.clearTaskNotifications(taskID)
+		a.post(func() {
+			if a.win != nil {
+				a.win.Show()
+				a.win.Focus()
+			}
+			a.openNotificationTask(taskID)
+		})
+	})
+	mygo.App.OnDidBecomeActive(func() {
+		a.appActive.Store(true)
+		a.clearAllNotifications()
+		mygo.ClearNotifications()
+	})
+	mygo.App.OnDidResignActive(func() {
+		a.appActive.Store(false)
+		a.notifyPendingRequests()
+	})
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
@@ -143,6 +175,9 @@ func main() {
 			if a.win != nil {
 				a.win.Show()
 				a.win.Focus()
+			}
+			if id := a.pendingNotificationTask.Load(); id != 0 {
+				a.openNotificationTask(id)
 			}
 		})
 	})
@@ -160,6 +195,103 @@ func main() {
 			MinHeight:     560,
 			StateKey:      "main",
 			Content:       ui.View(a.view),
+		})
+		a.appActive.Store(true)
+		supported := mygo.NotificationsSupported()
+		a.notificationSupportCheck = func() bool { return supported }
+		a.openSystemSettings = func() error {
+			if runtime.GOOS != "darwin" {
+				return fmt.Errorf("当前系统不支持直接打开通知设置")
+			}
+			return mygo.Shell.OpenExternal(darwinNotificationSettingsURL)
+		}
+		a.notificationBadgeSink = func(count int) {
+			mygo.App.SetBadgeCount(count)
+		}
+		a.notificationFallbackSink = func(notice notificationNotice) {
+			a.toast(notice.Title + " · " + notice.Body)
+		}
+		a.notificationSink = func(notice notificationNotice) {
+			if !a.systemNotificationsSupported() {
+				a.notifyAttention(notice)
+				a.win.FlashFrame(true)
+				return
+			}
+			id := notificationID(notice)
+			showCtx, cancel := context.WithCancel(context.Background())
+			n := mygo.NewNotification(mygo.NotificationOptions{
+				ID: id, Title: notice.Title, Subtitle: "Harness",
+				Body: notice.Body, Group: fmt.Sprintf("harness-task-%d", notice.TaskID),
+			})
+			a.notificationPendingMu.Lock()
+			if previous := a.notificationPending[id]; previous != nil {
+				previous.cancel()
+			}
+			a.notificationPending[id] = &notificationDelivery{cancel: cancel, notice: n, ctx: showCtx}
+			a.notificationPendingMu.Unlock()
+			go func() {
+				err := n.ShowContext(showCtx)
+				a.notificationPendingMu.Lock()
+				if delivery := a.notificationPending[id]; delivery == nil || delivery.ctx != showCtx {
+					a.notificationPendingMu.Unlock()
+					return
+				}
+				delete(a.notificationPending, id)
+				a.notificationPendingMu.Unlock()
+				if err == nil {
+					a.setNotificationDenied(false)
+					return
+				}
+				if !errors.Is(err, context.Canceled) {
+					if errors.Is(err, mygo.ErrNotificationsDenied) {
+						a.setNotificationDenied(true)
+					} else {
+						log.Printf("show desktop notification: %v", err)
+					}
+					a.notifyAttention(notice)
+					a.post(func() { a.win.FlashFrame(true) })
+				}
+			}()
+		}
+		a.notificationCloseSink = func(notice notificationNotice) {
+			id := notificationID(notice)
+			a.notificationPendingMu.Lock()
+			if pending := a.notificationPending[id]; pending != nil {
+				pending.cancel()
+				delete(a.notificationPending, id)
+			}
+			a.notificationPendingMu.Unlock()
+			mygo.NewNotification(mygo.NotificationOptions{ID: id}).Close()
+		}
+		a.notificationClearAllSink = func() {
+			a.notificationPendingMu.Lock()
+			for id, pending := range a.notificationPending {
+				pending.cancel()
+				pending.notice.Close()
+				delete(a.notificationPending, id)
+			}
+			a.notificationPendingMu.Unlock()
+			mygo.ClearNotifications()
+		}
+		a.win.OnFocus(func() {
+			a.appActive.Store(true)
+			a.win.FlashFrame(false)
+			a.clearAllNotifications()
+			mygo.ClearNotifications()
+			a.notificationMu.Lock()
+			selectedID := a.selected.Peek()
+			selected := a.notificationWatchers[selectedID]
+			a.notificationMu.Unlock()
+			if selected != nil {
+				a.clearTaskNotifications(selectedID, "permission", "question")
+			}
+			if id := a.pendingNotificationTask.Load(); id != 0 {
+				a.openNotificationTask(id)
+			}
+		})
+		a.win.OnBlur(func() {
+			a.appActive.Store(false)
+			a.notifyPendingRequests()
 		})
 		mygo.App.SetMenu(a.menu())
 		a.boot()

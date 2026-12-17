@@ -107,6 +107,58 @@ func TestToolImages(t *testing.T) {
 	}
 }
 
+func TestUserImagesPreview(t *testing.T) {
+	a := testApp()
+	a.selected.Set(1)
+	block := imageBlock(t, image.NewRGBA(image.Rect(0, 0, 80, 40)), "image/png")
+	a.applyEvent(0, map[string]any{
+		"type": "user", "text": "看看 " + imagePlaceholder(1),
+		"attachments": []any{imagePlaceholder(1) + " (image, 88 B)"},
+		"images":      []any{block},
+	})
+	tt := ui.NewTester(a.view, 960, 680)
+	awaitPreview(t, tt, "80 × 40", 1)
+	if err := tt.Click("预览图片 1"); err != nil {
+		t.Fatal(err)
+	}
+	if a.gallery.Peek() == nil || !tt.HasText("图片预览") {
+		t.Fatalf("user image did not open the gallery: %v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	if a.gallery.Peek() != nil {
+		t.Fatal("Escape did not dismiss the user image preview")
+	}
+}
+
+func TestDraftImageThumbnailPreview(t *testing.T) {
+	a := testApp()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 32, 24))); err != nil {
+		t.Fatal(err)
+	}
+	a.imgSeq = 1
+	a.imgData[1] = pastedImage{mediaType: "image/png", data: buf.Bytes()}
+	a.draft.Set("看看这张图 " + imagePlaceholder(1))
+	tt := ui.NewTester(a.view, 950, 630)
+	awaitPreview(t, tt, "32 × 24", 1)
+	if err := tt.Click("预览图片 1"); err != nil {
+		t.Fatal(err)
+	}
+	if a.gallery.Peek() == nil || !tt.HasText("图片 1") {
+		t.Fatalf("draft image did not open the gallery: %v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	if a.gallery.Peek() != nil {
+		t.Fatal("Escape did not dismiss the draft image preview")
+	}
+	if err := tt.Click("移除图片 1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.takeImages(a.draft.Peek())) != 0 {
+		t.Fatal("draft image was not removed")
+	}
+}
+
 func TestToolImageLimits(t *testing.T) {
 	invalid := func(kind, data string) map[string]any {
 		return map[string]any{"type": "image", "source": map[string]any{"type": kind, "media_type": "image/png", "data": data}}

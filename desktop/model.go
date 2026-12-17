@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -21,18 +22,20 @@ import (
 // statusInfo is the selected task's head: what it is called, how it runs,
 // and whether it is waiting.
 type statusInfo struct {
-	ID            int64
-	Title         string
-	Agent         string
-	Model         string
-	Effort        string
-	SubagentModel string
-	Status        string
-	Mode          string
-	SessionID     string
-	Active        bool
-	Pending       int
-	Turns         int
+	ID                 int64
+	Title              string
+	Agent              string
+	Model              string
+	Effort             string
+	SubagentModel      string
+	Status             string
+	Mode               string
+	SessionID          string
+	Active             bool
+	Pending            int
+	PendingPermissions int
+	PendingQuestions   int
+	Turns              int
 }
 
 type questionOption struct {
@@ -177,6 +180,7 @@ type app struct {
 	listAsk        *ui.Signal[bool]
 	listTitle      *ui.Signal[string]
 	listItems      *ui.Signal[[]dialogRow] // each row carries a unique id
+	resumeFilter   *ui.Signal[string]
 	nextListRowID  int
 	deleteAsk      *ui.Signal[bool]
 	deleteID       *ui.Signal[int64]
@@ -305,14 +309,34 @@ type app struct {
 
 	md markdown.Options
 
-	mu      sync.Mutex
-	api     *client
-	gen     int
-	cancel  context.CancelFunc
-	lastSeq int64
+	mu         sync.Mutex
+	api        *client
+	gen        int
+	cancel     context.CancelFunc
+	lastSeq    int64
+	streamTask int64
 
-	pollStart    sync.Once
-	shutdownOnce sync.Once
+	pollStart                sync.Once
+	shutdownOnce             sync.Once
+	notificationMu           sync.Mutex
+	notificationWatchers     map[int64]*notificationWatcher
+	pendingNotices           map[string]notificationNotice
+	appActive                atomic.Bool
+	notificationsEnabled     atomic.Bool
+	notificationEnabled      *ui.Signal[bool]
+	notificationDenied       *ui.Signal[bool]
+	notificationSupportCheck func() bool
+	openSystemSettings       func() error
+	desktopPrefPath          string
+	notificationSink         func(notificationNotice)
+	notificationFallbackSink func(notificationNotice)
+	notificationCloseSink    func(notificationNotice)
+	notificationClearAllSink func()
+	notificationBadgeSink    func(int)
+	pendingNotificationTask  atomic.Int64
+	pendingNotificationSeq   atomic.Int64
+	notificationPendingMu    sync.Mutex
+	notificationPending      map[string]*notificationDelivery
 
 	// The fields below change on the UI thread alone.
 	assistant    *chatItem
@@ -348,71 +372,79 @@ type pastedImage struct {
 
 func newApp(opts backendOptions) *app {
 	a := &app{
-		opts:             opts,
-		be:               newBackend(opts),
-		tasks:            ui.NewSignalFunc[[]TaskSummary](nil, nil),
-		sessions:         ui.NewSignalFunc[[]SessionSummary](nil, nil),
-		selected:         ui.NewSignal(int64(0)),
-		status:           ui.NewSignal(statusInfo{}),
-		items:            ui.NewSignalFunc[[]*chatItem](nil, nil),
-		review:           ui.NewSignal[*chatItem](nil),
-		gallery:          ui.NewSignal[*imageGallery](nil),
-		snippet:          ui.NewSignal[*codeSnippet](nil),
-		draft:            ui.NewSignal(""),
-		draftEditor:      ui.NewSignal(uint64(0)),
-		busy:             ui.NewSignal(false),
-		sendError:        ui.NewSignal(""),
-		opening:          ui.NewSignal(false),
-		loadingChat:      ui.NewSignal(false),
-		phase:            ui.NewSignal("starting"),
-		banner:           ui.NewSignal(""),
-		configErr:        ui.NewSignal(""),
-		configPath:       ui.NewSignal(""),
-		workspace:        ui.NewSignal(opts.Workspace),
-		git:              ui.NewSignal(gitState{}),
-		query:            ui.NewSignal(""),
-		sidebarOpen:      ui.NewSignal(true),
-		sidebarWidth:     ui.NewSignal(float32(272)),
-		models:           ui.NewSignalFunc[[]string](nil, nil),
-		modelChoice:      ui.NewSignal(""),
-		modeChoice:       ui.NewSignal(""),
-		worktreeChoice:   ui.NewSignal(false),
-		effortChoice:     ui.NewSignal(""),
-		subagentChoice:   ui.NewSignal(""),
-		modelAsk:         ui.NewSignal(false),
-		settingsAsk:      ui.NewSignal(false),
-		listAsk:          ui.NewSignal(false),
-		listTitle:        ui.NewSignal(""),
-		listItems:        ui.NewSignalFunc[[]dialogRow](nil, nil),
-		deleteAsk:        ui.NewSignal(false),
-		deleteID:         ui.NewSignal(int64(0)),
-		deleteTitle:      ui.NewSignal(""),
-		sessionAsk:       ui.NewSignal(false),
-		sessionID:        ui.NewSignal(""),
-		sessionTitle:     ui.NewSignal(""),
-		sessionSelecting: ui.NewSignal(false),
-		sessionPicked:    ui.NewSignalFunc[[]string](nil, slices.Equal[[]string]),
-		batchAsk:         ui.NewSignal(false),
-		batchItems:       ui.NewSignalFunc[[]sessionDeletion](nil, slices.Equal[[]sessionDeletion]),
-		rewindAsk:        ui.NewSignal(false),
-		checkpoints:      ui.NewSignalFunc[[]Checkpoint](nil, nil),
-		gitIndex:         ui.NewSignalFunc[[]string](nil, nil),
-		gitFromGit:       ui.NewSignal(false),
-		compSel:          ui.NewSignal(""),
-		compDismissed:    ui.NewSignal(false),
-		info:             ui.NewSignalFunc[*Info](nil, nil),
-		settingsTab:      ui.NewSignal(0),
-		settingsDoc:      ui.NewSignalFunc[map[string]any](nil, nil),
-		settingsText:     ui.NewSignal(""),
-		settingsModel:    ui.NewSignal(""),
-		settingsSubagent: ui.NewSignal(""),
-		settingsEffort:   ui.NewSignal(""),
-		settingsAdvisor:  ui.NewSignal(""),
-		settingsDeepSeek: ui.NewSignal(""),
-		settingsState:    newSettingsState(),
-		settingsTools:    ui.NewSignalFunc[[]ToolInfo](nil, nil),
-		settingsErr:      ui.NewSignal(""),
-		settingsBusy:     ui.NewSignal(false),
+		// Notifications are on by default; loadDesktopPreferences may turn
+		// them off from the local preference file.
+		opts:                 opts,
+		be:                   newBackend(opts),
+		notificationWatchers: make(map[int64]*notificationWatcher),
+		pendingNotices:       make(map[string]notificationNotice),
+		notificationPending:  make(map[string]*notificationDelivery),
+		notificationEnabled:  ui.NewSignal(true),
+		notificationDenied:   ui.NewSignal(false),
+		tasks:                ui.NewSignalFunc[[]TaskSummary](nil, nil),
+		sessions:             ui.NewSignalFunc[[]SessionSummary](nil, nil),
+		selected:             ui.NewSignal(int64(0)),
+		status:               ui.NewSignalFunc(statusInfo{}, statusInfoEqual),
+		items:                ui.NewSignalFunc[[]*chatItem](nil, nil),
+		review:               ui.NewSignal[*chatItem](nil),
+		gallery:              ui.NewSignal[*imageGallery](nil),
+		snippet:              ui.NewSignal[*codeSnippet](nil),
+		draft:                ui.NewSignal(""),
+		draftEditor:          ui.NewSignal(uint64(0)),
+		busy:                 ui.NewSignal(false),
+		sendError:            ui.NewSignal(""),
+		opening:              ui.NewSignal(false),
+		loadingChat:          ui.NewSignal(false),
+		phase:                ui.NewSignal("starting"),
+		banner:               ui.NewSignal(""),
+		configErr:            ui.NewSignal(""),
+		configPath:           ui.NewSignal(""),
+		workspace:            ui.NewSignal(opts.Workspace),
+		git:                  ui.NewSignal(gitState{}),
+		query:                ui.NewSignal(""),
+		sidebarOpen:          ui.NewSignal(true),
+		sidebarWidth:         ui.NewSignal(float32(272)),
+		models:               ui.NewSignalFunc[[]string](nil, nil),
+		modelChoice:          ui.NewSignal(""),
+		modeChoice:           ui.NewSignal(""),
+		worktreeChoice:       ui.NewSignal(false),
+		effortChoice:         ui.NewSignal(""),
+		subagentChoice:       ui.NewSignal(""),
+		modelAsk:             ui.NewSignal(false),
+		settingsAsk:          ui.NewSignal(false),
+		listAsk:              ui.NewSignal(false),
+		listTitle:            ui.NewSignal(""),
+		listItems:            ui.NewSignalFunc[[]dialogRow](nil, nil),
+		resumeFilter:         ui.NewSignal(""),
+		deleteAsk:            ui.NewSignal(false),
+		deleteID:             ui.NewSignal(int64(0)),
+		deleteTitle:          ui.NewSignal(""),
+		sessionAsk:           ui.NewSignal(false),
+		sessionID:            ui.NewSignal(""),
+		sessionTitle:         ui.NewSignal(""),
+		sessionSelecting:     ui.NewSignal(false),
+		sessionPicked:        ui.NewSignalFunc[[]string](nil, slices.Equal[[]string]),
+		batchAsk:             ui.NewSignal(false),
+		batchItems:           ui.NewSignalFunc[[]sessionDeletion](nil, slices.Equal[[]sessionDeletion]),
+		rewindAsk:            ui.NewSignal(false),
+		checkpoints:          ui.NewSignalFunc[[]Checkpoint](nil, nil),
+		gitIndex:             ui.NewSignalFunc[[]string](nil, nil),
+		gitFromGit:           ui.NewSignal(false),
+		compSel:              ui.NewSignal(""),
+		compDismissed:        ui.NewSignal(false),
+		info:                 ui.NewSignalFunc[*Info](nil, nil),
+		settingsTab:          ui.NewSignal(0),
+		settingsDoc:          ui.NewSignalFunc[map[string]any](nil, nil),
+		settingsText:         ui.NewSignal(""),
+		settingsModel:        ui.NewSignal(""),
+		settingsSubagent:     ui.NewSignal(""),
+		settingsEffort:       ui.NewSignal(""),
+		settingsAdvisor:      ui.NewSignal(""),
+		settingsDeepSeek:     ui.NewSignal(""),
+		settingsState:        newSettingsState(),
+		settingsTools:        ui.NewSignalFunc[[]ToolInfo](nil, nil),
+		settingsErr:          ui.NewSignal(""),
+		settingsBusy:         ui.NewSignal(false),
 
 		pluginList:         ui.NewSignalFunc[[]PluginInfo](nil, nil),
 		pluginMarkets:      ui.NewSignalFunc[[]MarketplaceInfo](nil, nil),
@@ -473,6 +505,7 @@ func newApp(opts backendOptions) *app {
 		imgData:       map[int]pastedImage{},
 		drafts:        map[int64]conversationDraft{},
 	}
+	a.notificationsEnabled.Store(true)
 	a.changes = ui.NewMemoFunc(func() []*chatItem {
 		var changes []*chatItem
 		for _, it := range a.items.Get() {
@@ -584,6 +617,10 @@ func newApp(opts backendOptions) *app {
 	return a
 }
 
+func statusInfoEqual(x, y statusInfo) bool {
+	return x.ID == y.ID && x.Title == y.Title && x.Agent == y.Agent && x.Model == y.Model && x.Effort == y.Effort && x.SubagentModel == y.SubagentModel && x.Status == y.Status && x.Mode == y.Mode && x.SessionID == y.SessionID && x.Active == y.Active && x.Pending == y.Pending && x.PendingPermissions == y.PendingPermissions && x.PendingQuestions == y.PendingQuestions && x.Turns == y.Turns
+}
+
 // agentItemsEqual compares the agent list by name, as AgentInfo is not
 // comparable with its tool list.
 func agentItemsEqual(a, b []AgentInfo) bool {
@@ -683,6 +720,9 @@ func (a *app) startServer(workspace string) {
 			}
 			a.phase.Set("ready")
 			a.banner.Set("")
+			if id := a.pendingNotificationTask.Load(); id != 0 {
+				a.openNotificationTask(id)
+			}
 		})
 		a.refresh()
 		a.refreshGitIndex()
@@ -718,6 +758,9 @@ func (a *app) restartBackend(workspace string) {
 		return
 	}
 	a.resetWorkspaceConversation()
+	a.pendingNotificationTask.Store(0)
+	a.stopNotificationWatchers()
+	a.clearAllNotifications()
 	a.exitSessionSelect()
 	a.batchAsk.Set(false)
 	a.batchItems.Set(nil)
@@ -738,6 +781,7 @@ func (a *app) restartBackend(workspace string) {
 func (a *app) shutdown() {
 	a.shutdownOnce.Do(func() {
 		a.cancelStream()
+		a.stopNotificationWatchers()
 		a.be.stop()
 	})
 }
@@ -776,6 +820,7 @@ func (a *app) refresh() {
 			a.tasks.Set(tasks)
 			a.sessions.Set(sessions)
 			a.pruneSessionPicks(sessions)
+			a.syncNotificationWatchers(tasks)
 		})
 		a.mu.Lock()
 		gen := a.gen
@@ -798,6 +843,8 @@ func (a *app) refresh() {
 }
 
 func (a *app) newConversation() {
+	a.pendingNotificationTask.Store(0)
+	previousTask := a.selected.Peek()
 	// The composer falls back to the configured subagent model; a task
 	// opened keeps its own, set in openTaskSummary.
 	configured := ""
@@ -819,6 +866,8 @@ func (a *app) newConversation() {
 	a.modeChoice.Set("default")
 	a.effortChoice.Set("")
 	a.subagentChoice.Set(configured)
+	a.notifyPendingRequests()
+	a.clearTaskNotifications(previousTask)
 }
 
 func (a *app) resetWorkspaceConversation() {
@@ -829,6 +878,9 @@ func (a *app) resetWorkspaceConversation() {
 }
 
 func (a *app) openTask(id int64) {
+	if pending := a.pendingNotificationTask.Load(); pending != 0 && pending != id {
+		a.pendingNotificationTask.Store(0)
+	}
 	a.navigateSeq++
 	seq := a.navigateSeq
 	a.opening.Set(false)
@@ -839,10 +891,12 @@ func (a *app) openTask(id int64) {
 	if id == a.selected.Peek() {
 		return
 	}
-	for _, t := range a.tasks.Peek() {
-		if t.ID == id {
-			a.openTaskSummary(t)
-			return
+	if a.pendingNotificationTask.Load() != id {
+		for _, t := range a.tasks.Peek() {
+			if t.ID == id {
+				a.openTaskSummary(t)
+				return
+			}
 		}
 	}
 	cl := a.client()
@@ -855,26 +909,72 @@ func (a *app) openTask(id int64) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		t, err := cl.getTask(ctx, id)
-		a.post(func() { a.finishNavigation(cl, seq, t, err) })
+		a.post(func() {
+			a.finishNavigation(cl, seq, id, t, err)
+		})
 	}()
 }
 
-func (a *app) finishNavigation(cl *client, seq uint64, task *TaskSummary, err error) {
+func (a *app) openNotificationTask(id int64) {
+	if id == 0 {
+		return
+	}
+	if id == a.selected.Peek() {
+		a.pendingNotificationTask.Store(0)
+		if a.chatList != nil {
+			a.chatList.ScrollToEnd()
+		}
+		return
+	}
+	if a.client() == nil {
+		a.pendingNotificationTask.Store(id)
+		return
+	}
+	a.pendingNotificationTask.Store(id)
+	if a.opening.Peek() {
+		return
+	}
+	if a.phase.Peek() != "ready" {
+		return
+	}
+	a.openTask(id)
+}
+
+func (a *app) finishNavigation(cl *client, seq uint64, requestedTaskID int64, task *TaskSummary, err error) {
 	if a.client() != cl || a.navigateSeq != seq {
 		return
 	}
 	a.opening.Set(false)
 	if err != nil {
 		a.toast(err.Error())
+		if pending := a.pendingNotificationTask.Load(); pending != 0 {
+			if pending == requestedTaskID {
+				a.pendingNotificationTask.Store(0)
+			} else {
+				a.openNotificationTask(pending)
+			}
+		}
 		return
 	}
 	a.openTaskSummary(*task)
 	a.refresh()
+	if pending := a.pendingNotificationTask.Load(); pending != 0 && pending != task.ID {
+		a.openNotificationTask(pending)
+	}
 }
 
 func (a *app) openTaskSummary(t TaskSummary) {
 	if t.ID == 0 || t.ID == a.selected.Peek() {
 		return
+	}
+	wasNotificationNavigation := a.pendingNotificationTask.Load() == t.ID
+	if wasNotificationNavigation {
+		a.pendingNotificationSeq.Store(t.EventSeq - 1)
+	}
+	if a.notificationSuppressed(t.ID) {
+		a.clearTaskNotifications(t.ID)
+	} else {
+		a.clearTaskNotifications(t.ID, "permission", "question")
 	}
 	a.saveDraft()
 	a.mu.Lock()
@@ -885,10 +985,13 @@ func (a *app) openTaskSummary(t TaskSummary) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
-	a.lastSeq = 0
+	// -1 means the initial stream has not consumed any event yet. Once the
+	// first event arrives, reconnects resume after its sequence number.
+	a.lastSeq = -1
 	a.mu.Unlock()
 
 	a.selected.Set(t.ID)
+	a.notifyPendingRequests()
 	a.opening.Set(false)
 	a.loadingChat.Set(true)
 	a.resetTranscript()
@@ -906,7 +1009,11 @@ func (a *app) openTaskSummary(t TaskSummary) {
 		SessionID:     t.SessionID,
 		Active:        t.Active,
 		Pending:       t.PendingTasks,
-		Turns:         t.Turns,
+		// The transcript stream replays the task from event zero and rebuilds
+		// these counters as each request and answer event arrives.
+		PendingPermissions: 0,
+		PendingQuestions:   0,
+		Turns:              t.Turns,
 	})
 	if t.Model != "" {
 		a.modelChoice.Set(t.Model)
@@ -917,6 +1024,9 @@ func (a *app) openTaskSummary(t TaskSummary) {
 		a.modeChoice.Set(t.PermissionMode)
 	}
 	go a.stream(ctx, gen, t.ID)
+	if wasNotificationNavigation && t.EventSeq == 0 {
+		a.pendingNotificationTask.Store(0)
+	}
 }
 
 func (a *app) cancelStream() {
@@ -933,9 +1043,22 @@ func (a *app) lastSeqFor(gen int) int64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.gen != gen {
-		return 0
+		return -1
 	}
 	return a.lastSeq
+}
+
+func (a *app) prepareStream(gen int, taskID int64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.gen != gen {
+		return false
+	}
+	if a.streamTask != taskID {
+		a.streamTask = taskID
+		a.lastSeq = -1
+	}
+	return true
 }
 
 func (a *app) stillCurrent(gen int) bool {
@@ -953,6 +1076,9 @@ func (a *app) recordSeq(gen int, seq int64) {
 }
 
 func (a *app) stream(ctx context.Context, gen int, taskID int64) {
+	if !a.prepareStream(gen, taskID) {
+		return
+	}
 	down := false
 	for {
 		if ctx.Err() != nil {
@@ -976,7 +1102,15 @@ func (a *app) stream(ctx context.Context, gen int, taskID int64) {
 			if dec.Decode(&ev) != nil {
 				return
 			}
-			a.post(func() { a.applyEvent(gen, ev) })
+			a.post(func() {
+				a.applyEvent(gen, ev)
+				if a.pendingNotificationTask.Load() == taskID && seq >= a.pendingNotificationSeq.Load() {
+					if a.chatList != nil {
+						a.chatList.ScrollToEnd()
+					}
+					a.pendingNotificationTask.Store(0)
+				}
+			})
 		})
 		if ctx.Err() != nil {
 			return
@@ -1025,6 +1159,9 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		a.finishAssistant()
 		it := newChatItem("user")
 		it.UserText = asString(ev["text"])
+		if attachments := toolAttachments(ev["images"]); len(attachments) != 0 {
+			it.Attachments.Set(attachments)
+		}
 		var meta []string
 		if attachments := asSlice(ev["attachments"]); len(attachments) > 0 {
 			meta = append(meta, "附件: "+strings.Join(stringsFrom(attachments), ", "))
@@ -1050,6 +1187,9 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		a.onToolResult(ev)
 	case "permission":
 		a.finishAssistant()
+		st := a.status.Peek()
+		st.PendingPermissions++
+		a.status.Set(st)
 		it := newChatItem("permission")
 		it.PermID = asInt64(ev["id"])
 		it.ToolName = asString(ev["tool"])
@@ -1059,10 +1199,19 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		it.Agent = asString(ev["agent"])
 		a.appendItem(it)
 	case "permission_answered":
+		st := a.status.Peek()
+		st.PendingPermissions = max(0, st.PendingPermissions-1)
+		a.status.Set(st)
 		a.onPermissionAnswered(ev)
 	case "user_question":
+		st := a.status.Peek()
+		st.PendingQuestions++
+		a.status.Set(st)
 		a.onUserQuestion(ev)
 	case "user_question_answered":
+		st := a.status.Peek()
+		st.PendingQuestions = max(0, st.PendingQuestions-1)
+		a.status.Set(st)
 		a.onQuestionAnswered(ev)
 	case "status":
 		st := a.status.Peek()
@@ -1190,6 +1339,10 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		it := a.subagentCard(asString(ev["id"]), asString(ev["label"]))
 		a.fillSubagent(it, ev)
 	case "reset":
+		st := a.status.Peek()
+		st.PendingPermissions = 0
+		st.PendingQuestions = 0
+		a.status.Set(st)
 		a.resetTranscript()
 	}
 }
@@ -1690,7 +1843,7 @@ func (a *app) resumeSession(id string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		t, err := cl.resumeSession(ctx, id)
-		a.post(func() { a.finishNavigation(cl, seq, t, err) })
+		a.post(func() { a.finishNavigation(cl, seq, 0, t, err) })
 	}()
 }
 

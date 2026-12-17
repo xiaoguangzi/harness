@@ -70,7 +70,7 @@ func TestBackendWithHarness(t *testing.T) {
 	defer stop()
 	types := map[string]int{}
 	total := 0
-	err = cl.events(streamCtx, summary.ID, 0, func(seq int64, data []byte) {
+	err = cl.events(streamCtx, summary.ID, -1, func(seq int64, data []byte) {
 		var ev map[string]any
 		if err := json.Unmarshal(data, &ev); err != nil {
 			t.Errorf("event %d is not JSON: %v", seq, err)

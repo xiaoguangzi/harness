@@ -122,9 +122,15 @@ func (a *app) attachmentStrip(group *chatItem) {
 		}
 		return items
 	}, slices.Equal[[]toolAttachment])
+	a.attachmentRow(attachments.Get)
+}
+
+// attachmentRow shows images as thumbnails that open the gallery, and
+// documents as a note; used for user messages and tool results.
+func (a *app) attachmentRow(items func() []toolAttachment) {
 	ui.Dynamic(func() {
 		var images []toolAttachment
-		for _, item := range attachments.Get() {
+		for _, item := range items() {
 			if item.document {
 				ui.Text(item.title+" · 暂不支持文档预览").Style(smallStyle, s.SingleLine(true)).TooltipTruncated()
 			} else {

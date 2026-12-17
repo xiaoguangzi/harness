@@ -92,6 +92,7 @@ func (a *app) chatRow(it *chatItem) {
 func (a *app) userRow(it *chatItem) {
 	chatRowWrap(22, 6, func() {
 		ui.Column().Style(userBubbleStyle, s.AlignSelf(s.End), s.MaxWidth(580)).Children(func() {
+			a.attachmentRow(it.Attachments.Get)
 			ui.Text(it.UserText).Style(s.FontSize(15), s.LineHeight(1.5))
 			if it.Meta != "" {
 				ui.Text(it.Meta).Style(smallStyle).Unselectable()

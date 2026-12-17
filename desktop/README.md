@@ -5,6 +5,22 @@ A native desktop client for [harness](../README.md), written in Go with
 webview and no TypeScript frontend — and talks to the harness web API over
 loopback HTTP and server-sent events.
 
+When a task finishes or errors while you are away from its conversation, the
+app sends a grouped desktop notification. A waiting permission request or
+`ask_user_question` is shown as a single reminder per task and request type,
+updated as requests are answered. Clicking a notification opens that task and
+scrolls to its latest event. The app suppresses notifications for the
+conversation currently visible in a focused window and clears notifications
+when the app returns to the foreground. macOS notifications require running
+the packaged `.app` and allowing Harness in System Settings. If system
+notifications are unavailable or denied, Harness shows an in-app toast and
+asks the window manager for attention instead. **设置 → 通知** turns desktop
+notifications on or off, explains the system permission state, opens macOS
+notification settings and sends a test notification. That preference is
+saved locally in `preferences.json` under the app's user data directory
+(`~/Library/Application Support/Harness` on macOS), not in the server's
+`settings.json`, and applies immediately.
+
 It starts a harness server for the chosen workspace (or attaches to one
 already running), lists tasks and saved sessions, and streams a task's
 transcript with Markdown, tool cards, permission prompts, `ask_user_question`
@@ -45,11 +61,12 @@ active tools and background waits. **前往处理** scrolls to an outstanding
 permission or question without accepting it. Replayed question results are
 read-only, not requests for another answer.
 
-Tool results show embedded PNG and JPEG thumbnails under **执行记录**,
-including in replayed conversations. Click to enlarge, use **上一张** and
-**下一张** to browse the group, and press Escape to close. Decoding runs off
-the UI thread, with an 8 MiB, 16 megapixel and 16,384 pixels per side limit
-per image. The viewer does not fetch remote images or save them to disk.
+User messages and tool results show embedded PNG and JPEG thumbnails,
+including in replayed conversations; tool thumbnails sit under **执行记录**.
+Click to enlarge, use **上一张** and **下一张** to browse the group, and press
+Escape to close. Decoding runs off the UI thread, with an 8 MiB, 16 megapixel
+and 16,384 pixels per side limit per image. The viewer does not fetch remote
+images or save them to disk.
 
 **文件改动** opens a read-only review of successful edit and write calls in
 this conversation. Pick a file operation on the left or **审阅此改动** in an
@@ -80,9 +97,11 @@ The composer works like the CLI's input box:
   a path with whitespace is quoted.
 - **Ctrl+V** attaches the clipboard's image to the draft, as the CLI's
   Ctrl+V does: the image stands in as `[Image #n]` and goes with the
-  message while that placeholder is still in it. Delete the placeholder or
-  click the image's remove button to drop it. Cmd+V (and the Edit menu's
-  Paste) attaches it too when the clipboard holds an image and no text.
+  message while that placeholder is still in it. A thumbnail above the text
+  previews it (click to enlarge); delete the placeholder or click the image's
+  remove button to drop it. Cmd+V (and the Edit menu's Paste) attaches it too
+  when the clipboard holds an image and no text. Sent images stay previewable
+  in the user's message, and replayed conversations show them too.
 - Drafts and their pasted images are kept separately for each conversation
   while connected to the same server. Failed sends leave the draft in place.
   Drafts are not saved to disk or carried over to a restarted server.
@@ -100,6 +119,11 @@ tools the server reports. The **DeepSeek** section is apart from the model
 configuration: it holds the API key `deepseek_search` and `deepseek_fetch`
 run with (`deepseek.api_key`, or `DEEPSEEK_API_KEY` in the environment when
 the field is empty) and says which one is in effect now.
+
+The **通知** section under 应用 is the desktop app's local notification
+preference: its switch applies immediately, shows whether system
+notifications are available or denied, and offers **发送测试通知** and
+**打开系统通知设置**.
 
 The provider dialog's **获取模型…** fetches the provider's `/v1/models` list
 into a searchable picker rather than appending every model: the models
@@ -160,9 +184,13 @@ an open task is deleted together with its task.
   cargo build --release
   ```
 
-  The app looks for `harness` on `PATH`, then next to itself
-  (`harness`, `../Resources/harness`), then in `target/release` and
-  `target/debug` of the workspace.
+  The app looks for `harness` next to itself (`harness`,
+  `../Resources/harness`, `../../Resources/harness`), then in
+  `target/release` and `target/debug` of the workspace, and finally on
+  `PATH`. `HARNESS_BIN` overrides all of these. Preferring the bundled or
+  workspace build keeps the desktop from starting an older installed
+  `harness` that lacks the task summary fields the notification watchers
+  need.
 
 ## Run
 

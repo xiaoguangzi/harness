@@ -14,20 +14,25 @@ import (
 
 // TaskSummary is what the harness web API says about a task.
 type TaskSummary struct {
-	ID             int64             `json:"id"`
-	Title          string            `json:"title"`
-	Agent          string            `json:"agent"`
-	Model          string            `json:"model"`
-	Effort         string            `json:"effort"`
-	SubagentModel  string            `json:"subagent_model"`
-	Status         string            `json:"status"`
-	Turns          int               `json:"turns"`
-	Created        int64             `json:"created"`
-	Active         bool              `json:"active"`
-	PendingTasks   int               `json:"pending_tasks"`
-	PermissionMode string            `json:"permission_mode"`
-	SessionID      string            `json:"session_id"`
-	Worktree       *SubagentWorktree `json:"worktree"`
+	ID                   int64             `json:"id"`
+	EventSeq             int64             `json:"event_seq"`
+	PendingPermissions   int               `json:"pending_permissions"`
+	PendingQuestions     int               `json:"pending_questions"`
+	PendingPermissionIDs []int64           `json:"pending_permission_ids"`
+	PendingQuestionIDs   []int64           `json:"pending_question_ids"`
+	Title                string            `json:"title"`
+	Agent                string            `json:"agent"`
+	Model                string            `json:"model"`
+	Effort               string            `json:"effort"`
+	SubagentModel        string            `json:"subagent_model"`
+	Status               string            `json:"status"`
+	Turns                int               `json:"turns"`
+	Created              int64             `json:"created"`
+	Active               bool              `json:"active"`
+	PendingTasks         int               `json:"pending_tasks"`
+	PermissionMode       string            `json:"permission_mode"`
+	SessionID            string            `json:"session_id"`
+	Worktree             *SubagentWorktree `json:"worktree"`
 }
 
 // SessionSummary is a saved conversation the harness can resume, listed the
@@ -454,8 +459,12 @@ func (c *client) answerQuestion(ctx context.Context, taskID, questionID int64, b
 // event's sequence and its JSON are given to fn. It returns when the
 // stream ends, with the error that ended it, if any.
 func (c *client) events(ctx context.Context, taskID, after int64, fn func(seq int64, data []byte)) error {
+	return c.eventsAfter(ctx, taskID, after, fn)
+}
+
+func (c *client) eventsAfter(ctx context.Context, taskID, after int64, fn func(seq int64, data []byte)) error {
 	path := fmt.Sprintf("/api/tasks/%d/events", taskID)
-	if after > 0 {
+	if after >= 0 {
 		path += "?after=" + strconv.FormatInt(after, 10)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)

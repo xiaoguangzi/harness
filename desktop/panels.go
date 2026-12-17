@@ -38,13 +38,21 @@ func (a *app) listPane() {
 			ui.Text(func() string { return a.listTitle.Get() }).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).OnClick(func() { a.listAsk.Set(false) })
 		})
+		if a.listTitle.Get() == "继续会话" {
+			ui.SearchField(a.resumeFilter).Placeholder("搜索会话标题或模型…").Label("搜索会话").
+				Style(s.FontSize(12.5), s.MinHeight(34), s.BorderColor(hairline))
+		}
 		ui.Box().Style(dividerStyle)
-		ui.Show(func() bool { return len(a.listItems.Get()) == 0 }, func() {
-			ui.Text("这里什么都没有").Style(smallStyle, s.Padding(16, 0))
+		ui.Show(func() bool { return len(a.filteredListItems()) == 0 }, func() {
+			message := "这里什么都没有"
+			if a.listTitle.Get() == "继续会话" && strings.TrimSpace(a.resumeFilter.Get()) != "" {
+				message = "没有匹配的会话"
+			}
+			ui.Text(message).Style(smallStyle, s.Padding(16, 0))
 		}, func() {
 			ui.ScrollView().Style(s.MaxHeight(400)).Children(func() {
 				ui.Column().Style(s.Gap(2)).Children(func() {
-					ui.For(a.listItems, func(row dialogRow) string { return row.ID }, func(row dialogRow) {
+					ui.For(a.filteredListItems, func(row dialogRow) string { return row.ID }, func(row dialogRow) {
 						ui.Row().Style(listRowStyle).
 							OnClick(func() {
 								if row.Click != nil {
@@ -71,7 +79,28 @@ func (a *app) listPane() {
 }
 
 // openList shows the generic dialog with rows, each given a unique id.
+func (a *app) filteredListItems() []dialogRow {
+	rows := a.listItems.Get()
+	if a.listTitle.Get() != "继续会话" {
+		return rows
+	}
+	q := strings.ToLower(strings.TrimSpace(a.resumeFilter.Get()))
+	if q == "" {
+		return rows
+	}
+	filtered := make([]dialogRow, 0, len(rows))
+	for _, row := range rows {
+		if strings.Contains(strings.ToLower(row.Label), q) || strings.Contains(strings.ToLower(row.Detail), q) {
+			filtered = append(filtered, row)
+		}
+	}
+	return filtered
+}
+
 func (a *app) openList(title string, rows []dialogRow) {
+	if title == "继续会话" {
+		a.resumeFilter.Set("")
+	}
 	for i := range rows {
 		if rows[i].ID == "" {
 			a.nextListRowID++
