@@ -53,9 +53,15 @@ var (
 		s.Hover(s.Background(sidebarHover)),
 	)
 
-	// branchChipStyle is the branch switcher under the workspace chip,
+	// branchChipStyle is the branch switcher under the project list,
 	// its sibling: same look, showing the checkout's branch.
 	branchChipStyle = workspaceChipStyle
+
+	// projectHeadStyle is the 项目 heading above the open project rows.
+	projectHeadStyle = s.Of(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4),
+		s.Padding(8, 4, 2, 4),
+	)
 
 	sidebarPadStyle = s.Of(s.Padding(8, 12, 6, 12), s.Gap(8))
 
@@ -346,7 +352,7 @@ func (a *app) banners() {
 					ui.Icon(iconWarning).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Danger))
 					ui.Text("harness 服务启动失败").Style(boldStyle, s.FontSize(13), s.Grow(1))
 					ui.PrimaryButton("重启服务").Style(s.FontSize(12)).
-						OnClick(func() { a.restartBackend(a.workspace.Peek()) })
+						OnClick(a.restartActiveProject)
 					ui.Button("打开设置").Style(s.FontSize(12)).OnClick(a.openSettings)
 				})
 				ui.ScrollView().Style(s.Height(96)).Children(func() {
@@ -385,21 +391,26 @@ func (a *app) sidebarPane() {
 			ui.Text("Harness").Style(wordmarkStyle, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 			a.iconButton(iconPanel, "收起侧栏", func() { a.sidebarOpen.Set(false) })
 		})
-		// The workspace and branch sit together as the sidebar's context:
+		// The open projects, the active checkout's branch, and the picker
+		// that adds another project sit together as the sidebar's context:
 		// where the next prompt runs and where its changes land.
 		ui.Column().Style(s.Padding(0, 10, 2, 10), s.Gap(1)).Children(func() {
-			ui.Button("").Label("切换工作区").Style(quietButtonStyle, workspaceChipStyle, s.Width(s.Fill), s.Justify(s.Start)).
-				Tooltip(func() string { return a.workspace.Get() }).
+			ui.Row().Style(projectHeadStyle).Children(func() {
+				ui.Text("项目").Style(historyLabelStyle)
+				a.iconButton(iconPlus, "打开项目…", a.chooseWorkspace)
+			})
+			ui.Show(func() bool { return len(a.projectList.Get()) <= 5 }, func() {
+				a.projectRows()
+			}, func() {
+				ui.ScrollView().Style(s.Height(160)).Children(func() {
+					a.projectRows()
+				})
+			})
+			ui.Button("").Label("打开项目…").Style(quietButtonStyle, workspaceChipStyle, s.Width(s.Fill), s.Justify(s.Start)).
+				Tooltip("打开项目（" + shortcutLabel("O") + "）").
 				OnClick(a.chooseWorkspace).Children(func() {
-				ui.Icon(iconFolder).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
-				ui.Text(func() string {
-					name := workspaceName(a.workspace.Get())
-					if name == "" {
-						return "选择工作区"
-					}
-					return name
-				}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-				ui.Icon(iconChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted))
+				ui.Icon(iconPlus).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+				ui.Text("打开项目…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 			})
 			// The branch chip: where the checkout stands now — and so where
 			// the AI's changes land — with a picker to switch branches. It
@@ -486,6 +497,69 @@ func (a *app) sidebarPane() {
 
 // sessionSelectionBar is the sidebar's footer while multi-select is on:
 // how many sessions are picked, 全选 / 取消全选, and 删除所选.
+// projectRows lists the open projects in the sidebar.
+func (a *app) projectRows() {
+	ui.Column().Style(s.Gap(1)).Children(func() {
+		ui.For(a.projectList, func(p *project) string { return p.key }, func(p *project) {
+			a.projectRow(p)
+		})
+	})
+}
+
+// projectRow is one open project: click to switch, right-click to close.
+// Its badge shows tasks that are waiting for attention or still running,
+// including ones in background projects.
+func (a *app) projectRow(p *project) {
+	active := func() bool { return a.activeProjectKeySig.Get() == p.key }
+	row := ui.Row().Style(rowStyle, s.Width(s.Fill), s.Dynamic(func() s.Attr {
+		if active() {
+			return rowActiveStyle
+		}
+		return s.Of()
+	})).OnClick(func() { a.switchProject(p) }).Children(func() {
+		ui.Box().Style(s.Width(2), s.Height(24), s.Radius(1), s.Dynamic(func() s.Attr {
+			if active() {
+				return s.Background(s.Palette.Accent)
+			}
+			return s.Background(s.Transparent)
+		}))
+		ui.Icon(iconFolder).Style(s.Width(14), s.Height(14), s.Dynamic(func() s.Attr {
+			if active() {
+				return s.TextColor(s.Palette.Accent)
+			}
+			return s.TextColor(s.Palette.TextMuted)
+		}))
+		ui.Text(func() string {
+			dir := p.dirSig.Get()
+			if name := workspaceName(dir); name != "" {
+				return name
+			}
+			return dir
+		}).Style(s.FontSize(12.5), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+			s.Dynamic(func() s.Attr {
+				if active() {
+					return s.FontWeight(s.Medium)
+				}
+				return s.Of()
+			})).TooltipTruncated()
+		ui.Show(func() bool { return p.waitingSig.Get() > 0 }, func() {
+			ui.Text(func() string { return fmt.Sprintf("%d 待处理", p.waitingSig.Get()) }).
+				Style(tinyStyle, s.TextColor(s.Palette.Accent), s.SingleLine(true))
+		}, func() {
+			ui.Show(func() bool { return p.runningSig.Get() > 0 }, func() {
+				ui.Text(func() string { return fmt.Sprintf("%d 运行中", p.runningSig.Get()) }).
+					Style(tinyStyle, s.SingleLine(true))
+			})
+		})
+		ui.Show(func() bool { return p.phaseSig.Get() == "error" }, func() {
+			ui.Icon(iconWarning).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Danger))
+		})
+	})
+	row.ContextMenu(func(m *ui.Menu) {
+		m.Item("关闭项目").Danger().OnClick(func() { a.closeProject(p) })
+	})
+}
+
 func (a *app) sessionSelectionBar() {
 	selected := func() int {
 		return len(pickedSessions(a.sessionPicked.Get(), a.sessions.Get(), a.tasks.Get()))
@@ -529,6 +603,8 @@ func (a *app) sidebarFooter() {
 				return s.Palette.Success
 			case "starting":
 				return s.Palette.Warning
+			case "empty":
+				return s.Palette.TextMuted
 			}
 			return s.Palette.Danger
 		}))
@@ -538,6 +614,8 @@ func (a *app) sidebarFooter() {
 				return "服务已连接"
 			case "starting":
 				return "正在启动服务…"
+			case "empty":
+				return "没有打开的项目"
 			}
 			return "服务未连接"
 		}).Style(smallStyle, s.Grow(1), s.SingleLine(true))
@@ -740,7 +818,7 @@ func (a *app) mainPane() {
 				})
 			})
 		})
-		a.composer()
+		ui.Show(func() bool { return a.activeProjectKeySig.Get() != "" || a.workspace.Get() != "" }, a.composer)
 		ui.Show(a.isWelcome, func() {
 			ui.Show(func() bool { return a.phase.Get() == "ready" && a.configErr.Get() == "" }, a.suggestions)
 			ui.Box().Style(s.Grow(3), s.MinHeight(0))
@@ -850,12 +928,17 @@ func (a *app) emptyState() {
 			})
 			ui.Text("今天想一起做什么？").Style(s.FontSize(32), s.FontWeight(s.Semibold),
 				s.TextAlign(s.Center), s.LetterSpacing(-0.4), s.MarginTop(22))
-			ui.Text(func() string {
-				return "你的编程代理 · " + orDefault(workspaceName(a.workspace.Get()), "当前工作区")
-			}).Style(mutedStyle, s.FontSize(14), s.SingleLine(true), s.MaxWidth(440), s.MarginTop(6)).TooltipTruncated()
-			ui.Show(func() bool { return a.configErr.Get() != "" }, func() {
-				ui.Text("配置模型后即可开始。").Style(smallStyle, s.MarginTop(12))
-				ui.PrimaryButton("打开设置").Style(s.MarginTop(8)).OnClick(a.openSettings)
+			ui.Show(func() bool { return a.activeProjectKeySig.Get() == "" && a.workspace.Get() == "" }, func() {
+				ui.Text("打开一个项目以开始").Style(mutedStyle, s.FontSize(14), s.MarginTop(6))
+				ui.PrimaryButton("打开项目…").Style(s.MarginTop(12)).OnClick(a.chooseWorkspace)
+			}, func() {
+				ui.Text(func() string {
+					return "你的编程代理 · " + orDefault(workspaceName(a.workspace.Get()), "当前工作区")
+				}).Style(mutedStyle, s.FontSize(14), s.SingleLine(true), s.MaxWidth(440), s.MarginTop(6)).TooltipTruncated()
+				ui.Show(func() bool { return a.configErr.Get() != "" }, func() {
+					ui.Text("配置模型后即可开始。").Style(smallStyle, s.MarginTop(12))
+					ui.PrimaryButton("打开设置").Style(s.MarginTop(8)).OnClick(a.openSettings)
+				})
 			})
 		})
 	})

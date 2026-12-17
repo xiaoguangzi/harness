@@ -35,7 +35,7 @@ func (a *app) chooseWorkspace() {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:      a.win,
-			Title:       "选择工作区",
+			Title:       "选择项目",
 			ButtonLabel: "打开",
 			Directory:   true,
 		})
@@ -48,11 +48,7 @@ func (a *app) chooseWorkspace() {
 		}
 		dir := paths[0]
 		a.post(func() {
-			if a.phase.Peek() == "starting" {
-				return
-			}
-			a.workspace.Set(dir)
-			a.restartBackend(dir)
+			a.openProjectDir(dir)
 		})
 	}()
 }
@@ -85,10 +81,16 @@ func (a *app) menu() *mygo.Menu {
 					Click:       func(*mygo.MenuItem, *mygo.Window) { a.post(a.focusSearch) },
 				},
 				{
-					Label:       "打开工作区…",
+					Label:       "打开项目…",
 					Accelerator: "CmdOrCtrl+O",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.chooseWorkspace()
+					},
+				},
+				{
+					Label: "关闭当前项目",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.post(func() { a.closeProject(a.activeProject()) })
 					},
 				},
 				{
@@ -144,12 +146,15 @@ func main() {
 		a.loadDesktopPreferences()
 	}
 	mygo.App.OnNotificationClick(func(id string) {
-		taskID, ok := parseNotificationTaskID(id)
+		projectKey, taskID, ok := parseNotificationID(id)
 		if !ok {
 			return
 		}
-		a.pendingNotificationTask.Store(taskID)
-		a.clearTaskNotifications(taskID)
+		if projectKey == "" {
+			projectKey = a.activeProjectKey()
+		}
+		a.setPendingNotification(projectKey, taskID)
+		a.clearTaskNotificationsIn(projectKey, taskID)
 		a.post(func() {
 			if a.win != nil {
 				a.win.Show()
@@ -176,7 +181,7 @@ func main() {
 				a.win.Show()
 				a.win.Focus()
 			}
-			if id := a.pendingNotificationTask.Load(); id != 0 {
+			if _, id, _ := a.pendingNotification(); id != 0 {
 				a.openNotificationTask(id)
 			}
 		})
@@ -280,12 +285,12 @@ func main() {
 			mygo.ClearNotifications()
 			a.notificationMu.Lock()
 			selectedID := a.selected.Peek()
-			selected := a.notificationWatchers[selectedID]
+			selected := a.notificationWatchers[taskKey{project: a.activeProjectKey(), task: selectedID}]
 			a.notificationMu.Unlock()
 			if selected != nil {
 				a.clearTaskNotifications(selectedID, "permission", "question")
 			}
-			if id := a.pendingNotificationTask.Load(); id != 0 {
+			if _, id, _ := a.pendingNotification(); id != 0 {
 				a.openNotificationTask(id)
 			}
 		})

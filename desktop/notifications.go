@@ -14,7 +14,15 @@ import (
 	"github.com/egoist/mygo"
 )
 
+// taskKey identifies a task within one project (or the default connection
+// used by tests, whose project key is empty).
+type taskKey struct {
+	project string
+	task    int64
+}
+
 type notificationNotice struct {
+	Project  string
 	TaskID   int64
 	EventSeq int64
 	Kind     string
@@ -23,6 +31,8 @@ type notificationNotice struct {
 }
 
 type notificationWatcher struct {
+	key         taskKey
+	project     *project
 	cancel      context.CancelFunc
 	task        TaskSummary
 	lastSeq     int64
@@ -39,22 +49,46 @@ type notificationDelivery struct {
 	ctx    context.Context
 }
 
+// syncProjectNotificationWatchers keeps one project's watchers in step with
+// its task list. Other projects' watchers are left alone.
+func (a *app) syncProjectNotificationWatchers(p *project, tasks []TaskSummary) {
+	key := ""
+	selected := a.selected.Peek()
+	if p != nil {
+		key = p.key
+		if a.activeProject() != p {
+			selected = p.state.selected
+		}
+	}
+	a.syncNotificationWatchersScope(p, key, tasks, selected)
+}
+
+// syncNotificationWatchers is the default-connection form used by tests and
+// the active project when called without a project handle.
 func (a *app) syncNotificationWatchers(tasks []TaskSummary) {
+	a.syncNotificationWatchersScope(nil, "", tasks, a.selected.Peek())
+}
+
+func (a *app) syncNotificationWatchersScope(p *project, projectKey string, tasks []TaskSummary, selectedID int64) {
 	present, exists, needsCatchUp := map[int64]bool{}, map[int64]bool{}, map[int64]bool{}
 	summaries := make(map[int64]TaskSummary, len(tasks))
 	for _, task := range tasks {
 		exists[task.ID] = true
 		summaries[task.ID] = task
-		if taskActive(task) || task.ID == a.selected.Peek() {
+		if taskActive(task) || task.ID == selectedID {
 			present[task.ID] = true
 		}
 	}
 	var removed []int64
 	a.notificationMu.Lock()
-	for id, watcher := range a.notificationWatchers {
+	for key, watcher := range a.notificationWatchers {
+		if key.project != projectKey {
+			continue
+		}
+		id := key.task
 		if !exists[id] {
 			watcher.cancel()
-			delete(a.notificationWatchers, id)
+			delete(a.notificationWatchers, key)
 			removed = append(removed, id)
 			continue
 		}
@@ -73,7 +107,7 @@ func (a *app) syncNotificationWatchers(tasks []TaskSummary) {
 			} else {
 				// Finished tasks keep their notification in the system and in the
 				// pending map. Their watcher can be recreated if selected again.
-				delete(a.notificationWatchers, id)
+				delete(a.notificationWatchers, key)
 			}
 			continue
 		}
@@ -85,20 +119,20 @@ func (a *app) syncNotificationWatchers(tasks []TaskSummary) {
 	}
 	a.notificationMu.Unlock()
 	for _, id := range removed {
-		a.clearTaskNotifications(id)
+		a.clearTaskNotificationsIn(projectKey, id)
 	}
 	for id := range needsCatchUp {
 		if summary, ok := summaries[id]; ok {
-			a.watchTaskNotifications(summary)
+			a.watchTaskNotificationsForKey(p, projectKey, summary)
 		}
 	}
 	for _, task := range tasks {
-		if !taskActive(task) && task.ID != a.selected.Peek() && !needsCatchUp[task.ID] {
+		if !taskActive(task) && task.ID != selectedID && !needsCatchUp[task.ID] {
 			continue
 		}
-		a.watchTaskNotifications(task)
+		a.watchTaskNotificationsForKey(p, projectKey, task)
 		a.notificationMu.Lock()
-		if watcher := a.notificationWatchers[task.ID]; watcher != nil {
+		if watcher := a.notificationWatchers[taskKey{project: projectKey, task: task.ID}]; watcher != nil {
 			watcher.task.Title = task.Title
 			watcher.task.Status = task.Status
 			watcher.task.Active = task.Active
@@ -109,11 +143,16 @@ func (a *app) syncNotificationWatchers(tasks []TaskSummary) {
 }
 
 func (a *app) watchTaskNotifications(task TaskSummary) {
+	a.watchTaskNotificationsForKey(nil, "", task)
+}
+
+func (a *app) watchTaskNotificationsForKey(p *project, projectKey string, task TaskSummary) {
 	if task.ID == 0 {
 		return
 	}
+	key := taskKey{project: projectKey, task: task.ID}
 	a.notificationMu.Lock()
-	if watcher := a.notificationWatchers[task.ID]; watcher != nil {
+	if watcher := a.notificationWatchers[key]; watcher != nil {
 		if watcher.stopped && (task.EventSeq > watcher.lastSeq || taskActive(task)) {
 			// Keep the next unread sequence from the previous stream. A summary
 			// poll can see a completed task before its final SSE event is read.
@@ -146,7 +185,7 @@ func (a *app) watchTaskNotifications(task TaskSummary) {
 			ctx, cancel := context.WithCancel(context.Background())
 			watcher.cancel = cancel
 			a.notificationMu.Unlock()
-			a.syncTaskNotificationState(currentTask)
+			a.syncTaskNotificationStateFor(key, currentTask)
 			go a.notificationStream(ctx, task, watcher, streamID)
 			return
 		}
@@ -163,7 +202,7 @@ func (a *app) watchTaskNotifications(task TaskSummary) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	watcher := &notificationWatcher{cancel: cancel, task: task, lastSeq: task.EventSeq, streamID: 1, permissions: map[int64]bool{}, questions: map[int64]bool{}}
+	watcher := &notificationWatcher{key: key, project: p, cancel: cancel, task: task, lastSeq: task.EventSeq, streamID: 1, permissions: map[int64]bool{}, questions: map[int64]bool{}}
 	for _, id := range task.PendingPermissionIDs {
 		watcher.permissions[id] = true
 	}
@@ -184,24 +223,51 @@ func (a *app) watchTaskNotifications(task TaskSummary) {
 	watcher.task.PendingQuestions = len(watcher.questions)
 	currentTask := watcher.task
 	streamID := watcher.streamID
-	a.notificationWatchers[task.ID] = watcher
+	a.notificationWatchers[key] = watcher
 	a.notificationMu.Unlock()
-	a.syncTaskNotificationState(currentTask)
+	a.syncTaskNotificationStateFor(key, currentTask)
 	go a.notificationStream(ctx, task, watcher, streamID)
 }
 
 func (a *app) stopNotificationWatchers() {
 	a.notificationMu.Lock()
-	for id, watcher := range a.notificationWatchers {
+	for key, watcher := range a.notificationWatchers {
 		watcher.cancel()
-		delete(a.notificationWatchers, id)
+		delete(a.notificationWatchers, key)
 	}
 	a.notificationMu.Unlock()
 }
 
-func (a *app) updatePendingInput(taskID int64, kind string, id int64, add bool, streamIDs ...uint64) {
+// stopProjectWatchers stops only one project's watchers.
+func (a *app) stopProjectWatchers(p *project) {
+	if p == nil {
+		return
+	}
 	a.notificationMu.Lock()
-	watcher := a.notificationWatchers[taskID]
+	for key, watcher := range a.notificationWatchers {
+		if key.project == p.key {
+			watcher.cancel()
+			delete(a.notificationWatchers, key)
+		}
+	}
+	a.notificationMu.Unlock()
+}
+
+// notificationClient resolves the server connection a watcher follows.
+func (a *app) notificationClient(watcher *notificationWatcher) *client {
+	if watcher != nil && watcher.project != nil {
+		return watcher.project.client()
+	}
+	return a.client()
+}
+
+func (a *app) updatePendingInput(taskID int64, kind string, id int64, add bool, streamIDs ...uint64) {
+	a.updatePendingInputFor(taskKey{task: taskID}, kind, id, add, streamIDs...)
+}
+
+func (a *app) updatePendingInputFor(key taskKey, kind string, id int64, add bool, streamIDs ...uint64) {
+	a.notificationMu.Lock()
+	watcher := a.notificationWatchers[key]
 	if watcher == nil || len(streamIDs) > 0 && watcher.streamID != streamIDs[0] {
 		a.notificationMu.Unlock()
 		return
@@ -225,48 +291,61 @@ func (a *app) updatePendingInput(taskID int64, kind string, id int64, add bool, 
 		return
 	}
 	if (kind == "permission" && task.PendingPermissions > 0) || (kind == "question" && task.PendingQuestions > 0) {
-		a.syncTaskNotificationKind(task, kind)
+		a.syncTaskNotificationKindFor(key, task, kind)
 	} else {
-		a.clearTaskNotifications(taskID, kind)
+		a.clearTaskNotificationsIn(key.project, key.task, kind)
 	}
 }
 
 func (a *app) syncTaskNotificationState(task TaskSummary) {
+	a.syncTaskNotificationStateFor(taskKey{task: task.ID}, task)
+}
+
+func (a *app) syncTaskNotificationStateFor(key taskKey, task TaskSummary) {
 	if task.PendingPermissions > 0 {
-		a.syncTaskNotificationKind(task, "permission")
+		a.syncTaskNotificationKindFor(key, task, "permission")
 	} else {
-		a.clearTaskNotifications(task.ID, "permission")
+		a.clearTaskNotificationsIn(key.project, task.ID, "permission")
 	}
 	if task.PendingQuestions > 0 {
-		a.syncTaskNotificationKind(task, "question")
+		a.syncTaskNotificationKindFor(key, task, "question")
 	} else {
-		a.clearTaskNotifications(task.ID, "question")
+		a.clearTaskNotificationsIn(key.project, task.ID, "question")
 	}
 }
 
 // notifyPendingRequests revisits requests that were already waiting while the
 // user was looking at the app. A later app switch or conversation change can
-// now notify them without waiting for another server event.
+// now notify them without waiting for another server event. Requests in
+// background projects keep notifying too.
 func (a *app) notifyPendingRequests() {
+	type pendingTask struct {
+		key  taskKey
+		task TaskSummary
+	}
 	a.notificationMu.Lock()
-	var pending []TaskSummary
-	for _, watcher := range a.notificationWatchers {
+	var pending []pendingTask
+	for key, watcher := range a.notificationWatchers {
 		if watcher.task.PendingPermissions > 0 || watcher.task.PendingQuestions > 0 {
-			pending = append(pending, watcher.task)
+			pending = append(pending, pendingTask{key: key, task: watcher.task})
 		}
 	}
 	a.notificationMu.Unlock()
-	for _, task := range pending {
-		a.syncTaskNotificationState(task)
+	for _, pending := range pending {
+		a.syncTaskNotificationStateFor(pending.key, pending.task)
 	}
 }
 
 func (a *app) syncTaskNotificationKind(task TaskSummary, kind string) {
-	if a.notificationSuppressed(task.ID) {
+	a.syncTaskNotificationKindFor(taskKey{task: task.ID}, task, kind)
+}
+
+func (a *app) syncTaskNotificationKindFor(key taskKey, task TaskSummary, kind string) {
+	if a.notificationSuppressedFor(key.project, task.ID) {
 		return
 	}
 	a.notificationMu.Lock()
-	watcher := a.notificationWatchers[task.ID]
+	watcher := a.notificationWatchers[key]
 	if watcher == nil {
 		a.notificationMu.Unlock()
 		return
@@ -280,17 +359,17 @@ func (a *app) syncTaskNotificationKind(task TaskSummary, kind string) {
 		task.Title = "未命名任务"
 	}
 	if kind == "permission" && task.PendingPermissions > 0 {
-		a.deliverNotification(notificationNotice{TaskID: task.ID, EventSeq: -1, Kind: kind, Title: "需要你批准操作", Body: fmt.Sprintf("%s · %d 项操作正在等待批准", task.Title, permissionCount)})
+		a.deliverNotification(notificationNotice{Project: key.project, TaskID: task.ID, EventSeq: -1, Kind: kind, Title: "需要你批准操作", Body: fmt.Sprintf("%s · %d 项操作正在等待批准", task.Title, permissionCount)})
 	}
 	if kind == "question" && task.PendingQuestions > 0 {
-		a.deliverNotification(notificationNotice{TaskID: task.ID, EventSeq: -1, Kind: kind, Title: "模型在等你的回答", Body: fmt.Sprintf("%s · %d 个问题等待回答", task.Title, questionCount)})
+		a.deliverNotification(notificationNotice{Project: key.project, TaskID: task.ID, EventSeq: -1, Kind: kind, Title: "模型在等你的回答", Body: fmt.Sprintf("%s · %d 个问题等待回答", task.Title, questionCount)})
 	}
 }
 
 func (a *app) notificationStream(ctx context.Context, task TaskSummary, watcher *notificationWatcher, streamID uint64) {
 	defer func() {
 		a.notificationMu.Lock()
-		if current := a.notificationWatchers[task.ID]; current == watcher && current.streamID == streamID {
+		if current := a.notificationWatchers[watcher.key]; current == watcher && current.streamID == streamID {
 			watcher.stopped = true
 		}
 		a.notificationMu.Unlock()
@@ -299,7 +378,7 @@ func (a *app) notificationStream(ctx context.Context, task TaskSummary, watcher 
 	after := watcher.lastSeq - 1
 	a.notificationMu.Unlock()
 	for ctx.Err() == nil {
-		cl := a.client()
+		cl := a.notificationClient(watcher)
 		if cl == nil {
 			return
 		}
@@ -310,7 +389,7 @@ func (a *app) notificationStream(ctx context.Context, task TaskSummary, watcher 
 			}
 			after = seq
 			a.notificationMu.Lock()
-			if current := a.notificationWatchers[task.ID]; current == watcher && current.streamID == streamID {
+			if current := a.notificationWatchers[watcher.key]; current == watcher && current.streamID == streamID {
 				current.lastSeq = max(current.lastSeq, seq+1)
 			} else {
 				a.notificationMu.Unlock()
@@ -324,17 +403,17 @@ func (a *app) notificationStream(ctx context.Context, task TaskSummary, watcher 
 			typ := asString(event["type"])
 			switch typ {
 			case "permission":
-				a.updatePendingInput(task.ID, "permission", asInt64(event["id"]), true, streamID)
+				a.updatePendingInputFor(watcher.key, "permission", asInt64(event["id"]), true, streamID)
 			case "user_question":
-				a.updatePendingInput(task.ID, "question", asInt64(event["id"]), true, streamID)
+				a.updatePendingInputFor(watcher.key, "question", asInt64(event["id"]), true, streamID)
 			case "permission_answered":
-				a.updatePendingInput(task.ID, "permission", asInt64(event["id"]), false, streamID)
+				a.updatePendingInputFor(watcher.key, "permission", asInt64(event["id"]), false, streamID)
 			case "user_question_answered":
-				a.updatePendingInput(task.ID, "question", asInt64(event["id"]), false, streamID)
+				a.updatePendingInputFor(watcher.key, "question", asInt64(event["id"]), false, streamID)
 			}
 			currentTask := task
 			a.notificationMu.Lock()
-			if current := a.notificationWatchers[task.ID]; current == watcher && current.streamID == streamID {
+			if current := a.notificationWatchers[watcher.key]; current == watcher && current.streamID == streamID {
 				currentTask = watcher.task
 			} else {
 				a.notificationMu.Unlock()
@@ -345,12 +424,13 @@ func (a *app) notificationStream(ctx context.Context, task TaskSummary, watcher 
 				currentTask.Title = task.Title
 			}
 			if notice, ok := notificationForEvent(currentTask, seq, event); ok {
+				notice.Project = watcher.key.project
 				a.deliverNotificationFromStream(notice, watcher, streamID)
 			}
 			switch typ {
 			case "done", "error", "cancelled":
 				a.notificationMu.Lock()
-				if current := a.notificationWatchers[task.ID]; current != watcher || current.streamID != streamID {
+				if current := a.notificationWatchers[watcher.key]; current != watcher || current.streamID != streamID {
 					a.notificationMu.Unlock()
 					return
 				}
@@ -377,18 +457,27 @@ func (a *app) notificationSuppressed(taskID int64) bool {
 	return a.win.IsVisible() && a.win.IsFocused() && !a.win.IsMinimized()
 }
 
+// notificationSuppressedFor applies the focused-window suppression only to
+// the active project; tasks in background projects always notify.
+func (a *app) notificationSuppressedFor(projectKey string, taskID int64) bool {
+	if projectKey != a.activeProjectKey() {
+		return false
+	}
+	return a.notificationSuppressed(taskID)
+}
+
 func (a *app) deliverNotification(notice notificationNotice) {
 	a.deliverNotificationFromStream(notice, nil, 0)
 }
 
 func (a *app) deliverNotificationFromStream(notice notificationNotice, watcher *notificationWatcher, streamID uint64) {
-	if !a.notificationsEnabled.Load() || a.notificationSuppressed(notice.TaskID) {
+	if !a.notificationsEnabled.Load() || a.notificationSuppressedFor(notice.Project, notice.TaskID) {
 		return
 	}
 	id := notificationID(notice)
 	a.notificationMu.Lock()
 	if watcher != nil {
-		if current := a.notificationWatchers[notice.TaskID]; current != watcher || current.streamID != streamID {
+		if current := a.notificationWatchers[watcher.key]; current != watcher || current.streamID != streamID {
 			a.notificationMu.Unlock()
 			return
 		}
@@ -419,6 +508,10 @@ func (a *app) notifyAttention(notice notificationNotice) {
 }
 
 func (a *app) clearTaskNotifications(taskID int64, kinds ...string) {
+	a.clearTaskNotificationsIn(a.activeProjectKey(), taskID, kinds...)
+}
+
+func (a *app) clearTaskNotificationsIn(projectKey string, taskID int64, kinds ...string) {
 	wanted := map[string]bool{}
 	for _, kind := range kinds {
 		wanted[kind] = true
@@ -426,7 +519,7 @@ func (a *app) clearTaskNotifications(taskID int64, kinds ...string) {
 	a.notificationMu.Lock()
 	var closed []notificationNotice
 	for id, notice := range a.pendingNotices {
-		if notice.TaskID == taskID && (len(wanted) == 0 || wanted[notice.Kind]) {
+		if notice.TaskID == taskID && notice.Project == projectKey && (len(wanted) == 0 || wanted[notice.Kind]) {
 			delete(a.pendingNotices, id)
 			closed = append(closed, notice)
 		}
@@ -452,12 +545,38 @@ func (a *app) clearTaskNotifications(taskID int64, kinds ...string) {
 			stableKinds = []string{"permission", "question"}
 		}
 		for _, kind := range stableKinds {
-			notice := notificationNotice{TaskID: taskID, EventSeq: -1, Kind: kind}
+			notice := notificationNotice{Project: projectKey, TaskID: taskID, EventSeq: -1, Kind: kind}
 			id := notificationID(notice)
 			if !closedIDs[id] {
 				a.notificationCloseSink(notice)
 				closedIDs[id] = true
 			}
+		}
+	}
+}
+
+// clearProjectNotifications dismisses every notification that belongs to
+// one project, used when it is closed or restarted.
+func (a *app) clearProjectNotifications(p *project) {
+	if p == nil {
+		return
+	}
+	a.notificationMu.Lock()
+	var closed []notificationNotice
+	for id, notice := range a.pendingNotices {
+		if notice.Project == p.key {
+			delete(a.pendingNotices, id)
+			closed = append(closed, notice)
+		}
+	}
+	count := len(a.pendingNotices)
+	a.notificationMu.Unlock()
+	if a.notificationBadgeSink != nil {
+		a.notificationBadgeSink(count)
+	}
+	if a.notificationCloseSink != nil {
+		for _, notice := range closed {
+			a.notificationCloseSink(notice)
 		}
 	}
 }
@@ -504,29 +623,52 @@ func notificationForEvent(task TaskSummary, seq int64, event map[string]any) (no
 }
 
 func notificationID(notice notificationNotice) string {
-	if notice.Kind == "permission" || notice.Kind == "question" || notice.EventSeq < 0 {
-		return fmt.Sprintf("harness-task-%d-event-pending-%s", notice.TaskID, notice.Kind)
+	prefix := fmt.Sprintf("harness-task-%d", notice.TaskID)
+	if notice.Project != "" {
+		prefix = fmt.Sprintf("harness-project-%s-task-%d", notice.Project, notice.TaskID)
 	}
-	return fmt.Sprintf("harness-task-%d-event-%d", notice.TaskID, notice.EventSeq)
+	if notice.Kind == "permission" || notice.Kind == "question" || notice.EventSeq < 0 {
+		return prefix + "-event-pending-" + notice.Kind
+	}
+	return fmt.Sprintf("%s-event-%d", prefix, notice.EventSeq)
+}
+
+// parseNotificationID splits a notification ID into the project key (empty
+// for legacy unscoped IDs) and the task ID.
+func parseNotificationID(id string) (string, int64, bool) {
+	projectKey := ""
+	rest := ""
+	if strings.HasPrefix(id, "harness-project-") {
+		key, after, ok := strings.Cut(strings.TrimPrefix(id, "harness-project-"), "-task-")
+		if !ok || key == "" || after == "" {
+			return "", 0, false
+		}
+		projectKey = key
+		rest = after
+	} else if strings.HasPrefix(id, "harness-task-") {
+		rest = strings.TrimPrefix(id, "harness-task-")
+	} else {
+		return "", 0, false
+	}
+	task, event, ok := strings.Cut(rest, "-event-")
+	if !ok || event == "" {
+		return "", 0, false
+	}
+	taskID, err := strconv.ParseInt(task, 10, 64)
+	return projectKey, taskID, err == nil && taskID > 0
 }
 
 func parseNotificationTaskID(id string) (int64, bool) {
-	const prefix = "harness-task-"
-	if !strings.HasPrefix(id, prefix) {
-		return 0, false
-	}
-	task, event, ok := strings.Cut(strings.TrimPrefix(id, prefix), "-event-")
-	if !ok || event == "" {
-		return 0, false
-	}
-	taskID, err := strconv.ParseInt(task, 10, 64)
-	return taskID, err == nil && taskID > 0
+	_, taskID, ok := parseNotificationID(id)
+	return taskID, ok
 }
 
 // desktopPreferences is the desktop app's own local settings, kept apart
 // from the harness server's settings.json.
 type desktopPreferences struct {
-	NotificationsEnabled *bool `json:"notifications_enabled,omitempty"`
+	NotificationsEnabled *bool    `json:"notifications_enabled,omitempty"`
+	Projects             []string `json:"projects,omitempty"`
+	ActiveProject        string   `json:"active_project,omitempty"`
 }
 
 // loadDesktopPreferences reads the local preference file. A missing or
@@ -546,6 +688,8 @@ func (a *app) loadDesktopPreferences() {
 	enabled := pref.NotificationsEnabled == nil || *pref.NotificationsEnabled
 	a.notificationEnabled.Set(enabled)
 	a.notificationsEnabled.Store(enabled)
+	a.savedProjects = append([]string(nil), pref.Projects...)
+	a.savedActiveProject = pref.ActiveProject
 }
 
 func (a *app) saveDesktopPreferences() error {
@@ -553,7 +697,23 @@ func (a *app) saveDesktopPreferences() error {
 		return nil
 	}
 	enabled := a.notificationsEnabled.Load()
-	data, err := json.MarshalIndent(desktopPreferences{NotificationsEnabled: &enabled}, "", "  ")
+	projects := a.allProjects()
+	dirs := make([]string, 0, len(projects))
+	for _, p := range projects {
+		if dir := p.dirValue(); dir != "" {
+			dirs = append(dirs, dir)
+		}
+	}
+	active := ""
+	if p := a.activeProject(); p != nil {
+		active = p.dirValue()
+	}
+	pref := desktopPreferences{
+		NotificationsEnabled: &enabled,
+		Projects:             dirs,
+		ActiveProject:        active,
+	}
+	data, err := json.MarshalIndent(pref, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -561,6 +721,17 @@ func (a *app) saveDesktopPreferences() error {
 		return err
 	}
 	return os.WriteFile(a.desktopPrefPath, append(data, '\n'), 0o644)
+}
+
+// persistPreferences writes the open project list and active project,
+// ignoring errors when the app has no preference path yet.
+func (a *app) persistPreferences() {
+	if a.desktopPrefPath == "" {
+		return
+	}
+	if err := a.saveDesktopPreferences(); err != nil {
+		a.toast("无法保存偏好设置：" + err.Error())
+	}
 }
 
 // setNotificationsEnabled turns desktop notifications on or off, clears

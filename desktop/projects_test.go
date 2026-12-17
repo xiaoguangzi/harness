@@ -1,0 +1,568 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// readyTestProject creates a project whose server connection is ready but
+// points at a server that answers 404, so switching exercises the project
+// state code without starting a harness process.
+func readyTestProject(t *testing.T, a *app, dir string) *project {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	p := a.newProject(dir)
+	p.mu.Lock()
+	p.phase = "ready"
+	p.cl = newClient(srv.URL, "")
+	p.mu.Unlock()
+	return p
+}
+
+func TestSwitchProjectSavesAndRestoresIndependentState(t *testing.T) {
+	a := testApp()
+	a.desktopPrefPath = filepath.Join(t.TempDir(), "preferences.json")
+	root := t.TempDir()
+	d1 := filepath.Join(root, "alpha")
+	d2 := filepath.Join(root, "beta")
+	p1 := readyTestProject(t, a, d1)
+	p2 := readyTestProject(t, a, d2)
+	a.setProjects([]*project{p1, p2})
+	a.setActiveProject(p1)
+	a.activeProjectKeySig.Set(p1.key)
+	a.restoreProjectState(p1)
+	a.phase.Set("ready")
+
+	// Project one is active, with a draft and a draft for another task.
+	a.workspace.Set(d1)
+	a.tasks.Set([]TaskSummary{{ID: 1, Title: "alpha task", Status: "running"}})
+	a.sessions.Set([]SessionSummary{{ID: "s-alpha", Title: "alpha history"}})
+	a.query.Set("alpha")
+	a.modelChoice.Set("m-alpha")
+	a.effortChoice.Set("high")
+	a.git.Set(gitState{Branch: "main"})
+	a.draft.Set("alpha draft")
+	a.drafts[77] = conversationDraft{text: "other alpha draft"}
+
+	// Project two has its own saved state.
+	p2.state = projectState{
+		tasks:        []TaskSummary{{ID: 2, Title: "beta task", Status: "idle"}},
+		sessions:     []SessionSummary{{ID: "s-beta", Title: "beta history"}},
+		selected:     0,
+		status:       statusInfo{},
+		query:        "beta",
+		modelChoice:  "m-beta",
+		effortChoice: "low",
+		git:          gitState{Branch: "dev"},
+		drafts:       map[int64]conversationDraft{0: {text: "beta draft"}},
+	}
+
+	if !a.switchProject(p2) {
+		t.Fatal("switch to beta refused")
+	}
+	if got := a.activeProject(); got != p2 {
+		t.Fatalf("active project %v, want beta", got)
+	}
+	if got := a.activeProjectKeySig.Peek(); got != p2.key {
+		t.Fatalf("active key %q, want %q", got, p2.key)
+	}
+	if got := a.workspace.Peek(); got != d2 {
+		t.Fatalf("workspace %q, want %q", got, d2)
+	}
+	if got := a.draft.Peek(); got != "beta draft" {
+		t.Fatalf("beta draft %q", got)
+	}
+	if got := a.query.Peek(); got != "beta" {
+		t.Fatalf("beta query %q", got)
+	}
+	if got := a.modelChoice.Peek(); got != "m-beta" {
+		t.Fatalf("beta model %q", got)
+	}
+	if got := a.tasks.Peek(); len(got) != 1 || got[0].Title != "beta task" {
+		t.Fatalf("beta tasks %#v", got)
+	}
+	if got := a.git.Peek().Branch; got != "dev" {
+		t.Fatalf("beta branch %q", got)
+	}
+
+	// Editing beta's draft, then switching back, keeps both projects apart.
+	a.draft.Set("beta draft edited")
+	if !a.switchProject(p1) {
+		t.Fatal("switch back to alpha refused")
+	}
+	if got := a.workspace.Peek(); got != d1 {
+		t.Fatalf("workspace %q, want %q", got, d1)
+	}
+	if got := a.draft.Peek(); got != "alpha draft" {
+		t.Fatalf("alpha draft %q", got)
+	}
+	if got := a.query.Peek(); got != "alpha" {
+		t.Fatalf("alpha query %q", got)
+	}
+	if got := a.modelChoice.Peek(); got != "m-alpha" {
+		t.Fatalf("alpha model %q", got)
+	}
+	if got := a.tasks.Peek(); len(got) != 1 || got[0].Title != "alpha task" {
+		t.Fatalf("alpha tasks %#v", got)
+	}
+	if got := a.git.Peek().Branch; got != "main" {
+		t.Fatalf("alpha branch %q", got)
+	}
+	if got := a.drafts[77].text; got != "other alpha draft" {
+		t.Fatalf("alpha other draft %q", got)
+	}
+	if got := p2.state.drafts[0].text; got != "beta draft edited" {
+		t.Fatalf("beta saved draft %q", got)
+	}
+
+	// The open projects and active one are remembered locally.
+	data, err := os.ReadFile(a.desktopPrefPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pref desktopPreferences
+	if err := json.Unmarshal(data, &pref); err != nil {
+		t.Fatal(err)
+	}
+	if len(pref.Projects) != 2 || pref.Projects[0] != d1 || pref.Projects[1] != d2 {
+		t.Fatalf("saved projects %v, want [%s %s]", pref.Projects, d1, d2)
+	}
+	if pref.ActiveProject != d1 {
+		t.Fatalf("saved active project %q, want %q", pref.ActiveProject, d1)
+	}
+}
+
+func TestSwitchProjectRefusedWhileSending(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	p1 := readyTestProject(t, a, filepath.Join(root, "one"))
+	p2 := readyTestProject(t, a, filepath.Join(root, "two"))
+	a.setProjects([]*project{p1, p2})
+	a.setActiveProject(p1)
+	a.activeProjectKeySig.Set(p1.key)
+	a.restoreProjectState(p1)
+	a.busy.Set(true)
+	if a.switchProject(p2) {
+		t.Fatal("switched projects while a message was being sent")
+	}
+	if a.activeProject() != p1 {
+		t.Fatal("active project changed while sending")
+	}
+	a.busy.Set(false)
+	if !a.switchProject(p2) {
+		t.Fatal("switch refused after sending finished")
+	}
+}
+
+func TestCloseProjectMovesToNeighbourAndClearsLastProject(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	d1, d2, d3 := filepath.Join(root, "one"), filepath.Join(root, "two"), filepath.Join(root, "three")
+	p1 := readyTestProject(t, a, d1)
+	p2 := readyTestProject(t, a, d2)
+	p3 := readyTestProject(t, a, d3)
+	a.setProjects([]*project{p1, p2, p3})
+	a.setActiveProject(p1)
+	a.activeProjectKeySig.Set(p1.key)
+	a.restoreProjectState(p1)
+	a.phase.Set("ready")
+
+	a.closeProject(p2)
+	if got := len(a.allProjects()); got != 2 {
+		t.Fatalf("projects after closing background project %d, want 2", got)
+	}
+	if a.findProject(p2.key) != nil {
+		t.Fatal("closed project is still listed")
+	}
+
+	a.closeProject(p1)
+	if got := a.activeProject(); got != p3 {
+		t.Fatalf("active project %v after closing active one, want the neighbour", got)
+	}
+	if got := a.activeProjectKeySig.Peek(); got != p3.key {
+		t.Fatalf("active key %q, want %q", got, p3.key)
+	}
+	if got := a.workspace.Peek(); got != d3 {
+		t.Fatalf("workspace %q, want %q", got, d3)
+	}
+
+	a.closeProject(p3)
+	if got := a.activeProject(); got != nil {
+		t.Fatalf("active project %v after closing last project, want nil", got)
+	}
+	if got := len(a.allProjects()); got != 0 {
+		t.Fatalf("projects left %d, want 0", got)
+	}
+	if got := a.phase.Peek(); got != "empty" {
+		t.Fatalf("phase %q after closing last project, want empty", got)
+	}
+	if a.client() != nil {
+		t.Fatal("client remained after closing last project")
+	}
+	if got := a.workspace.Peek(); got != "" {
+		t.Fatalf("workspace %q after closing last project, want empty", got)
+	}
+}
+
+func TestInitProjectsRestoresSavedProjects(t *testing.T) {
+	root := t.TempDir()
+	d1, d2, d3 := filepath.Join(root, "one"), filepath.Join(root, "two"), filepath.Join(root, "three")
+	for _, d := range []string{d1, d2, d3} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prefPath := filepath.Join(root, "preferences.json")
+	data, err := json.Marshal(desktopPreferences{Projects: []string{d1, d2}, ActiveProject: d2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := testApp()
+	a.opts.Workspace = ""
+	a.desktopPrefPath = prefPath
+	a.loadDesktopPreferences()
+	a.initProjects()
+	if got := len(a.allProjects()); got != 2 {
+		t.Fatalf("restored %d projects, want 2", got)
+	}
+	if got := a.activeProject(); got == nil || got.dirValue() != d2 {
+		t.Fatalf("active project %v, want %s", got, d2)
+	}
+
+	// An explicit --dir keeps the saved projects open and selects the new one.
+	b := testApp()
+	b.opts.Workspace = d3
+	b.desktopPrefPath = prefPath
+	b.loadDesktopPreferences()
+	b.initProjects()
+	if got := len(b.allProjects()); got != 3 {
+		t.Fatalf("projects with explicit dir %d, want 3", got)
+	}
+	if got := b.activeProject(); got == nil || got.dirValue() != d3 {
+		t.Fatalf("active project %v, want explicit %s", got, d3)
+	}
+}
+
+func TestNotificationIDsAndWatchersAreProjectScoped(t *testing.T) {
+	a := testApp()
+	p1 := a.newProject(t.TempDir())
+	p2 := a.newProject(t.TempDir())
+
+	notice := notificationNotice{Project: p1.key, TaskID: 5, EventSeq: 3, Kind: "done", Title: "完成", Body: "任务"}
+	id := notificationID(notice)
+	wantID := fmt.Sprintf("harness-project-%s-task-5-event-3", p1.key)
+	if id != wantID {
+		t.Fatalf("notification ID %q, want %q", id, wantID)
+	}
+	projectKey, taskID, ok := parseNotificationID(id)
+	if !ok || projectKey != p1.key || taskID != 5 {
+		t.Fatalf("parsed (%q, %d, %v), want (%q, 5, true)", projectKey, taskID, ok, p1.key)
+	}
+	if taskID, ok := parseNotificationTaskID(id); !ok || taskID != 5 {
+		t.Fatalf("legacy parser got (%d, %v)", taskID, ok)
+	}
+	legacy := notificationNotice{TaskID: 5, EventSeq: 3, Kind: "done"}
+	if got := notificationID(legacy); got != "harness-task-5-event-3" {
+		t.Fatalf("legacy notification ID %q", got)
+	}
+	if projectKey, taskID, ok := parseNotificationID(legacyID(legacy)); !ok || projectKey != "" || taskID != 5 {
+		t.Fatalf("legacy parse (%q, %d, %v)", projectKey, taskID, ok)
+	}
+
+	var delivered []notificationNotice
+	a.notificationSink = func(n notificationNotice) { delivered = append(delivered, n) }
+	var closed []notificationNotice
+	a.notificationCloseSink = func(n notificationNotice) { closed = append(closed, n) }
+
+	// The same task ID in two projects has separate watchers and notices.
+	t1 := TaskSummary{ID: 5, Title: "项目一任务", EventSeq: 2, PendingPermissions: 1, PendingPermissionIDs: []int64{1}}
+	t2 := TaskSummary{ID: 5, Title: "项目二任务", EventSeq: 2, PendingQuestions: 1, PendingQuestionIDs: []int64{2}}
+	a.watchTaskNotificationsForKey(p1, p1.key, t1)
+	a.watchTaskNotificationsForKey(p2, p2.key, t2)
+	a.stopProjectWatchers(p1)
+	a.stopProjectWatchers(p2)
+	if len(delivered) != 2 {
+		t.Fatalf("delivered %d notices, want 2 (same task ID in two projects)", len(delivered))
+	}
+	if len(a.pendingNotices) != 2 {
+		t.Fatalf("pending notices %d, want 2", len(a.pendingNotices))
+	}
+	seenProjects := map[string]bool{}
+	for _, n := range delivered {
+		seenProjects[n.Project] = true
+	}
+	if !seenProjects[p1.key] || !seenProjects[p2.key] {
+		t.Fatalf("notice projects %v, want %q and %q", seenProjects, p1.key, p2.key)
+	}
+
+	// Clearing one project's task notices leaves the other project's alone.
+	closed = nil
+	a.clearTaskNotificationsIn(p1.key, 5)
+	if len(a.pendingNotices) != 1 {
+		t.Fatalf("pending notices after clearing project one %d, want 1", len(a.pendingNotices))
+	}
+	if len(closed) == 0 {
+		t.Fatal("clearing project one notified no close sink")
+	}
+	for _, n := range closed {
+		if n.Project != p1.key {
+			t.Fatalf("closed notice from project %q, want %q", n.Project, p1.key)
+		}
+	}
+	a.clearProjectNotifications(p2)
+	if len(a.pendingNotices) != 0 {
+		t.Fatalf("pending notices after clearing project two %d, want 0", len(a.pendingNotices))
+	}
+}
+
+func legacyID(notice notificationNotice) string {
+	notice.Project = ""
+	return notificationID(notice)
+}
+
+func TestOpenNotificationTaskSwitchesProject(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	p1 := readyTestProject(t, a, filepath.Join(root, "one"))
+	p2 := readyTestProject(t, a, filepath.Join(root, "two"))
+	a.setProjects([]*project{p1, p2})
+	a.setActiveProject(p1)
+	a.activeProjectKeySig.Set(p1.key)
+	a.restoreProjectState(p1)
+	a.phase.Set("ready")
+
+	a.setPendingNotification(p2.key, 9)
+	a.openNotificationTask(9)
+	if got := a.activeProject(); got != p2 {
+		t.Fatalf("active project %v, want notification's project", got)
+	}
+	if got := a.activeProjectKeySig.Peek(); got != p2.key {
+		t.Fatalf("active key %q, want %q", got, p2.key)
+	}
+	key, id, _ := a.pendingNotification()
+	if key != p2.key || id != 9 {
+		t.Fatalf("pending notification (%q, %d), want (%q, 9)", key, id, p2.key)
+	}
+	if !a.opening.Peek() {
+		t.Fatal("opening flag not set while fetching the notified task")
+	}
+
+	// A notification from a project that is no longer open is dropped.
+	a.setPendingNotification("gone", 3)
+	a.openNotificationTask(3)
+	if key, id, _ := a.pendingNotification(); id != 0 {
+		t.Fatalf("stale notification kept (%q, %d)", key, id)
+	}
+}
+
+func TestRefreshProjectUpdatesBackgroundProjectAndNotifies(t *testing.T) {
+	a := testApp()
+	a.postSync = true
+	dir := filepath.Join(t.TempDir(), "bg")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tasks := []TaskSummary{{ID: 5, Title: "后台任务", Status: "waiting", EventSeq: 3, PendingQuestions: 1, PendingQuestionIDs: []int64{2}}}
+	sessions := []SessionSummary{{ID: "s-bg", Title: "后台会话"}}
+	eventsReq := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/tasks":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(tasks)
+		case r.URL.Path == "/api/sessions":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(sessions)
+		case r.URL.Path == "/api/tasks/5/events":
+			eventsReq <- r.URL.RawQuery
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := a.newProject(dir)
+	p.mu.Lock()
+	p.phase = "ready"
+	p.cl = newClient(srv.URL, "")
+	p.mu.Unlock()
+	// The project is open but another one (none, here) is active.
+	a.setProjects([]*project{p})
+
+	delivered := make(chan notificationNotice, 4)
+	a.notificationSink = func(n notificationNotice) { delivered <- n }
+
+	a.refreshProject(p)
+	var notice notificationNotice
+	select {
+	case notice = <-delivered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background project's waiting task did not notify")
+	}
+	a.stopProjectWatchers(p)
+	if notice.Project != p.key || notice.TaskID != 5 || notice.Kind != "question" {
+		t.Fatalf("notice %#v, want question for %s/5", notice, p.key)
+	}
+	if key, id, ok := parseNotificationID(notificationID(notice)); !ok || key != p.key || id != 5 {
+		t.Fatalf("notice parse (%q, %d, %v)", key, id, ok)
+	}
+	if got := p.state.tasks; len(got) != 1 || got[0].Title != "后台任务" {
+		t.Fatalf("saved background tasks %#v", got)
+	}
+	if got := p.state.sessions; len(got) != 1 || got[0].ID != "s-bg" {
+		t.Fatalf("saved background sessions %#v", got)
+	}
+	if got := p.waitingSig.Peek(); got != 1 {
+		t.Fatalf("waiting count %d, want 1", got)
+	}
+	if got := p.runningSig.Peek(); got != 1 {
+		t.Fatalf("running count %d, want 1 (waiting tasks are still active)", got)
+	}
+	select {
+	case q := <-eventsReq:
+		if q == "" {
+			t.Fatal("notification watcher requested events without a cursor")
+		}
+	default:
+	}
+}
+
+func TestSwitchProjectReloadsSelectedConversationAndDraft(t *testing.T) {
+	a := testApp()
+	dir := filepath.Join(t.TempDir(), "saved")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eventRequests := make(chan string, 4)
+	task := TaskSummary{ID: 7, Title: "保存的对话", Status: "idle", EventSeq: 2}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tasks":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]TaskSummary{task})
+		case "/api/sessions":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]SessionSummary{})
+		case "/api/tasks/7/events":
+			eventRequests <- r.URL.RawQuery
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+		case "/api/tasks/7/subagents":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("[]"))
+		case "/api/info":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(Info{CWD: dir})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := a.newProject(dir)
+	p.mu.Lock()
+	p.phase = "ready"
+	p.cl = newClient(srv.URL, "")
+	p.mu.Unlock()
+	p.state = projectState{
+		tasks:    []TaskSummary{task},
+		selected: 7,
+		status:   statusInfo{ID: 7, Title: "保存的对话"},
+		drafts:   map[int64]conversationDraft{7: {text: "unsent while away"}},
+	}
+	a.setProjects([]*project{p})
+	if !a.switchProject(p) {
+		t.Fatal("switch refused")
+	}
+	if got := a.selected.Peek(); got != 7 {
+		t.Fatalf("selected %d, want restored task 7", got)
+	}
+	if got := a.status.Peek().ID; got != 7 {
+		t.Fatalf("status task %d, want 7", got)
+	}
+	if got := a.draft.Peek(); got != "unsent while away" {
+		t.Fatalf("restored draft %q", got)
+	}
+	select {
+	case q := <-eventRequests:
+		if q != "" {
+			t.Fatalf("transcript stream resumed with query %q, want full reload", q)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("selected task transcript was not reloaded after switching")
+	}
+	a.cancelStream()
+}
+
+func TestProjectSidebarShowsAndSwitchesProjects(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	d1 := filepath.Join(root, "alpha")
+	d2 := filepath.Join(root, "beta")
+	p1 := readyTestProject(t, a, d1)
+	p2 := readyTestProject(t, a, d2)
+	a.setProjects([]*project{p1, p2})
+	a.setActiveProject(p1)
+	a.activeProjectKeySig.Set(p1.key)
+	a.restoreProjectState(p1)
+	a.phase.Set("ready")
+	p1.waitingSig.Set(1)
+
+	tt := ui.NewTester(a.view, 1100, 760)
+	for _, want := range []string{"项目", "alpha", "beta", "打开项目…", "1 待处理"} {
+		if !tt.HasText(want) {
+			t.Fatalf("sidebar missing %q; texts %v", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("beta"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.activeProject(); got != p2 {
+		t.Fatalf("active project %v after clicking beta", got)
+	}
+	if got := a.workspace.Peek(); got != d2 {
+		t.Fatalf("workspace %q after clicking beta, want %q", got, d2)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", u)
+	}
+}
+
+func TestProjectSidebarWelcomeWhenNoProjects(t *testing.T) {
+	a := testApp()
+	a.opts.Workspace = ""
+	a.phase.Set("empty")
+	a.workspace.Set("")
+	tt := ui.NewTester(a.view, 1100, 760)
+	if !tt.HasText("打开项目…") || !tt.HasText("没有打开的项目") {
+		t.Fatalf("empty project view texts %v", tt.Texts())
+	}
+	if tt.HasText("打开一个项目以开始") == false {
+		t.Fatalf("welcome missing open-project prompt; texts %v", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", u)
+	}
+	if strings.Contains(strings.Join(tt.Texts(), " "), "服务未连接") {
+		t.Fatal("empty project state should not read as a failed server")
+	}
+}

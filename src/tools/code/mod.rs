@@ -35,7 +35,7 @@ const NOT_CALLABLE: [&str; 8] =
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// What the model gets back at most; the rest goes to a file.
-const MAX_OUTPUT_BYTES: usize = 100_000;
+const MAX_OUTPUT_BYTES: usize = 12_000;
 /// The images and PDF documents the script's calls returned that come back
 /// with its output, at most.
 const MAX_IMAGES: usize = 8;
@@ -52,10 +52,12 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-const DESCRIPTION: &str = "Prefer this over a series of direct tool calls when work takes several calls or you \
-need only part of the results: run JavaScript that calls your other tools as functions, so it takes one call and \
-returns only what the script prints. Use direct calls for a single lookup whose full result you need, or for tools \
-this cannot call.
+const DESCRIPTION: &str = "Inspect files, search, and process results locally in persistent JavaScript. \
+Use this for file discovery instead of shell commands. Shortcuts when available:\n\
+- await search('symbol', 'src') returns matching lines with context (pattern, path='.', context=2, head_limit=40).\n\
+- await view('src/main.rs', 80, 30) reads numbered lines (path, offset=1, limit=60).\n\
+- await tools.glob({pattern:'**/*.rs'}) returns paths. Use Promise.all for independent queries.\n\
+- Keep large results in variables, print only relevant snippets. Output over 12000 bytes is saved separately.
 
 Scripts run in one persistent QuickJS context: what a script defines at its top level (variables, functions) is there \
 in the next call, so keep results you may need again in variables instead of reading a file or running a command \
@@ -188,6 +190,7 @@ impl Tool for CodeTool {
         tokio::pin!(deadline);
         let mut stopped: Option<String> = None;
         let mut media = Media::default();
+        let mut notes = String::new();
         let (printed, end) = loop {
             tokio::select! {
                 ended = &mut done => {
@@ -202,6 +205,7 @@ impl Tool for CodeTool {
                 }
                 Some((id, output, halted)) = running.next() => {
                     media.add(&output.images);
+                    if let Some(note) = output.notes { notes.push_str(&note); }
                     if halted {
                         stopped = Some("a hook stopped the turn".into());
                         stop.store(true, Ordering::Relaxed);
@@ -223,7 +227,9 @@ impl Tool for CodeTool {
             }
         };
         drop(running);
-        finish(printed, end, stopped, media)
+        let mut output = finish(printed, end, stopped, media);
+        output.content.push_str(&notes);
+        output
     }
 }
 
@@ -440,6 +446,20 @@ mod tests {
         let out = run(&registry(), json!({"code": "const r = await tools.look({image: 1})"})).await;
         assert_eq!(out.images.len(), 1);
         assert!(out.content.contains("what its calls returned follows"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn view_keeps_directory_instructions_even_when_the_script_filters_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/AGENTS.md"), "Keep the public API").unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "one\ntwo\nthree\n").unwrap();
+        let mut tools = ToolRegistry::with_defaults(Default::default());
+        tools.register(CodeTool::new(&tools));
+        let input = json!({"code":"(await view('src/lib.rs',2,1)).split('\\n')[0]"});
+        let out = super::super::workdir::scope(Some(dir.path().into()), tools.run(NAME, input)).await;
+        assert!(out.content.contains("2\ttwo") && !out.content.contains("three"), "{}", out.content);
+        assert!(out.content.contains("Keep the public API"), "{}", out.content);
     }
 
     #[tokio::test]

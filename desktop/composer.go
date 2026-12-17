@@ -137,8 +137,10 @@ func (a *app) composerHint() string {
 		return "发送失败，草稿已保留：" + a.sendError.Get()
 	case a.opening.Get() || a.loadingChat.Get():
 		return "正在打开对话…"
+	case a.phase.Get() == "empty":
+		return "打开一个项目以开始"
 	case a.phase.Get() == "starting":
-		return "正在连接工作区 · 可以先写草稿"
+		return "正在连接项目 · 可以先写草稿"
 	case a.phase.Get() != "ready":
 		return "服务未连接 · 草稿不会被发送"
 	case a.busy.Get():

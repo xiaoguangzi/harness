@@ -66,6 +66,9 @@ pub struct ToolOutput {
     /// What a `code` script gets in place of the text, when the text is a
     /// listing a script would otherwise have to parse (`glob`'s paths).
     pub value: Option<Box<Value>>,
+    /// Directory instructions a script must pass on even if it only
+    /// prints a handful of the file's lines.
+    pub notes: Option<String>,
 }
 
 /// A file's contents before and after a tool changed it.
@@ -79,11 +82,11 @@ pub struct FileChange {
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false, images: Vec::new(), change: None, references: Vec::new(), value: None }
+        Self { content: content.into(), is_error: false, images: Vec::new(), change: None, references: Vec::new(), value: None, notes: None }
     }
 
     pub fn error(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true, images: Vec::new(), change: None, references: Vec::new(), value: None }
+        Self { is_error: true, ..Self::ok(content) }
     }
 
     /// With `value` for a `code` script.
@@ -362,8 +365,8 @@ pub(crate) fn parse_input<T: serde::de::DeserializeOwned>(input: Value) -> Resul
 }
 
 /// Remembers which files the model has read, and how they were at that
-/// point ([`Stamp`]), so `edit` and `write` refuse to change a file the model has
-/// not seen or that changed since it was read.
+/// point ([`Stamp`]), so edits reject stale files and replacements require
+/// a complete read.
 #[derive(Clone, Default)]
 pub struct FileTracker {
     /// Each file's stamp when it was recorded, and a counter value saying
@@ -507,6 +510,10 @@ impl FileTracker {
     /// is in the system prompt) and `file` that the model was not shown
     /// yet, outermost first; they count as shown from now on.
     pub fn new_notes(&self, root: &Path, file: &Path) -> Vec<PathBuf> {
+        self.directory_notes(root, file, true)
+    }
+
+    fn directory_notes(&self, root: &Path, file: &Path, mark: bool) -> Vec<PathBuf> {
         let file = Self::key(file);
         let root_key = Self::key(root);
         let Ok(inside) = file.strip_prefix(&root_key) else { return Vec::new() };
@@ -516,7 +523,8 @@ impl FileTracker {
         let mut notes = Vec::new();
         for dir in dirs.into_iter().rev() {
             let note = dir.join("AGENTS.md");
-            if note.is_file() && seen.notes.insert(note.clone()) {
+            if note.is_file() && !seen.notes.contains(&note) {
+                if mark { seen.notes.insert(note.clone()); }
                 notes.push(note);
             }
         }
@@ -532,6 +540,15 @@ impl FileTracker {
     /// Ok for a new file, or for an existing file read since it last changed.
     pub fn check_writable(&self, path: &Path) -> Result<(), String> {
         self.check_writable_with(path, false)
+    }
+
+    /// A prior stamp must always be checked, including one that went stale.
+    /// Unseen directory instructions must reach the model before it edits.
+    fn can_match_unseen(&self, path: &Path) -> bool {
+        let key = Self::key(path);
+        if self.seen.lock().unwrap().files.contains_key(&key) { return false; }
+        crate::agent::may_read_for_edit(path)
+            && self.directory_notes(&workdir::get(), path, false).is_empty()
     }
 
     /// Like [`FileTracker::check_writable`], and the whole file must have

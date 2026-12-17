@@ -68,7 +68,104 @@ fn has_tool_results(message: &Message) -> bool {
     message.content.iter().any(|b| b["type"] == "tool_result")
 }
 
+/// Only plain successful text is eligible. Never discard error recovery
+/// information, media, tool references, hooks or directory instructions.
+fn output_text(block: &Value) -> Option<&str> {
+    if block["type"] != "tool_result" || block["is_error"] == true { return None; }
+    let text = block["content"].as_str()?;
+    (text.len() >= 2048 && !text.contains("<hook-feedback") && !text.contains("<agents-md")).then_some(text)
+}
+
+fn output_name<'a>(previous: &'a Message, block: &Value) -> Option<&'a str> {
+    let id = block["tool_use_id"].as_str()?;
+    let call = previous.content.iter().find(|c| c["type"] == "tool_use" && c["id"] == id)?;
+    call["name"].as_str()
+}
+
+/// Recognize a plain numbered read (including a script's view), keeping
+/// its pagination footer separate. Never collapse mixed script output.
+fn numbered_excerpt(text: &str) -> Option<(&str, &str, usize, usize)> {
+    let (lines, footer) = match text.rfind("\n... [showing lines ") {
+        Some(i) if !text[i + 1..].trim_end().contains('\n') => text.split_at(i),
+        _ => (text.trim_end_matches('\n'), ""),
+    };
+    let mut first = 0;
+    let mut last = 0usize;
+    for line in lines.lines() {
+        let n = line.split_once('\t')?.0.trim().parse::<usize>().ok()?;
+        if n == 0 || (last != 0 && Some(n) != last.checked_add(1)) { return None; }
+        if first == 0 { first = n; }
+        last = n;
+    }
+    (first != 0).then_some((lines, footer, first, last))
+}
+
 impl Agent {
+    /// Compare actual outputs, never assume a repeated command is safe to
+    /// skip. No earlier request changes, keeping its cache prefix intact.
+    pub(super) fn fold_repeated_results(&mut self) {
+        let m = self.messages.len() - 1;
+        let (prior, latest) = self.messages.split_at_mut(m);
+        let Some(calls) = prior.last() else { return };
+        if !latest[0].content.iter().any(|b| output_text(b).is_some()) { return; }
+        let seen: Vec<_> = prior.iter().rev().take(32).flat_map(|msg| &msg.content)
+            .filter_map(|block| Some((output_text(block)?, block["tool_use_id"].as_str()?))).collect();
+        for (b, block) in latest[0].content.iter_mut().enumerate() {
+            let Some(name @ ("read" | "grep" | "glob" | "code" | "bash")) = output_name(calls, block) else { continue };
+            let Some(text) = output_text(block) else { continue };
+            let note = if let Some((_, id)) = seen.iter().find(|(s, _)| *s == text) {
+                format!("[Same output as tool result {id} above. Reuse that text.]")
+            } else if matches!(name, "read" | "code")
+                && let Some((lines, footer, first, last)) = numbered_excerpt(text)
+                && let Some((_, id)) = seen.iter().find(|(s, _)| s.match_indices(lines).any(|(i, _)| {
+                    let end = i + lines.len();
+                    (i == 0 || s.as_bytes()[i - 1] == b'\n') && (end == s.len() || s.as_bytes()[end] == b'\n')
+                }))
+            {
+                format!("[Lines {first}-{last} are identical to tool result {id} above. Reuse those lines.]{footer}")
+            } else {
+                continue;
+            };
+            self.full_results.insert((m, b), std::mem::replace(&mut block["content"], json!(note)));
+        }
+    }
+
+    /// Free a meaningful chunk in one pass, leaving the recent working
+    /// set alone. No LLM request, tracker reset, or change to the transcript.
+    fn trim_old_outputs(&mut self, limit: u64) {
+        let mut candidates = Vec::new();
+        let mut saved = 0;
+        for m in 1..self.messages.len().saturating_sub(6) {
+            for (b, block) in self.messages[m].content.iter().enumerate() {
+                let Some(text) = output_text(block) else { continue };
+                if !matches!(output_name(&self.messages[m - 1], block), Some("read" | "grep" | "glob" | "code" | "bash")) {
+                    continue;
+                }
+                let head: String = text.chars().take(160).collect();
+                let tail = text.char_indices().rev().nth(159).map_or(0, |(i, _)| i);
+                let brief = format!("{head}\n[Earlier output shortened locally. Retrieve specific lines if needed. Do not repeat side effects.]\n{}", &text[tail..]);
+                saved += estimate_text(text).saturating_sub(estimate_text(&brief));
+                candidates.push((m, b, brief));
+            }
+        }
+        // Avoid repeatedly invalidating a cached prefix for tiny savings.
+        if saved < (limit / 8).max(1) { return; }
+        for (m, b, brief) in candidates {
+            let body = &mut self.messages[m].content[b]["content"];
+            self.full_results.insert((m, b), std::mem::replace(body, Value::String(brief)));
+        }
+        // Keep the provider's count for the unmodified prefix. Only the
+        // removed text needs an estimate (all candidates predate the last
+        // response in the normal loop).
+        if let Some((count, tokens)) = &mut self.context {
+            if *count >= self.messages.len().saturating_sub(6) {
+                *tokens = tokens.saturating_sub(saved);
+            } else {
+                self.context = None;
+            }
+        }
+    }
+
     /// Tokens the next request would carry: the size the last response
     /// reported plus an estimate of what was added since, or an estimate
     /// of everything when no response has been counted since the history
@@ -107,6 +204,8 @@ impl Agent {
     /// to the context window, as a turn's loop does before each request.
     pub(super) async fn compact_if_full(&mut self, definitions: &[ToolDef], observer: &mut dyn Observer) -> Result<()> {
         let limit = self.context_limit();
+        if self.context_size(definitions) < limit * 3 / 4 { return Ok(()); }
+        self.trim_old_outputs(limit);
         if self.context_size(definitions) < limit {
             return Ok(());
         }
@@ -173,7 +272,11 @@ impl Agent {
             self.history.rebase((pending == 1).then(|| self.messages.len() - 1), 1);
         }
         let loaded = super::deferred::loaded(replaced);
+        let base = self.archived_messages.len();
         self.archived_messages.extend(replaced.iter().cloned());
+        for ((m, b), body) in self.full_results.drain() {
+            self.archived_messages[base + m].content[b]["content"] = body;
+        }
         let pending = self.messages.pop().filter(|_| pending == 1);
         self.messages = vec![Message::user(content)];
         // The deferred tools, and those loaded, went with the history.
@@ -608,6 +711,70 @@ pub(crate) mod tests {
     pub(crate) fn texts(message: &Value) -> Vec<String> {
         let blocks = message["content"].as_array().unwrap().iter().filter(|b| !crate::agent::is_timestamp(b));
         blocks.filter_map(|b| b["text"].as_str().map(String::from)).collect()
+    }
+
+    #[tokio::test]
+    async fn old_outputs_shrink_without_a_summary_and_replay_stays_complete() {
+        let (client, mut requests) = gateway(|_| (vec![text("done")], "end_turn", 100)).await;
+        let mut a = Agent::new(client, crate::tools::ToolRegistry::new(), "sys");
+        let body = "测试 abc\n".repeat(3600);
+        let mut big = results("first");
+        big.content[0]["content"] = json!(body);
+        a.messages = vec![user("keep me"), assistant(vec![call("first")]), big];
+        for i in 0..3 {
+            let id = format!("recent{i}");
+            a.messages.push(assistant(vec![call(&id)]));
+            a.messages.push(results(&id));
+        }
+        let mut seen = Seen::default();
+        assert!(a.context_tokens() > a.context_limit());
+        a.run_turn(vec![text("next")], &mut seen).await.unwrap();
+        let request = requests.recv().await.unwrap();
+        assert!(seen.0.is_empty() && requests.try_recv().is_err());
+        assert!(request["messages"][2]["content"][0]["content"].as_str().unwrap().contains("shortened locally"));
+        assert_eq!(request["messages"][8]["content"][0]["content"], "ok");
+        assert_eq!(a.conversation()[2].content[0]["content"], body);
+        a.compact(None, &mut seen).await.unwrap();
+        assert_eq!(a.conversation()[2].content[0]["content"], body);
+        assert!(a.full_results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_range_keeps_paging_and_checks_actual_lines() {
+        let (client, _) = gateway(|_| unreachable!()).await;
+        let mut a = Agent::new(client, crate::tools::ToolRegistry::new(), "sys");
+        let source = "let counter = long_call_with_parameters(arg, arg);\n".repeat(200);
+        let all = crate::tools::number_lines(&source, 1, 200).unwrap();
+        let range = crate::tools::number_lines(&source, 50, 60).unwrap();
+        let changed = range.replacen("counter", "changed", 1);
+        for (id, body) in [("a", &all), ("b", &range), ("c", &changed)] {
+            a.messages.push(assistant(vec![json!({"type":"tool_use","name":"code","id":id})]));
+            a.messages.push(Message::user(vec![json!({"type":"tool_result","tool_use_id":id,"content":body})]));
+            a.fold_repeated_results();
+        }
+        let note = a.messages[3].content[0]["content"].as_str().unwrap();
+        assert!(note.contains("Lines 50-109") && note.contains("offset=110"), "{note}");
+        assert_eq!(a.messages[5].content[0]["content"], changed);
+        assert_eq!(a.conversation()[3].content[0]["content"], range);
+    }
+
+    #[tokio::test]
+    async fn repeated_output_is_folded_only_when_identical_and_safe() {
+        let (client, _) = gateway(|_| unreachable!()).await;
+        let mut a = Agent::new(client, crate::tools::ToolRegistry::new(), "sys");
+        let body = "line\n".repeat(1600);
+        for (id, text, error) in [("a", body.clone(), false), ("b", body.clone(), false),
+                                  ("c", format!("{body}changed"), false), ("d", body.clone(), true)] {
+            a.messages.push(assistant(vec![call(id)]));
+            a.messages.push(Message::user(vec![json!({"type":"tool_result","tool_use_id":id,"content":text,"is_error":error})]));
+            a.fold_repeated_results();
+        }
+        assert_eq!(a.full_results.len(), 1);
+        assert_eq!(a.conversation()[3].content[0]["content"], body);
+        assert!(a.messages[3].content[0]["content"].as_str().unwrap().contains("Same output"));
+        assert!(output_text(&json!({"type":"tool_result","content":format!("{body}<agents-md>notes")})).is_none());
+        a.clear();
+        assert!(a.conversation().is_empty());
     }
 
     #[tokio::test]

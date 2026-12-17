@@ -17,7 +17,7 @@ use crate::security::sandbox;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
-const MAX_OUTPUT_BYTES: usize = 30_000;
+const MAX_OUTPUT_BYTES: usize = 12_000;
 /// How long to keep reading output once bash has exited.
 pub(super) const PIPE_GRACE: Duration = Duration::from_millis(200);
 
@@ -58,7 +58,7 @@ impl Tool for BashTool {
     fn description(&self) -> &str {
         "Run a shell command with `bash -c` and return its stdout, stderr and exit code. \
          Each call runs in a fresh process started in the working directory, so `cd` and \
-         environment changes do not persist between calls. Output longer than 30000 bytes \
+         environment changes do not persist between calls. Output longer than 12000 bytes \
          is shortened to its start and end, and saved whole to a file the result names. Use this for \
          builds, tests, git, listing a directory (`ls`) and other shell work; find files by name \
          with the `glob` tool. Do not use it to read, write or search file contents: no `cat`, `head`, \
@@ -124,7 +124,7 @@ async fn execute(input: Value) -> ToolOutput {
         return ToolOutput::error(format!(
             "Refused by harness (a rule of the bash tool, not the sandbox): this command {how}. \
              Change files with the `edit` tool, or `write` for a new file or a complete rewrite: \
-             they check that you read the file and show the user the change. Use bash for builds, \
+             they check the file and show the user the change. Use bash for builds, \
              tests, git and running programs."
         ));
     }
@@ -630,7 +630,7 @@ mod tests {
         assert!(!out.is_error);
         assert!(out.content.starts_with(&"a".repeat(MAX_OUTPUT_BYTES / 3 * 2)), "the start");
         assert!(out.content.ends_with(&"a".repeat(MAX_OUTPUT_BYTES / 3)), "the end");
-        assert!(out.content.contains("[970000 of 1000000 bytes left out here; the whole output is in "));
+        assert!(out.content.contains("[988000 of 1000000 bytes left out here; the whole output is in "));
         assert!(out.content.len() < MAX_OUTPUT_BYTES + 300);
         let path = out.content.split("is in ").nth(1).unwrap().split(": read").next().unwrap();
         assert_eq!(std::fs::metadata(path).unwrap().len(), 1_000_000);

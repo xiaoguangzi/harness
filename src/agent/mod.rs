@@ -23,7 +23,7 @@ use crate::tools::shells::Shells;
 use crate::tools::{ToolOutput, ToolRegistry};
 
 pub use compact::is_compacted;
-pub(crate) use calls::run_nested;
+pub(crate) use calls::{may_read_for_edit, run_nested};
 pub use inbox::Inbox;
 #[cfg(test)]
 pub(crate) use compact::tests as mock;
@@ -162,6 +162,8 @@ pub struct Agent {
     messages: Vec<Message>,
     /// Messages removed from the model context by compaction, retained for CLI viewing.
     archived_messages: Vec<Message>,
+    /// Original tool bodies for replay, keyed by active message and block.
+    full_results: HashMap<(usize, usize), Value>,
     /// History length when the running turn started; still set on the next
     /// turn only if the previous one was cancelled (its future dropped).
     turn_start: Option<usize>,
@@ -280,6 +282,7 @@ impl Agent {
             system: system.into(),
             messages: Vec::new(),
             archived_messages: Vec::new(),
+            full_results: HashMap::new(),
             turn_start: None,
             inbox,
             subagents,
@@ -418,6 +421,7 @@ impl Agent {
     /// last message has calls without results: `results` answer them in
     /// the fork's first message, ahead of its prompt.
     pub fn fork_from(&mut self, messages: Vec<Message>, results: Vec<Value>) {
+        self.full_results.clear();
         self.messages = messages;
         self.inbox.push_content(results, false);
     }
@@ -563,6 +567,10 @@ impl Agent {
         self.inbox.clear();
         self.messages.clear();
         self.archived_messages.clear();
+        self.full_results.clear();
+        if let Some(files) = self.tools.files() {
+            files.retain(&[]);
+        }
         self.turn_start = None;
         self.context = None;
         self.forget_told();
@@ -582,7 +590,11 @@ impl Agent {
 
     /// The full conversation for viewing, including turns removed from model context by compaction.
     pub fn conversation(&self) -> Vec<Message> {
-        self.archived_messages.iter().chain(&self.messages).cloned().collect()
+        let mut all: Vec<_> = self.archived_messages.iter().chain(&self.messages).cloned().collect();
+        for (&(m, b), body) in &self.full_results {
+            all[self.archived_messages.len() + m].content[b]["content"] = body.clone();
+        }
+        all
     }
 
     /// Replaces the conversation with a saved one. Subagents it mentions
@@ -611,6 +623,7 @@ impl Agent {
         self.settle();
         let checkpoint = self.history.checkpoints().into_iter().find(|c| c.message == message)?;
         self.messages.truncate(message);
+        self.full_results.retain(|&(m, _), _| m < message);
         self.archived_messages.clear();
         self.history.truncate(message);
         self.context = None;
@@ -912,6 +925,7 @@ impl Agent {
         if !results.is_empty() {
             results.push(note);
             self.messages.push(Message::user(results));
+            self.fold_repeated_results();
         }
     }
 
@@ -938,7 +952,16 @@ impl Agent {
     }
 
     async fn run_loop(&mut self, observer: &mut dyn Observer) -> Result<()> {
-        let definitions = self.tools.definitions();
+        // Advertise one discovery interface. Keep the underlying tools
+        // registered for scripts, older histories and restricted agents.
+        let mut definitions = self.tools.definitions();
+        let mut via_code = self.tools.get("code").is_some_and(|code| {
+            self.permissions.decide("code", Some(code.as_ref()), &json!({}), None)
+                == crate::security::permissions::Decision::Allow
+        });
+        if via_code {
+            definitions.retain(|d| !matches!(d.name.as_str(), "read" | "glob" | "grep"));
+        }
         // Whether a Stop hook already kept this turn going.
         let mut stop_hook_active = false;
         // Whether the last response paused, to be sent back as it is.
@@ -1008,8 +1031,18 @@ impl Agent {
                 _ => return Ok(()),
             }
 
-            let (results, halted) = self.run_calls(&tool_uses, &response.invalid_tool_inputs, observer).await;
+            let (mut results, halted) = self.run_calls(&tool_uses, &response.invalid_tool_inputs, observer).await;
+            // A blocked script, syntax error or timeout should never strand
+            // a model that needs the simpler interface. Retry nothing here.
+            if via_code && tool_uses.iter().zip(&results).any(|(call, result)| {
+                call["name"] == "code" && result["is_error"] == true
+            }) {
+                via_code = false;
+                definitions = self.tools.definitions();
+                results.push(json!({"type":"text", "text":"Direct lookup tools are available again for this turn. Check for partial changes before retrying."}));
+            }
             self.messages.push(Message::user(results));
+            self.fold_repeated_results();
             self.finished.lock().unwrap().clear();
             self.save_round();
             if halted {
@@ -1580,6 +1613,97 @@ pub(crate) mod tests {
         let _ = requests.recv().await;
         let result = requests.recv().await.unwrap()["messages"].as_array().unwrap().last().unwrap()["content"][0].clone();
         assert_eq!(result["content"], "four\n", "the user said yes");
+    }
+
+    #[tokio::test]
+    async fn code_search_then_exact_edit_without_read_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.rs");
+        let source = include_str!("../web/tasks.rs");
+        std::fs::write(&path, source).unwrap();
+        let script = format!("await search('fn tool_images', {}, 1)", json!(path));
+        let search = json!({"type":"tool_use","id":"s","name":"code","input":{"code":script}});
+        let edit = json!({"type":"tool_use","id":"e","name":"edit","input":{
+            "path":path, "old_string":"fn tool_images(", "new_string":"fn renamed_images("}});
+        let (client, mut requests) = compact::tests::gateway(move |n| match n {
+            0 => (vec![search.clone()], "tool_use", 100),
+            1 => (vec![edit.clone()], "tool_use", 200),
+            _ => (vec![text("done")], "end_turn", 300),
+        }).await;
+        let files = crate::tools::FileTracker::default();
+        let mut tools = ToolRegistry::with_defaults(files.clone());
+        tools.register(crate::tools::code::CodeTool::new(&tools));
+        let mut a = Agent::new(client, tools, "sys");
+        a.run_turn(vec![text("rename the function")], &mut Notices::default()).await.unwrap();
+        let first = requests.recv().await.unwrap();
+        let tools = first["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "code"));
+        assert!(!tools.iter().any(|t| matches!(t["name"].as_str(), Some("read" | "grep" | "glob"))));
+        let second = requests.recv().await.unwrap();
+        let result = &second["messages"][2]["content"][0];
+        let snippet = result["content"].as_str().unwrap();
+        assert!(snippet.contains("fn tool_images("), "{snippet}");
+        let baseline = crate::tools::number_lines(source, 1, 2000).unwrap().len();
+        println!("tasks.rs lookup: numbered file {baseline} bytes, search with context {} bytes", snippet.len());
+        assert!(snippet.len() * 20 < baseline);
+        let third = requests.recv().await.unwrap();
+        assert_eq!(third["messages"][4]["content"][0]["is_error"], false, "{:?}", third["messages"][4]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source.replace("fn tool_images(", "fn renamed_images("));
+        assert!(files.check_writable_whole(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn script_error_restores_direct_discovery_for_the_turn() {
+        let call = json!({"type":"tool_use","id":"c","name":"code","input":{"code":"throw Error('failed')"}});
+        let (client, mut requests) = compact::tests::gateway(move |n| match n {
+            0 => (vec![call.clone()], "tool_use", 100),
+            _ => (vec![text("done")], "end_turn", 200),
+        }).await;
+        let mut tools = ToolRegistry::with_defaults(Default::default());
+        tools.register(crate::tools::code::CodeTool::new(&tools));
+        let mut a = Agent::new(client, tools, "sys");
+        a.run_turn(vec![text("look")], &mut Notices::default()).await.unwrap();
+        a.run_turn(vec![text("again")], &mut Notices::default()).await.unwrap();
+        for direct in [false, true, false] {
+            let request = requests.recv().await.unwrap();
+            for name in ["read", "grep", "glob"] {
+                assert_eq!(request["tools"].as_array().unwrap().iter().any(|t| t["name"] == name), direct);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unseen_edits_respect_read_permissions_bulk_and_stale_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target");
+        let original = "first\nsecond\n";
+        let files = crate::tools::FileTracker::default();
+        let mut a = agent(vec![]);
+        a.tools = ToolRegistry::with_defaults(files.clone());
+        for case in ["deny", "ask", "bulk", "whole", "ambiguous", "stale", "no-read"] {
+            std::fs::write(&path, original).unwrap();
+            let config = match case {
+                "deny" => json!({"deny":["Read"]}),
+                "ask" => json!({"ask":["Read"]}),
+                _ => json!({}),
+            };
+            a.set_permissions(Arc::new(Permissions::with_config(Arc::new(serde_json::from_value(config).unwrap()))));
+            if case == "stale" {
+                files.record(&path);
+                std::fs::write(&path, "first\nexternal\n").unwrap();
+            }
+            if case == "no-read" {
+                files.retain(&[]);
+                a.tools.retain(|t| t.name() != "read");
+            }
+            let before = std::fs::read(&path).unwrap();
+            let old = match case { "whole" => original, "ambiguous" => "s", _ => "first" };
+            let call = json!({"id":"e","name":"edit","input":{"path":path,"old_string":old,
+                "new_string":"replacement","replace_all":case=="bulk"}});
+            let (results, _) = a.run_calls(&[call], &HashMap::new(), &mut Notices::default()).await;
+            assert_eq!(results[0]["is_error"], true, "{case}: {results:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 
     #[tokio::test]

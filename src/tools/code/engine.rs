@@ -357,6 +357,17 @@ const PRELUDE: &str = r#"
     },
   }));
   fixed("ALL_TOOLS", Object.freeze(listed.map((t) => Object.freeze(t))));
+  // Keep the common exploration path short. Use the same dispatcher as
+  // tools.* so subagent filters, hooks and permission checks still apply.
+  if (names.has("read")) fixed("view", (path, offset = 1, limit = 60) =>
+    table.read({path, offset, limit}));
+  if (names.has("grep")) fixed("search", async (pattern, path = ".", context = 2, head_limit = 40) => {
+    const text = await table.grep({pattern, path, context, head_limit: head_limit + 1, output_mode: "content"});
+    if (!text) return "No matches found";
+    const lines = text.split("\n");
+    if (lines.length <= head_limit) return text;
+    return lines.slice(0, head_limit).join("\n") + "\n[More hits: narrow the query or increase head_limit.]";
+  });
   const show = (v) => typeof v === "string" ? v : (() => {
     try { const s = JSON.stringify(v, null, 2); return s === undefined ? String(v) : s; } catch { return String(v); }
   })();

@@ -138,8 +138,22 @@ func newChatItem(kind string) *chatItem {
 // the transcript shown.
 type app struct {
 	opts backendOptions
-	be   *backend
 	win  *mygo.Window
+
+	// The open projects: one harness server per workspace, each with its
+	// own saved window state. The fields the view binds to always show the
+	// active project; switching swaps the saved state in and out.
+	projectsMu          sync.Mutex
+	projects            []*project
+	currentProject      *project
+	projectList         *ui.Signal[[]*project]
+	activeProjectKeySig *ui.Signal[string]
+	nextProjectID       int
+	savedProjects       []string
+	savedActiveProject  string
+	attachUsed          bool
+	// postSync runs posted callbacks inline in tests that have no window.
+	postSync bool
 
 	tasks          *ui.Signal[[]TaskSummary]
 	sessions       *ui.Signal[[]SessionSummary]
@@ -316,27 +330,28 @@ type app struct {
 	lastSeq    int64
 	streamTask int64
 
-	pollStart                sync.Once
-	shutdownOnce             sync.Once
-	notificationMu           sync.Mutex
-	notificationWatchers     map[int64]*notificationWatcher
-	pendingNotices           map[string]notificationNotice
-	appActive                atomic.Bool
-	notificationsEnabled     atomic.Bool
-	notificationEnabled      *ui.Signal[bool]
-	notificationDenied       *ui.Signal[bool]
-	notificationSupportCheck func() bool
-	openSystemSettings       func() error
-	desktopPrefPath          string
-	notificationSink         func(notificationNotice)
-	notificationFallbackSink func(notificationNotice)
-	notificationCloseSink    func(notificationNotice)
-	notificationClearAllSink func()
-	notificationBadgeSink    func(int)
-	pendingNotificationTask  atomic.Int64
-	pendingNotificationSeq   atomic.Int64
-	notificationPendingMu    sync.Mutex
-	notificationPending      map[string]*notificationDelivery
+	pollStart                  sync.Once
+	shutdownOnce               sync.Once
+	notificationMu             sync.Mutex
+	notificationWatchers       map[taskKey]*notificationWatcher
+	pendingNotices             map[string]notificationNotice
+	appActive                  atomic.Bool
+	notificationsEnabled       atomic.Bool
+	notificationEnabled        *ui.Signal[bool]
+	notificationDenied         *ui.Signal[bool]
+	notificationSupportCheck   func() bool
+	openSystemSettings         func() error
+	desktopPrefPath            string
+	notificationSink           func(notificationNotice)
+	notificationFallbackSink   func(notificationNotice)
+	notificationCloseSink      func(notificationNotice)
+	notificationClearAllSink   func()
+	notificationBadgeSink      func(int)
+	pendingNotificationTask    atomic.Int64
+	pendingNotificationSeq     atomic.Int64
+	pendingNotificationProject atomic.Value
+	notificationPendingMu      sync.Mutex
+	notificationPending        map[string]*notificationDelivery
 
 	// The fields below change on the UI thread alone.
 	assistant    *chatItem
@@ -375,12 +390,13 @@ func newApp(opts backendOptions) *app {
 		// Notifications are on by default; loadDesktopPreferences may turn
 		// them off from the local preference file.
 		opts:                 opts,
-		be:                   newBackend(opts),
-		notificationWatchers: make(map[int64]*notificationWatcher),
+		notificationWatchers: make(map[taskKey]*notificationWatcher),
 		pendingNotices:       make(map[string]notificationNotice),
 		notificationPending:  make(map[string]*notificationDelivery),
 		notificationEnabled:  ui.NewSignal(true),
 		notificationDenied:   ui.NewSignal(false),
+		projectList:          ui.NewSignalFunc[[]*project](nil, nil),
+		activeProjectKeySig:  ui.NewSignal(""),
 		tasks:                ui.NewSignalFunc[[]TaskSummary](nil, nil),
 		sessions:             ui.NewSignalFunc[[]SessionSummary](nil, nil),
 		selected:             ui.NewSignal(int64(0)),
@@ -506,6 +522,7 @@ func newApp(opts backendOptions) *app {
 		drafts:        map[int64]conversationDraft{},
 	}
 	a.notificationsEnabled.Store(true)
+	a.pendingNotificationProject.Store("")
 	a.changes = ui.NewMemoFunc(func() []*chatItem {
 		var changes []*chatItem
 		for _, it := range a.items.Get() {
@@ -651,6 +668,10 @@ func (a *app) setClient(c *client) {
 func (a *app) post(fn func()) {
 	if a.win != nil {
 		a.win.Update(fn)
+		return
+	}
+	if a.postSync {
+		fn()
 	}
 }
 
@@ -663,71 +684,19 @@ func (a *app) toast(message string) {
 	})
 }
 
-// boot starts the server and the poll loop; the window must exist.
+// boot restores the open projects, starts the active project's server and
+// starts the poll loop; the window must exist.
 func (a *app) boot() {
 	a.pollStart.Do(func() { go a.pollLoop() })
-	a.startServer(resolveWorkspace(a.opts.Workspace))
-}
-
-func (a *app) startServer(workspace string) {
-	a.phase.Set("starting")
-	a.banner.Set("")
-	a.configErr.Set("")
-	a.setClient(nil)
-	a.be.setWorkspace(workspace)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
-		defer cancel()
-		if err := a.be.start(ctx); err != nil {
-			a.post(func() {
-				a.phase.Set("error")
-				a.banner.Set(err.Error())
-			})
-			return
-		}
-		cl := a.be.client()
-		if cl == nil {
-			a.post(func() {
-				a.phase.Set("error")
-				a.banner.Set("harness: no server address")
-			})
-			return
-		}
-		info, err := cl.info(ctx)
-		if err != nil {
-			a.post(func() {
-				a.phase.Set("error")
-				a.banner.Set(err.Error())
-			})
-			return
-		}
-		a.setClient(cl)
-		a.post(func() {
-			a.workspace.Set(info.CWD)
-			a.configErr.Set(info.Config.Error)
-			a.configPath.Set(info.Config.Path)
-			a.info.Set(info)
-			if active := info.Config.Active; active != nil {
-				a.models.Set(active.Models)
-				if a.modelChoice.Peek() == "" && active.DefaultModel != "" {
-					a.modelChoice.Set(active.DefaultModel)
-				}
-				// With no task open, the composer follows the configured
-				// subagent model; an open task keeps its own.
-				if a.selected.Peek() == 0 {
-					a.subagentChoice.Set(active.SubagentModel)
-				}
-			}
-			a.phase.Set("ready")
-			a.banner.Set("")
-			if id := a.pendingNotificationTask.Load(); id != 0 {
-				a.openNotificationTask(id)
-			}
-		})
-		a.refresh()
-		a.refreshGitIndex()
-		a.refreshGit()
-	}()
+	a.initProjects()
+	p := a.activeProject()
+	if p == nil {
+		a.clearProjectUI()
+		return
+	}
+	a.activeProjectKeySig.Set(p.key)
+	a.restoreProjectState(p)
+	a.startProject(p)
 }
 
 // refreshGit reads the workspace's checkout for the sidebar's branch
@@ -735,11 +704,11 @@ func (a *app) startServer(workspace string) {
 // loop keeps it current; a directory that is no longer a repository
 // (or not one yet) simply shows no chip.
 func (a *app) refreshGit() {
+	dir := a.workspace.Peek()
+	if dir == "" {
+		return
+	}
 	go func() {
-		dir := a.workspace.Peek()
-		if dir == "" {
-			return
-		}
 		g, err := readGitState(dir)
 		a.post(func() {
 			if a.workspace.Peek() != dir {
@@ -753,36 +722,9 @@ func (a *app) refreshGit() {
 	}()
 }
 
-func (a *app) restartBackend(workspace string) {
-	if a.phase.Peek() == "starting" {
-		return
-	}
-	a.resetWorkspaceConversation()
-	a.pendingNotificationTask.Store(0)
-	a.stopNotificationWatchers()
-	a.clearAllNotifications()
-	a.exitSessionSelect()
-	a.batchAsk.Set(false)
-	a.batchItems.Set(nil)
-	a.tasks.Set(nil)
-	a.sessions.Set(nil)
-	a.gitIndex.Set(nil)
-	a.git.Set(gitState{})
-	a.query.Set("")
-	a.phase.Set("starting")
-	a.banner.Set("")
-	a.setClient(nil)
-	go func() {
-		a.be.stop()
-		a.post(func() { a.startServer(workspace) })
-	}()
-}
-
 func (a *app) shutdown() {
 	a.shutdownOnce.Do(func() {
-		a.cancelStream()
-		a.stopNotificationWatchers()
-		a.be.stop()
+		a.shutdownProjects()
 	})
 }
 
@@ -790,15 +732,32 @@ func (a *app) pollLoop() {
 	t := time.NewTicker(3 * time.Second)
 	defer t.Stop()
 	for range t.C {
-		if a.client() != nil {
-			a.refresh()
-			a.refreshGit()
+		for _, p := range a.allProjects() {
+			if p.phaseValue() == "ready" && p.client() != nil {
+				a.refreshProject(p)
+			}
+		}
+		if p := a.activeProject(); p != nil && p.client() != nil {
+			// refreshGit reads the workspace signal, so it runs on the UI thread.
+			a.post(a.refreshGit)
 		}
 	}
 }
 
+// refresh reloads the active project's task and session lists.
 func (a *app) refresh() {
-	cl := a.client()
+	p := a.activeProject()
+	if p == nil {
+		return
+	}
+	a.refreshProject(p)
+}
+
+// refreshProject fetches one project's tasks and sessions. Background
+// projects keep their lists and notification watchers current too, so
+// switching to them shows fresh state and their running tasks still notify.
+func (a *app) refreshProject(p *project) {
+	cl := p.client()
 	if cl == nil {
 		return
 	}
@@ -813,37 +772,51 @@ func (a *app) refresh() {
 		if err != nil {
 			sessions = nil
 		}
+		a.mu.Lock()
+		gen := a.gen
+		a.mu.Unlock()
 		a.post(func() {
-			if a.client() != cl {
+			if p.client() != cl || a.findProject(p.key) != p {
+				return
+			}
+			p.state.tasks = tasks
+			p.state.sessions = sessions
+			a.updateProjectCounts(p, tasks)
+			a.syncProjectNotificationWatchers(p, tasks)
+			if a.activeProject() != p || a.client() != cl {
 				return
 			}
 			a.tasks.Set(tasks)
 			a.sessions.Set(sessions)
 			a.pruneSessionPicks(sessions)
-			a.syncNotificationWatchers(tasks)
-		})
-		a.mu.Lock()
-		gen := a.gen
-		a.mu.Unlock()
-		if id := a.selected.Peek(); id != 0 {
-			subs, err := cl.listSubagents(ctx, id)
-			if err != nil {
+			// Subagent snapshots belong to the conversation open in the active
+			// project; the selected task is read on the UI thread.
+			id := a.selected.Peek()
+			if id == 0 {
 				return
 			}
-			a.post(func() {
-				if a.client() != cl || a.selected.Peek() != id || !a.stillCurrent(gen) {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				subs, err := cl.listSubagents(ctx, id)
+				if err != nil {
 					return
 				}
-				for _, snap := range subs {
-					a.applySubagent(snap)
-				}
-			})
-		}
+				a.post(func() {
+					if a.activeProject() != p || a.client() != cl || a.selected.Peek() != id || !a.stillCurrent(gen) {
+						return
+					}
+					for _, snap := range subs {
+						a.applySubagent(snap)
+					}
+				})
+			}()
+		})
 	}()
 }
 
 func (a *app) newConversation() {
-	a.pendingNotificationTask.Store(0)
+	a.clearPendingNotification()
 	previousTask := a.selected.Peek()
 	// The composer falls back to the configured subagent model; a task
 	// opened keeps its own, set in openTaskSummary.
@@ -879,7 +852,7 @@ func (a *app) resetWorkspaceConversation() {
 
 func (a *app) openTask(id int64) {
 	if pending := a.pendingNotificationTask.Load(); pending != 0 && pending != id {
-		a.pendingNotificationTask.Store(0)
+		a.clearPendingNotification()
 	}
 	a.navigateSeq++
 	seq := a.navigateSeq
@@ -919,22 +892,34 @@ func (a *app) openNotificationTask(id int64) {
 	if id == 0 {
 		return
 	}
-	if id == a.selected.Peek() {
-		a.pendingNotificationTask.Store(0)
+	key := a.pendingNotificationProjectKey()
+	if p := a.findProject(key); p != nil && a.activeProject() != p {
+		a.setPendingNotification(p.key, id)
+		if !a.switchProject(p) {
+			a.clearPendingNotification()
+		}
+		return
+	}
+	if key != "" && a.findProject(key) == nil && key != a.activeProjectKey() {
+		// The notification belongs to a project that has been closed.
+		a.clearPendingNotification()
+		return
+	}
+	p := a.activeProject()
+	activeKey := a.activeProjectKey()
+	if p != nil && id == a.selected.Peek() {
+		a.clearPendingNotification()
 		if a.chatList != nil {
 			a.chatList.ScrollToEnd()
 		}
 		return
 	}
-	if a.client() == nil {
-		a.pendingNotificationTask.Store(id)
+	if a.client() == nil || (p != nil && a.phase.Peek() != "ready") {
+		a.setPendingNotification(orDefault(activeKey, key), id)
 		return
 	}
-	a.pendingNotificationTask.Store(id)
+	a.setPendingNotification(orDefault(activeKey, key), id)
 	if a.opening.Peek() {
-		return
-	}
-	if a.phase.Peek() != "ready" {
 		return
 	}
 	a.openTask(id)
@@ -949,17 +934,23 @@ func (a *app) finishNavigation(cl *client, seq uint64, requestedTaskID int64, ta
 		a.toast(err.Error())
 		if pending := a.pendingNotificationTask.Load(); pending != 0 {
 			if pending == requestedTaskID {
-				a.pendingNotificationTask.Store(0)
-			} else {
+				a.clearPendingNotification()
+			} else if a.pendingNotificationProjectKey() == a.activeProjectKey() {
 				a.openNotificationTask(pending)
+			} else {
+				a.clearPendingNotification()
 			}
 		}
 		return
 	}
-	a.openTaskSummary(*task)
+	a.showTaskSummary(*task)
 	a.refresh()
 	if pending := a.pendingNotificationTask.Load(); pending != 0 && pending != task.ID {
-		a.openNotificationTask(pending)
+		if a.pendingNotificationProjectKey() == a.activeProjectKey() {
+			a.openNotificationTask(pending)
+		} else {
+			a.clearPendingNotification()
+		}
 	}
 }
 
@@ -967,7 +958,16 @@ func (a *app) openTaskSummary(t TaskSummary) {
 	if t.ID == 0 || t.ID == a.selected.Peek() {
 		return
 	}
-	wasNotificationNavigation := a.pendingNotificationTask.Load() == t.ID
+	a.showTaskSummary(t)
+}
+
+// showTaskSummary opens a task even when it is already the selected one;
+// switching projects uses it to reload the transcript on the restored task.
+func (a *app) showTaskSummary(t TaskSummary) {
+	if t.ID == 0 {
+		return
+	}
+	wasNotificationNavigation := a.pendingNotificationForActive(t.ID)
 	if wasNotificationNavigation {
 		a.pendingNotificationSeq.Store(t.EventSeq - 1)
 	}
@@ -1025,7 +1025,7 @@ func (a *app) openTaskSummary(t TaskSummary) {
 	}
 	go a.stream(ctx, gen, t.ID)
 	if wasNotificationNavigation && t.EventSeq == 0 {
-		a.pendingNotificationTask.Store(0)
+		a.clearPendingNotification()
 	}
 }
 
@@ -1104,11 +1104,11 @@ func (a *app) stream(ctx context.Context, gen int, taskID int64) {
 			}
 			a.post(func() {
 				a.applyEvent(gen, ev)
-				if a.pendingNotificationTask.Load() == taskID && seq >= a.pendingNotificationSeq.Load() {
+				if a.pendingNotificationForActive(taskID) && seq >= a.pendingNotificationSeq.Load() {
 					if a.chatList != nil {
 						a.chatList.ScrollToEnd()
 					}
-					a.pendingNotificationTask.Store(0)
+					a.clearPendingNotification()
 				}
 			})
 		})

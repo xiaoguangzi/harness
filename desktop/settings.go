@@ -249,6 +249,9 @@ func (a *app) openSettings() {
 			return
 		}
 		a.post(func() {
+			if a.client() != cl {
+				return
+			}
 			a.loadSettings(info)
 			a.settingsAsk.Set(true)
 		})
@@ -267,7 +270,12 @@ func (a *app) fetchSettingsTools() {
 	if err != nil {
 		return
 	}
-	a.post(func() { a.settingsTools.Set(tools) })
+	a.post(func() {
+		if a.client() != cl {
+			return
+		}
+		a.settingsTools.Set(tools)
+	})
 }
 
 // loadSettings parses the settings file into the dialog's state.
@@ -347,6 +355,7 @@ func (a *app) saveSettings(restart bool) {
 		}
 		text = string(b)
 	}
+	p := a.activeProject()
 	a.settingsBusy.Set(true)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -358,6 +367,16 @@ func (a *app) saveSettings(restart bool) {
 			return
 		}
 		a.post(func() {
+			if p != nil && a.findProject(p.key) == p {
+				a.storeProjectInfo(p, &reply.Info)
+			}
+			if a.client() != cl {
+				// The user switched projects while the save was in flight.
+				if restart && p != nil {
+					a.restartProject(p)
+				}
+				return
+			}
 			a.applyInfo(&reply.Info)
 			message := "设置已保存"
 			if reply.RunningTasksKeptOldCfg > 0 {
@@ -365,13 +384,11 @@ func (a *app) saveSettings(restart bool) {
 			}
 			a.settingsAsk.Set(false)
 			a.toast(message)
-		})
-		if restart {
-			a.post(func() {
+			if restart {
 				a.toast("正在重启 harness 服务…")
-				a.restartBackend(a.workspace.Peek())
-			})
-		}
+				a.restartProject(p)
+			}
+		})
 	}()
 }
 

@@ -233,6 +233,7 @@ impl Caller<'_> {
         // The calls a `code` script makes run as this conversation's.
         let halted = Arc::new(Mutex::new(None));
         let nested = Nested {
+            can_read: self.tools.get("read").is_some(),
             hooks: self.hooks.clone(),
             permissions: self.permissions.clone(),
             model: self.model.to_string(),
@@ -252,6 +253,7 @@ impl Caller<'_> {
         if let Some(text) = &post.updated_output {
             output.content = text.clone();
             output.value = None;
+            output.notes = None;
         }
         let added = check.context.iter().map(|c| hooks::feedback(Event::PreToolUse, c));
         let added = added.chain(post.block.iter().chain(&post.context).map(|c| hooks::feedback(event, c)));
@@ -299,6 +301,7 @@ fn tool_result(call: &Value, output: &ToolOutput) -> Value {
 /// are shown.
 #[derive(Clone)]
 struct Nested {
+    can_read: bool,
     hooks: Hooks,
     permissions: Arc<Permissions>,
     model: String,
@@ -308,6 +311,22 @@ struct Nested {
 
 tokio::task_local! {
     static NESTED: Nested;
+}
+
+/// An exact edit can check a snippet against the file itself only when
+/// the equivalent Read needs no permission or hook handling. Outside the
+/// agent, subagents without Read, and when in doubt, require a normal Read.
+pub(crate) fn may_read_for_edit(path: &std::path::Path) -> bool {
+    NESTED.try_with(|n| {
+        if !n.can_read || n.hooks.has(Event::PreToolUse) || n.hooks.has(Event::PostToolUse) {
+            return false;
+        }
+        let Ok(real) = path.canonicalize() else { return false };
+        let read = crate::tools::ReadTool::new(Default::default());
+        [path, real.as_path()].into_iter().all(|p| {
+            n.permissions.decide("read", Some(&read), &json!({"path": p}), None) == Decision::Allow
+        })
+    }).unwrap_or(false)
 }
 
 /// Runs a call of `name` with `input` that a `code` script made, from

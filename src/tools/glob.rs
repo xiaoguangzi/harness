@@ -11,7 +11,7 @@ use super::{Tool, ToolOutput, parse_input, spill};
 /// Paths listed unless `head_limit` says otherwise, and the most it may say.
 const DEFAULT_HEAD_LIMIT: usize = 100;
 const MAX_HEAD_LIMIT: usize = 1_000;
-const MAX_OUTPUT_BYTES: usize = 30_000;
+const MAX_OUTPUT_BYTES: usize = 12_000;
 /// The most patterns one brace pattern expands into.
 const MAX_EXPANSIONS: usize = 64;
 /// How ugrep lists files by name alone, each with a pattern that matches

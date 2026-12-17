@@ -8,8 +8,10 @@ loopback HTTP and server-sent events.
 When a task finishes or errors while you are away from its conversation, the
 app sends a grouped desktop notification. A waiting permission request or
 `ask_user_question` is shown as a single reminder per task and request type,
-updated as requests are answered. Clicking a notification opens that task and
-scrolls to its latest event. The app suppresses notifications for the
+updated as requests are answered. Notifications are scoped to their project:
+clicking one switches to that project, opens its task and scrolls to the latest
+event, while tasks in background projects keep running and notifying. The app
+suppresses notifications for the
 conversation currently visible in a focused window and clears notifications
 when the app returns to the foreground. macOS notifications require running
 the packaged `.app` and allowing Harness in System Settings. If system
@@ -21,10 +23,19 @@ saved locally in `preferences.json` under the app's user data directory
 (`~/Library/Application Support/Harness` on macOS), not in the server's
 `settings.json`, and applies immediately.
 
-It starts a harness server for the chosen workspace (or attaches to one
-already running), lists tasks and saved sessions, and streams a task's
-transcript with Markdown, tool cards, permission prompts, `ask_user_question`
-forms, live subagent cards and system notes.
+It keeps several projects open at once. Each project is a workspace with its
+own harness server (or an attached one), its task and session lists, open
+conversation, drafts and composer choices; switching projects swaps that state
+in the window without stopping the other projects' servers or tasks. The
+sidebar lists the open projects with waiting and running badges; click one to
+switch, use its context menu or **文件 → 关闭当前项目** to close it, and
+**文件 → 打开项目…** (⌘O) or the sidebar's **+** to open another. Open projects
+and the active one are remembered in `preferences.json` and reopened on the
+next launch (folders that no longer exist are skipped). Each project starts its
+own harness server for its workspace; with `--server`, the project the app was
+launched with attaches to that server instead. The app lists tasks and saved
+sessions, and streams a task's transcript with Markdown, tool cards, permission
+prompts, `ask_user_question` forms, live subagent cards and system notes.
 
 On macOS the title bar is integrated into the window while keeping the
 native traffic lights. The sidebar opens with ⌘B; ⌘K opens it and focuses
@@ -199,9 +210,11 @@ cd desktop
 go run .
 ```
 
-Run from this directory and the workspace becomes the repository around it.
-Choose another workspace with `--dir`, or pick one while the app runs from
-**文件 → 打开工作区…**.
+Run from this directory and the workspace becomes the first project, the
+repository around it. `--dir` adds and selects another project; while the app
+runs, open or switch projects from the sidebar or **文件 → 打开项目…** (⌘O).
+Closing and relaunching reopens the projects that were open, with the last
+active one selected.
 
 ```sh
 go run . --dir ~/code/project
@@ -255,7 +268,7 @@ chats or start a server.
 
 | Flag | Environment | |
 |---|---|---|
-| `--dir` | `HARNESS_DESKTOP_DIR` | workspace harness runs in |
+| `--dir` | `HARNESS_DESKTOP_DIR` | workspace to open and select as a project |
 | `--harness` | `HARNESS_BIN` | path to the harness program |
 | `--server` | `HARNESS_DESKTOP_URL` | attach to this server instead of starting one |
 | `--token` | `HARNESS_DESKTOP_TOKEN` | token for `--server` |

@@ -310,11 +310,11 @@ func subsequence(s, q string) bool {
 // parent directories. When git is not there, it walks the directory
 // instead, skipping hidden entries and build directories.
 func (a *app) refreshGitIndex() {
+	workspace := a.workspace.Peek()
+	if workspace == "" {
+		return
+	}
 	go func() {
-		workspace := a.workspace.Peek()
-		if workspace == "" {
-			return
-		}
 		paths, err := gitFiles(workspace)
 		fromGit := err == nil
 		if err != nil {
@@ -322,6 +322,9 @@ func (a *app) refreshGitIndex() {
 		}
 		paths = addIndexDirs(paths)
 		a.post(func() {
+			if a.workspace.Peek() != workspace {
+				return
+			}
 			a.gitFromGit.Set(fromGit)
 			a.gitIndex.Set(paths)
 		})

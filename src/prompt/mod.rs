@@ -31,17 +31,14 @@ const GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "read",
-        "view a file with line numbers. Read the code you are about to change or explain; page \
-         through large files with `offset` and `limit`. It also shows you images and PDFs, such as \
-         screenshots a test wrote. Reading only part of a file (with `offset` or `limit`, or past \
-         the read limits) lets you `edit` what you saw but not replace the file with `write`.",
+        "view a specific range with `offset` and `limit`, or an image or PDF. A partial read allows local edits.",
     ),
     (
         "edit",
         "change part of an existing file by replacing an exact, unique piece of it. This is how \
          to change files: keep `old_string` to the lines that change plus a little context, and \
-         make several small edits rather than one that repeats most of the file. The file (at \
-         least the part you change) must have been read (or attached) first.",
+         group related edits. If you already know the exact text from search or an attachment, \
+         edit directly. A changed file or bulk replacement may require a fresh targeted read.",
     ),
     (
         "write",
@@ -90,7 +87,7 @@ const GUIDANCE: &[(&str, &str)] = &[
          `cd` does not persist: use absolute paths or `cd dir && command`. Do not use it to read or \
          search files when the tools above can, and never to create or change files: no Python, \
          Node or Perl scripts, `sed -i`, heredocs or `>` redirection into files. Those changes go \
-         through `edit` and `write`, which check that you read the file and show the user the \
+         through `edit` and `write`, which check the current file and show the user the \
          change; commands that edit files themselves are refused. Running the project's own build \
          steps, formatters and code generators is fine. Start a long build or test run you will \
          collect later with `run_in_background`; start dev servers, watchers and other commands \
@@ -107,11 +104,7 @@ const GUIDANCE: &[(&str, &str)] = &[
     ("kill_shell", "stop a background command you no longer need, such as a dev server once you are done with it."),
     (
         "code",
-        "run JavaScript that calls your other tools as async functions (`await tools[\"grep\"]({...})`), \
-         returning only what you `print` and the last expression. Prefer it proactively over a series of direct \
-         calls for several lookups, looping over `glob`/`grep` results, or filtering and aggregating large \
-         outputs; its top-level variables stay from one call to the next. Use direct calls for a single lookup \
-         whose full result you need, or for tools it cannot call.",
+        "file discovery and local processing in persistent JavaScript. See Code mode below.",
     ),
     (
         "skill",
@@ -137,19 +130,16 @@ const GUIDANCE: &[(&str, &str)] = &[
 
 /// Why and when to prefer `code` over separate tool calls; empty when the
 /// conversation has no `code` tool (`code_mode: false`).
-const CODE_MODE: &str = "# Code mode\n\n\
-    The `code` tool runs JavaScript that calls your other tools as functions. Prefer it proactively over a \
-    series of direct tool calls when work takes several calls or tool output would be large:\n\n\
-    - reading or searching several files, or looping over `glob`/`grep` results;\n\
-    - filtering, parsing, counting or aggregating tool output, and printing only what matters;\n\
-    - chaining calls whose intermediate output you do not need to see, or starting independent lookups \
-    together with `Promise.all`;\n\
-    - running the same check or edit across many files or results.\n\n\
-    The script's tool calls go through the same hooks, permissions and guards as direct calls, and its result \
-    is only what you `print` or its last expression. Scripts share one persistent context, so keep data you \
-    will reuse in variables. Their calls are not kept in the conversation history: print or return what you \
-    need later. Use direct calls for a single lookup whose full result you need, or for a tool `code` cannot \
-    call (`agent`, `ask_user_question`, `skill`, `wait_tasks`, `tool_search`, or the other subagent tools).\n\n";
+const CODE_MODE: &str = r#"# Code mode
+
+Use `code` for discovery. The names read, grep and glob refer to functions inside code unless direct tools are offered. Use the available functions only (see ALL_TOOLS). Examples of the JavaScript to send:
+- `await search('parse_config', 'src')` for matching lines with context. When the match identifies the change, use `edit` next.
+- `await Promise.all([view('src/a.rs', 30, 20), view('src/b.rs', 90, 15)])` for two ranges (path, start, count).
+- `const hits = await tools.grep({pattern:'Config', path:'src', output_mode:'content'}); print(hits.split('\n').filter(x=>x.includes('struct')).slice(0,8))`
+
+Batch independent lookups. Keep large results in variables and return only the lines that decide your next action. Only printed text and the last value enter history. Use direct edit/write for changes, bash for builds, tests and git.
+
+"#;
 
 /// How to use the `chrome_*` tools, which come together.
 const CHROME: &str = "- `chrome_*`: use the user's own Chrome through the harness extension: their profile and sign-ins, so \

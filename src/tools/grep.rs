@@ -11,8 +11,8 @@ use super::{Tool, ToolOutput, parse_input, spill};
 use crate::security::sandbox;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_HEAD_LIMIT: usize = 250;
-const MAX_OUTPUT_BYTES: usize = 30_000;
+const DEFAULT_HEAD_LIMIT: usize = 60;
+const MAX_OUTPUT_BYTES: usize = 12_000;
 
 /// Searches file contents by shelling out to ugrep
 /// (https://github.com/Genivia/ugrep).
@@ -106,7 +106,7 @@ impl Tool for GrepTool {
          Searches recursively, honours .gitignore and skips binary files. \
          `output_mode` is `files_with_matches` (default: matching file paths), `content` \
          (matching lines as path:line:text, with optional `context` lines) or `count` \
-         (matches per file). Output is limited to `head_limit` lines (default 250). \
+         (matches per file). Output is limited to `head_limit` lines (default 60). \
          Prefer this over running grep through `bash`."
     }
 
@@ -141,7 +141,7 @@ impl Tool for GrepTool {
                 },
                 "head_limit": {
                     "type": "integer",
-                    "description": "Maximum number of output lines (default 250)."
+                    "description": "Maximum number of output lines (default 60)."
                 }
             },
             "required": ["pattern"],

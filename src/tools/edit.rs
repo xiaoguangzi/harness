@@ -47,8 +47,9 @@ impl Tool for EditTool {
          `old_string` must match the file exactly, whitespace and indentation included, without \
          the line-number prefix `read` shows, and must occur once unless `replace_all` is set. \
          Keep it to the lines that change plus enough context to be unique; make several edits \
-         rather than one huge one. The file must be read with the `read` tool first, and the \
-         edit is refused if it changed since that read. Edits to one file in the same response \
+         rather than one huge one. An exact unique snippet from search usually suffices. \
+         Read first for replace_all. A change since a prior read requires refreshing the affected lines. \
+         Edits to one file in the same response \
          apply in order. Relative paths resolve against the working directory."
     }
 
@@ -101,12 +102,13 @@ impl Tool for EditTool {
             return ToolOutput::error(format!("{} does not exist; to create it, use `write`", input.path));
         }
         if let Some(sandbox) = crate::security::sandbox::active()
-            && let Err(e) = sandbox.check_write(path)
+            && let Err(e) = sandbox.check_read(path).and_then(|()| sandbox.check_write(path))
         {
             return ToolOutput::error(e);
         }
         let _changing = self.files.changing().await;
-        if let Err(e) = self.files.check_writable(path) {
+        let unseen = !input.replace_all && self.files.can_match_unseen(path);
+        if !unseen && let Err(e) = self.files.check_writable(path) {
             return ToolOutput::error(e);
         }
         let before = match tokio::fs::read(path).await {
@@ -124,13 +126,15 @@ impl Tool for EditTool {
         } else {
             (input.old_string, input.new_string)
         };
+        if unseen && (before.trim() == old.trim() || old.trim().is_empty()) {
+            return ToolOutput::error("Read the target first for a whole-file or whitespace-only match.");
+        }
         let found = before.matches(&old).count();
         let after = match found {
             0 => {
                 return ToolOutput::error(format!(
                     "`old_string` was not found in {}. It must match the file exactly, including \
-                     whitespace and indentation, without the line-number prefix `read` adds; read the \
-                     lines again if unsure.",
+                     whitespace and indentation, without line numbers. Search for a distinctive nearby symbol.",
                     input.path
                 ));
             }

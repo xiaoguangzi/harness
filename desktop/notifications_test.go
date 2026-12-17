@@ -167,7 +167,7 @@ func TestNotificationPendingInputsAndResolveOne(t *testing.T) {
 			t.Fatalf("updated notice body = %q", notice.Body)
 		}
 	}
-	if got := a.notificationWatchers[task.ID].task.PendingPermissions; got != 1 {
+	if got := a.notificationWatchers[taskKey{task: task.ID}].task.PendingPermissions; got != 1 {
 		t.Fatalf("pending count %d, want one", got)
 	}
 	a.updatePendingInput(task.ID, "permission", 5, false)
@@ -180,10 +180,10 @@ func TestStoppedNotificationWatcherResumesFromUnreadEvents(t *testing.T) {
 	a := testApp()
 	task := TaskSummary{ID: 27, Title: "后台任务", EventSeq: 9, Status: "idle", Active: false}
 	watcher := &notificationWatcher{
-		cancel: func() {}, task: task, lastSeq: 3, stopped: true, streamID: 1,
+		key: taskKey{task: task.ID}, cancel: func() {}, task: task, lastSeq: 3, stopped: true, streamID: 1,
 		permissions: map[int64]bool{}, questions: map[int64]bool{},
 	}
-	a.notificationWatchers[task.ID] = watcher
+	a.notificationWatchers[taskKey{task: task.ID}] = watcher
 	// With no client, the resumed reader exits immediately, leaving a stopped
 	// watcher. The cursor must still be preserved for its next reconnect.
 	a.watchTaskNotifications(task)
@@ -197,14 +197,14 @@ func TestStoppedNotificationWatcherResumesFromUnreadEvents(t *testing.T) {
 	// When polling sees the task is finished, keep it until the terminal
 	// event has been replayed from the last consumed sequence.
 	a.syncNotificationWatchers([]TaskSummary{task})
-	if a.notificationWatchers[task.ID] == nil {
+	if a.notificationWatchers[taskKey{task: task.ID}] == nil {
 		t.Fatal("watcher dropped before its unread terminal event was replayed")
 	}
 }
 
 func TestSyncNotificationWatchersDropsDeletedTasks(t *testing.T) {
 	a := testApp()
-	a.notificationWatchers[19] = &notificationWatcher{cancel: func() {}}
+	a.notificationWatchers[taskKey{task: 19}] = &notificationWatcher{key: taskKey{task: 19}, cancel: func() {}}
 	a.pendingNotices["harness-task-19-event-4"] = notificationNotice{TaskID: 19, EventSeq: 4, Kind: "done"}
 	closed := 0
 	a.notificationCloseSink = func(notificationNotice) { closed++ }
@@ -225,10 +225,10 @@ func TestSyncNotificationWatchersStopsAfterReadingFinalStatus(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	watcher := &notificationWatcher{
-		cancel: cancel, task: TaskSummary{ID: 29}, lastSeq: 10, streamID: 1,
+		key: taskKey{task: 29}, cancel: cancel, task: TaskSummary{ID: 29}, lastSeq: 10, streamID: 1,
 		permissions: map[int64]bool{}, questions: map[int64]bool{},
 	}
-	a.notificationWatchers[29] = watcher
+	a.notificationWatchers[taskKey{task: 29}] = watcher
 	task := TaskSummary{ID: 29, EventSeq: 10, Status: "idle"}
 	a.syncNotificationWatchers([]TaskSummary{task})
 	if !watcher.stopped {

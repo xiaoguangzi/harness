@@ -5,7 +5,9 @@ use serde_json::{Map, Value, json};
 
 use super::{FileTracker, Tool, ToolOutput, parse_input};
 
-const DEFAULT_LIMIT: usize = 2000;
+const DEFAULT_LIMIT: usize = 120;
+const SCRIPT_LIMIT: usize = 2000;
+const PREVIEW_BYTES: usize = 12_000;
 const MAX_LINE_CHARS: usize = 2000;
 /// One read returns about this much (some 64k tokens) at most, whatever
 /// `limit` says: 2000 lines of 2000 characters would be 4 MB, more than
@@ -55,8 +57,8 @@ impl Tool for ReadTool {
 
     fn description(&self) -> &str {
         "Read a text file and return its contents with 1-based line numbers. \
-         Reads up to 2000 lines by default, and at most about 256 kB at once; use `offset` \
-         and `limit` to page through larger files (the result says where to continue). \
+         Default preview: 120 lines or about 12 kB (2000 lines inside code). Use `offset` and \
+         `limit` to target a range; an explicit limit allows up to about 256 kB. \
          Lines longer than 2000 characters are truncated. \
          Reading only part of a file allows `edit` of the lines shown, but not replacing it \
          with `write`: read all of it before overwriting it. \
@@ -79,7 +81,7 @@ impl Tool for ReadTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to return (default 2000)."
+                    "description": "Maximum lines to return. Request only the relevant range."
                 }
             },
             "required": ["path"],
@@ -117,8 +119,10 @@ impl Tool for ReadTool {
             };
         }
         let offset = input.offset.unwrap_or(1).max(1);
-        let limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
-        let window = match read_window(&input.path, offset, limit).await {
+        let script = super::spill::for_script();
+        let limit = input.limit.unwrap_or(if script { SCRIPT_LIMIT } else { DEFAULT_LIMIT }).clamp(1, MAX_OUTPUT_BYTES);
+        let budget = if script || input.limit.is_some() { MAX_OUTPUT_BYTES } else { PREVIEW_BYTES };
+        let window = match read_window(&input.path, offset, limit, budget).await {
             Ok(w) => w,
             Err(e) => return ToolOutput::error(e),
         };
@@ -127,14 +131,19 @@ impl Tool for ReadTool {
             return ToolOutput::ok(format!("({} is empty)", input.path));
         }
         let lines = window.lines.iter().map(String::as_str);
-        match render(lines, offset, limit, window.total) {
+        match render(lines, offset, limit, window.total, budget) {
             Ok((out, whole)) => {
                 if whole {
                     self.files.record(input.path.as_ref());
                 } else {
                     self.files.record_partial(input.path.as_ref());
                 }
-                ToolOutput::ok(out + &self.directory_notes(path))
+                let notes = self.directory_notes(path);
+                if script && !notes.is_empty() {
+                    ToolOutput { notes: Some(notes), ..ToolOutput::ok(out) }
+                } else {
+                    ToolOutput::ok(out + &notes)
+                }
             }
             Err(e) => ToolOutput::error(format!("{}: {e}", input.path)),
         }
@@ -149,7 +158,7 @@ struct Window {
 
 /// Reads a file in chunks, keeping only the requested lines, and only the
 /// start of a line too long to show, so no file is held in memory whole.
-async fn read_window(path: &str, offset: usize, limit: usize) -> Result<Window, String> {
+async fn read_window(path: &str, offset: usize, limit: usize, budget: usize) -> Result<Window, String> {
     // More than enough bytes for `MAX_LINE_CHARS` characters, so `render`
     // still marks a cut line as truncated.
     const MAX_LINE_BYTES: usize = (MAX_LINE_CHARS + 1) * 4;
@@ -158,6 +167,7 @@ async fn read_window(path: &str, offset: usize, limit: usize) -> Result<Window, 
     let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
     let wanted = offset - 1..(offset - 1).saturating_add(limit);
     let mut lines = Vec::new();
+    let mut kept = 0;
     // The line being read, if it is wanted; its index; the last byte seen.
     let (mut line, mut index, mut last) = (Vec::new(), 0, None);
     let take_line = |line: &mut Vec<u8>| {
@@ -175,7 +185,7 @@ async fn read_window(path: &str, offset: usize, limit: usize) -> Result<Window, 
         }
         let mut pieces = chunk.split(|&b| b == b'\n').peekable();
         while let Some(piece) = pieces.next() {
-            if wanted.contains(&index) {
+            if wanted.contains(&index) && kept < budget {
                 let room = MAX_LINE_BYTES.saturating_sub(line.len());
                 line.extend_from_slice(&piece[..piece.len().min(room)]);
             }
@@ -183,10 +193,12 @@ async fn read_window(path: &str, offset: usize, limit: usize) -> Result<Window, 
             if pieces.peek().is_none() {
                 break;
             }
-            if wanted.contains(&index) {
+            if wanted.contains(&index) && kept < budget {
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
+                // A lower bound on rendered bytes, even for truncated lines.
+                kept += 8 + line.len().min(MAX_LINE_CHARS);
                 lines.push(take_line(&mut line));
             }
             index += 1;
@@ -197,7 +209,7 @@ async fn read_window(path: &str, offset: usize, limit: usize) -> Result<Window, 
     }
     // A last line without a newline counts too.
     if last.is_some_and(|b| b != b'\n') {
-        if wanted.contains(&index) {
+        if wanted.contains(&index) && kept < budget {
             lines.push(take_line(&mut line));
         }
         index += 1;
@@ -210,7 +222,7 @@ async fn read_window(path: &str, offset: usize, limit: usize) -> Result<Window, 
 pub(crate) fn number_lines(text: &str, offset: usize, limit: usize) -> Result<String, String> {
     let offset = offset.max(1);
     let limit = limit.max(1);
-    render(text.lines().skip(offset - 1).take(limit), offset, limit, text.lines().count()).map(|(out, _)| out)
+    render(text.lines().skip(offset - 1).take(limit), offset, limit, text.lines().count(), MAX_OUTPUT_BYTES).map(|(out, _)| out)
 }
 
 /// Renders `lines`, which start at 1-based `offset` (at least 1) and are at
@@ -221,6 +233,7 @@ fn render<'a>(
     offset: usize,
     limit: usize,
     total: usize,
+    budget: usize,
 ) -> Result<(String, bool), String> {
     if offset > total {
         return Err(format!("offset {offset} is past the end ({total} lines)"));
@@ -231,7 +244,7 @@ fn render<'a>(
     let mut truncated = false;
     for line in lines.take(limit) {
         // At least one line, so paging on always gets further.
-        if out.len() >= MAX_OUTPUT_BYTES {
+        if out.len() >= budget {
             break;
         }
         let line = match line.char_indices().nth(MAX_LINE_CHARS) {
@@ -337,11 +350,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_is_small_and_explicit_reads_still_allow_replacements() {
+        let f = file_with("line\n".repeat(400).as_bytes());
+        let files = FileTracker::default();
+        let tool = ReadTool::new(files.clone());
+        let out = tool.run(json!({"path": path(&f)})).await;
+        assert!(out.content.contains("lines 1-120 of 400"));
+        assert!(files.check_writable(f.path()).is_ok());
+        assert!(files.check_writable_whole(f.path()).is_err());
+        let out = tool.run(json!({"path":path(&f),"limit":400})).await;
+        assert!(out.content.contains("400\tline"));
+        assert!(files.check_writable_whole(f.path()).is_ok());
+        let long = file_with(format!("{}\n", "a".repeat(1000)).repeat(200).as_bytes());
+        let out = tool.run(json!({"path":path(&long)})).await;
+        assert!(out.content.len() < PREVIEW_BYTES + 1200 && out.content.contains("to continue"));
+    }
+
+    #[tokio::test]
     async fn stops_at_the_output_limit_and_says_where_to_continue() {
         // 2000 lines of 1000 characters: 2 MB, of which one read returns about 256 kB.
         let line = "y".repeat(1000);
         let f = file_with(format!("{line}\n").repeat(2000).as_bytes());
-        let out = read_tool().run(json!({"path": path(&f)})).await;
+        let out = read_tool().run(json!({"path": path(&f), "limit": 2000})).await;
         assert!(!out.is_error);
         assert!(out.content.len() < MAX_OUTPUT_BYTES + 2 * 1024, "{}", out.content.len());
         let shown = out.content.lines().count() - 1;
