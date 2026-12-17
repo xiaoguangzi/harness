@@ -110,13 +110,18 @@ pub struct Task {
     worktree: Option<Worktree>,
 }
 
-/// The image and PDF blocks in a tool result: for browser screenshots,
-/// which a web UI can show to the user without exposing them as text.
-fn tool_images(content: &Value) -> Vec<Value> {
-    content.as_array().into_iter().flatten()
+/// The image and PDF blocks among `blocks`, for a UI that can preview them
+/// beside tool results and user messages without exposing them as text.
+pub fn media_blocks<'a>(blocks: impl Iterator<Item = &'a Value>) -> Vec<Value> {
+    blocks
         .filter(|b| matches!(b["type"].as_str(), Some("image" | "document")))
         .map(|b| json!({"type": b["type"], "source": b["source"], "title": b["title"]}))
         .collect()
+}
+
+/// The image and PDF blocks in a tool result, such as browser screenshots.
+fn tool_images(content: &Value) -> Vec<Value> {
+    media_blocks(content.as_array().into_iter().flatten())
 }
 
 /// The events that show `messages`, a conversation saved or rewound, as the
@@ -141,7 +146,8 @@ pub fn history_events(messages: &[crate::llm::Message]) -> Vec<Value> {
             let prompt = message.content.iter().rev().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str())
                 .find(|t| !t.starts_with('<') && *t != crate::agent::INTERRUPTED);
             if let Some(prompt) = prompt {
-                events.push(json!({"type": "user", "text": prompt, "attachments": [], "warnings": []}));
+                let images = media_blocks(message.content.iter());
+                events.push(json!({"type": "user", "text": prompt, "attachments": [], "warnings": [], "images": images}));
             }
             continue;
         }
@@ -422,7 +428,19 @@ impl Task {
     }
 
     pub fn summary(&self) -> Value {
+        // Event producers that update status and append an event take `meta`
+        // before `log`. Read them in the same order so a finished status and
+        // its final event sequence stay in one consistent snapshot.
         let meta = self.meta.lock().unwrap();
+        let event_seq = self.log.lock().unwrap().len();
+        // The pending maps are the source of truth. A task may still have
+        // other calls running while one request waits for the user, so its
+        // overall status does not necessarily change to `waiting`. RAII
+        // guards in WebAsker remove entries after answers or cancellation.
+        let pending_permission_ids: Vec<u64> = self.questions.lock().unwrap().keys().copied().collect();
+        let pending_question_ids: Vec<u64> = self.user_questions.lock().unwrap().keys().copied().collect();
+        let pending_permissions = pending_permission_ids.len();
+        let pending_questions = pending_question_ids.len();
         json!({
             "id": self.id,
             "title": self.title,
@@ -431,6 +449,13 @@ impl Task {
             "effort": meta.effort,
             "subagent_model": meta.subagent_model,
             "status": meta.status.as_str(),
+            // The current event count lets notification streams begin after
+            // history instead of announcing events that have already happened.
+            "event_seq": event_seq,
+            "pending_permissions": pending_permissions,
+            "pending_questions": pending_questions,
+            "pending_permission_ids": pending_permission_ids,
+            "pending_question_ids": pending_question_ids,
             "turns": meta.turns,
             "created": self.created,
             "active": meta.handle.is_some(),
@@ -741,10 +766,15 @@ mod tests {
         assert!(futures::poll!(pending.as_mut()).is_pending());
         let (events, _) = task.subscribe(0);
         assert!(events.iter().any(|(_, e)| e.contains("user_question") && e.contains("child")));
+        assert_eq!(task.summary()["pending_questions"], json!(1));
+        assert_eq!(task.summary()["pending_question_ids"], json!([1]));
+        assert_eq!(task.summary()["event_seq"], json!(1));
         assert!(task.answer_question(1, UserAnswer::Selected { index: 8 }).is_err());
         assert!(task.user_questions.lock().unwrap().contains_key(&1));
         assert!(task.answer_question(1, UserAnswer::Selected { index: 1 }).unwrap());
         assert!(matches!(pending.await, Some(UserAnswer::Selected { index: 1 })));
+        assert_eq!(task.summary()["pending_questions"], json!(0));
+        assert_eq!(task.summary()["pending_question_ids"], json!([]));
         assert!(!task.answer_question(1, UserAnswer::Cancelled {}).unwrap());
         let mut pending = Box::pin(asker.question(&request, None));
         assert!(futures::poll!(pending.as_mut()).is_pending());
@@ -835,5 +865,23 @@ mod tests {
         assert!(!seen.iter().any(|event| event.contains(r#""type":"error""#)), "{seen:?}");
         let _ = std::process::Command::new("git").arg("-C").arg(repo.path()).args(["worktree", "remove", "--force", &dir.display().to_string()]).output();
         let _ = std::process::Command::new("git").arg("-C").arg(repo.path()).args(["branch", "-D", &branch]).output();
+    }
+
+    #[test]
+    fn history_events_keep_user_images() {
+        use crate::llm::Message;
+        let source = json!({"type": "base64", "media_type": "image/png", "data": "aGk="});
+        let messages = vec![
+            Message::user(vec![
+                json!({"type": "text", "text": "[Image #1]:"}),
+                json!({"type": "image", "source": source}),
+                json!({"type": "text", "text": "look [Image #1]"}),
+            ]),
+            Message::user(vec![json!({"type": "tool_result", "tool_use_id": "t1", "content": "ok"})]),
+        ];
+        let events = history_events(&messages);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["text"], json!("look [Image #1]"));
+        assert_eq!(events[0]["images"], json!([{"type": "image", "source": source, "title": null}]));
     }
 }

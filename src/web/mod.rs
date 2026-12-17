@@ -512,8 +512,10 @@ async fn user_message(state: &AppState, line: &str, files: &FileTracker, images:
                     .ok_or_else(|| bad_request(format!("unknown skill /{name}")))?;
                 let mut expanded = mentions::expand(line, files);
                 expanded.attachments.extend(pasted_attachments(line, images).map_err(bad_request)?);
+                let attached = tasks::media_blocks(expanded.attachments.iter().flat_map(|a| a.blocks.iter()));
+                let labels = expanded.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>();
                 let user = json!({"type":"user", "text":line, "warnings":expanded.warnings,
-                    "attachments":expanded.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>()});
+                    "attachments":labels, "images":attached});
                 return Ok((Work::Skill(Box::new(skill.clone()), args.into(), expanded.into_content(line)), user));
             }
         }
@@ -521,11 +523,13 @@ async fn user_message(state: &AppState, line: &str, files: &FileTracker, images:
     };
     let mut expanded = mentions::expand(line, files);
     expanded.attachments.extend(pasted_attachments(line, images).map_err(bad_request)?);
+    let attached = tasks::media_blocks(expanded.attachments.iter().flat_map(|a| a.blocks.iter()));
     let event = json!({
         "type": "user",
         "text": line,
         "attachments": expanded.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
         "warnings": expanded.warnings,
+        "images": attached,
     });
     Ok((Work::Turn(expanded.into_content(&prompt)), event))
 }
@@ -812,7 +816,7 @@ async fn send_message(
     let (work, user) = match prompt.strip_prefix("/compact").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) {
         Some(focus) => {
             let focus = Some(focus.trim()).filter(|f| !f.is_empty()).map(String::from);
-            (Work::Compact(focus), json!({"type": "user", "text": prompt, "attachments": [], "warnings": []}))
+            (Work::Compact(focus), json!({"type": "user", "text": prompt, "attachments": [], "warnings": [], "images": []}))
         }
         None => user_message(&state, prompt, &task.files, &req.images).await?,
     };
@@ -1089,6 +1093,11 @@ mod tests {
         assert_eq!(out[0].label, "[Image #1] (image, 2 B)");
         assert_eq!(out[0].blocks[0]["text"].as_str(), Some("[Image #1]:"));
         assert_eq!(out[0].blocks[1]["source"]["data"].as_str(), Some(BASE64.encode(b"hi").as_str()));
+        // The user event carries the same image for previews.
+        let blocks: Vec<Value> = out.iter().flat_map(|a| a.blocks.clone()).collect();
+        assert_eq!(tasks::media_blocks(blocks.iter()), vec![json!({
+            "type": "image", "source": out[0].blocks[1]["source"], "title": null,
+        })]);
         // An image whose placeholder the prompt dropped is not attached.
         assert!(pasted_attachments("nothing here", &images).unwrap().is_empty());
         // The API takes image types only, under its limit, base64 and all.

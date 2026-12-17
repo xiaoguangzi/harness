@@ -966,6 +966,12 @@ function renderEvent(ev) {
       case "user":
         assistantEl = null;
         transcript.append(h("div", { class: "msg user" }, ev.text,
+          ...(Array.isArray(ev.images) ? ev.images : [])
+            .filter(image => image.source?.type === "base64" && typeof image.source.data === "string")
+            .map(image => image.type === "document"
+              ? h("div", { class: "att" }, `${image.title || "文档"} · 暂不支持文档预览`)
+              : h("img", { class: "browser-proof", alt: image.title || "上传的图片", loading: "lazy",
+                  src: `data:${image.source.media_type || "image/png"};base64,${image.source.data}` })),
           (ev.attachments || []).length ? h("div", { class: "att" }, "附件: " + ev.attachments.join(", ")) : null,
           (ev.warnings || []).length ? h("div", { class: "att" }, "⚠ " + ev.warnings.join("; ")) : null));
         break;
