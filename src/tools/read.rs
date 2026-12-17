@@ -58,6 +58,8 @@ impl Tool for ReadTool {
          Reads up to 2000 lines by default, and at most about 256 kB at once; use `offset` \
          and `limit` to page through larger files (the result says where to continue). \
          Lines longer than 2000 characters are truncated. \
+         Reading only part of a file allows `edit` of the lines shown, but not replacing it \
+         with `write`: read all of it before overwriting it. \
          Images (png, jpg, gif, webp, up to 3.75 MB) and PDFs (up to 20 MB) are returned \
          for you to view; `offset` and `limit` do not apply to them. \
          Relative paths resolve against the working directory."
@@ -120,13 +122,20 @@ impl Tool for ReadTool {
             Ok(w) => w,
             Err(e) => return ToolOutput::error(e),
         };
-        self.files.record(input.path.as_ref());
         if window.total == 0 {
+            self.files.record(input.path.as_ref());
             return ToolOutput::ok(format!("({} is empty)", input.path));
         }
         let lines = window.lines.iter().map(String::as_str);
         match render(lines, offset, limit, window.total) {
-            Ok(out) => ToolOutput::ok(out + &self.directory_notes(path)),
+            Ok((out, whole)) => {
+                if whole {
+                    self.files.record(input.path.as_ref());
+                } else {
+                    self.files.record_partial(input.path.as_ref());
+                }
+                ToolOutput::ok(out + &self.directory_notes(path))
+            }
             Err(e) => ToolOutput::error(format!("{}: {e}", input.path)),
         }
     }
@@ -201,31 +210,35 @@ async fn read_window(path: &str, offset: usize, limit: usize) -> Result<Window, 
 pub(crate) fn number_lines(text: &str, offset: usize, limit: usize) -> Result<String, String> {
     let offset = offset.max(1);
     let limit = limit.max(1);
-    render(text.lines().skip(offset - 1).take(limit), offset, limit, text.lines().count())
+    render(text.lines().skip(offset - 1).take(limit), offset, limit, text.lines().count()).map(|(out, _)| out)
 }
 
 /// Renders `lines`, which start at 1-based `offset` (at least 1) and are at
 /// most `limit` (at least 1) of the `total`, as far as [`MAX_OUTPUT_BYTES`]
-/// allows.
+/// allows. Also says whether that showed the whole file, every line whole.
 fn render<'a>(
     lines: impl Iterator<Item = &'a str>,
     offset: usize,
     limit: usize,
     total: usize,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     if offset > total {
         return Err(format!("offset {offset} is past the end ({total} lines)"));
     }
 
     let mut out = String::new();
     let mut last = offset - 1;
+    let mut truncated = false;
     for line in lines.take(limit) {
         // At least one line, so paging on always gets further.
         if out.len() >= MAX_OUTPUT_BYTES {
             break;
         }
         let line = match line.char_indices().nth(MAX_LINE_CHARS) {
-            Some((cut, _)) => format!("{}... [line truncated]", &line[..cut]),
+            Some((cut, _)) => {
+                truncated = true;
+                format!("{}... [line truncated]", &line[..cut])
+            }
             None => line.to_string(),
         };
         last += 1;
@@ -237,7 +250,7 @@ fn render<'a>(
             last + 1
         ));
     }
-    Ok(out)
+    Ok((out, offset == 1 && last == total && !truncated))
 }
 
 #[cfg(test)]

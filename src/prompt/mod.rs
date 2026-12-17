@@ -33,20 +33,22 @@ const GUIDANCE: &[(&str, &str)] = &[
         "read",
         "view a file with line numbers. Read the code you are about to change or explain; page \
          through large files with `offset` and `limit`. It also shows you images and PDFs, such as \
-         screenshots a test wrote.",
+         screenshots a test wrote. Reading only part of a file (with `offset` or `limit`, or past \
+         the read limits) lets you `edit` what you saw but not replace the file with `write`.",
     ),
     (
         "edit",
         "change part of an existing file by replacing an exact, unique piece of it. This is how \
          to change files: keep `old_string` to the lines that change plus a little context, and \
-         make several small edits rather than one that repeats most of the file. The file must \
-         have been read (or attached) first.",
+         make several small edits rather than one that repeats most of the file. The file (at \
+         least the part you change) must have been read (or attached) first.",
     ),
     (
         "write",
         "create a new file, or replace one you are rewriting from scratch. Not for changes to \
-         part of a file, which is what `edit` is for. An existing file must have been read (or \
-         attached) first.",
+         part of a file, which is what `edit` is for. An existing file must have been read in full \
+         with `read` (or attached whole) first, and must not have changed since; a partial read \
+         allows only `edit`.",
     ),
     (
         "todo_write",
@@ -56,11 +58,24 @@ const GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "web_fetch",
-        "read a public web page (documentation, an issue, what an error means) as Markdown. Use it rather than \
-         curl through `bash`; it does not follow a redirect to another host, and says where it goes.",
+        "read a known public web page (documentation, an issue, what an error means) as Markdown, fetched \
+         directly. Use it rather than curl through `bash`; it does not follow a redirect to another host, and \
+         says where it goes. It needs no API key, so prefer it over `deepseek_fetch` for a URL you already \
+         have; use `deepseek_search` to find one.",
     ),
-    ("deepseek_search", "search the web with DeepSeek; returns titles, URLs, snippets and summaries. Needs a DeepSeek API key (deepseek.api_key in the settings)."),
-    ("deepseek_fetch", "fetch a web page through DeepSeek and return its extracted content. Needs a DeepSeek API key (deepseek.api_key in the settings)."),
+    (
+        "deepseek_search",
+        "search the web with DeepSeek when you need current information or do not know the URL; returns \
+         titles, URLs, snippets and summaries, and with `need_content` page content. Use it instead of \
+         searching through `bash`, and follow up on a result with `web_fetch` or `deepseek_fetch`. Needs a \
+         DeepSeek API key (`deepseek.api_key` in the settings or `DEEPSEEK_API_KEY`).",
+    ),
+    (
+        "deepseek_fetch",
+        "fetch a known page through DeepSeek and return its extracted content. Use it for a known URL when \
+         `web_fetch` fails or its extraction is more useful. Needs a DeepSeek API key (`deepseek.api_key` in \
+         the settings or `DEEPSEEK_API_KEY`).",
+    ),
     ("grep", "search file contents by regular expression. Use it instead of running grep or rg through `bash`."),
     ("glob", "find files by name or path pattern. Use it instead of running find or ls -R through `bash`."),
     (
@@ -92,11 +107,11 @@ const GUIDANCE: &[(&str, &str)] = &[
     ("kill_shell", "stop a background command you no longer need, such as a dev server once you are done with it."),
     (
         "code",
-        "run a short JavaScript program that calls your other tools as async functions \
-         (`await tools[\"grep\"]({...})`) and returns only what it prints and its last value. Use it to chain or fan \
-         out many calls, or to pick what you need out of large outputs, when you know what to do with the results \
-         without reading each one; make a single call, or one whose result you need to read, directly. Its variables \
-         stay from one call to the next, so keep what you may need again in them.",
+        "run JavaScript that calls your other tools as async functions (`await tools[\"grep\"]({...})`), \
+         returning only what you `print` and the last expression. Prefer it proactively over a series of direct \
+         calls for several lookups, looping over `glob`/`grep` results, or filtering and aggregating large \
+         outputs; its top-level variables stay from one call to the next. Use direct calls for a single lookup \
+         whose full result you need, or for tools it cannot call.",
     ),
     (
         "skill",
@@ -120,6 +135,22 @@ const GUIDANCE: &[(&str, &str)] = &[
     ("stop_agent", "stop a subagent whose work is no longer needed."),
 ];
 
+/// Why and when to prefer `code` over separate tool calls; empty when the
+/// conversation has no `code` tool (`code_mode: false`).
+const CODE_MODE: &str = "# Code mode\n\n\
+    The `code` tool runs JavaScript that calls your other tools as functions. Prefer it proactively over a \
+    series of direct tool calls when work takes several calls or tool output would be large:\n\n\
+    - reading or searching several files, or looping over `glob`/`grep` results;\n\
+    - filtering, parsing, counting or aggregating tool output, and printing only what matters;\n\
+    - chaining calls whose intermediate output you do not need to see, or starting independent lookups \
+    together with `Promise.all`;\n\
+    - running the same check or edit across many files or results.\n\n\
+    The script's tool calls go through the same hooks, permissions and guards as direct calls, and its result \
+    is only what you `print` or its last expression. Scripts share one persistent context, so keep data you \
+    will reuse in variables. Their calls are not kept in the conversation history: print or return what you \
+    need later. Use direct calls for a single lookup whose full result you need, or for a tool `code` cannot \
+    call (`agent`, `ask_user_question`, `skill`, `wait_tasks`, `tool_search`, or the other subagent tools).\n\n";
+
 /// How to use the `chrome_*` tools, which come together.
 const CHROME: &str = "- `chrome_*`: use the user's own Chrome through the harness extension: their profile and sign-ins, so \
     pages that turn away an automated browser work, and what you do there is done as them. Each conversation can see only \
@@ -132,11 +163,13 @@ const CHROME: &str = "- `chrome_*`: use the user's own Chrome through the harnes
     Mouse and fill calls recheck that the owned tab and exact target are still valid before they dispatch; a structured \
     `dispatched` result means input was sent, not that the site completed the action. Read or wait for its outcome. A lost browser \
     connection after an action means the outcome is unknown: check the page before any retry. Calls on one tab stay ordered; \
-    independent tabs can run concurrently. `type` batches ordinary text; use `key` for key handlers. Before anything that cannot \
+    independent tabs can run concurrently. `type` batches ordinary text; use `key` for key handlers. Use it for \
+    pages that need the user's sign-in or interaction, not for public pages `web_fetch` or `deepseek_fetch` can \
+    read. Before anything that cannot \
     be undone on the user's behalf (sending, buying, deleting, changing an account), ask.";
 
 /// Claude Code tools the harness has no counterpart of.
-const MISSING: &str = "`WebSearch`, `TodoWrite`, `NotebookEdit`";
+const MISSING: &str = "`TodoWrite`, `NotebookEdit`";
 
 /// The main agent's system prompt, for the tools in `tools`.
 pub fn main(tools: &ToolRegistry) -> String {
@@ -145,7 +178,11 @@ pub fn main(tools: &ToolRegistry) -> String {
         section.push_str("\n\n");
         section.push_str(&claude_code_names(tools.names().collect()));
     }
-    let prompt = TEMPLATE.replace("{{tools}}", &section).replace("{{environment}}", &environment());
+    let code_mode = if tools.get("code").is_some() { CODE_MODE } else { "" };
+    let prompt = TEMPLATE
+        .replace("{{tools}}", &section)
+        .replace("{{environment}}", &environment())
+        .replace("{{code_mode}}", code_mode);
     prompt + &user_notes() + &project_notes(&crate::tools::workdir::get())
 }
 
@@ -493,6 +530,16 @@ mod tests {
     }
 
     #[test]
+    fn explains_code_mode_only_when_the_tool_is_registered() {
+        let mut tools = ToolRegistry::with_defaults(FileTracker::default());
+        assert!(!main(&tools).contains("# Code mode"));
+        tools.register(Named("code"));
+        let prompt = main(&tools);
+        assert!(prompt.contains("# Code mode") && prompt.contains("- `code`: "), "{prompt}");
+        assert!(!prompt.contains("{{"), "{prompt}");
+    }
+
+    #[test]
     fn maps_claude_code_tool_names() {
         let mut tools = ToolRegistry::with_defaults(FileTracker::default());
         assert!(!main(&tools).contains("written for Claude Code"), "nothing written for it to load");
@@ -500,7 +547,8 @@ mod tests {
         let prompt = main(&tools);
         assert!(prompt.contains("`Bash` is `bash`") && prompt.contains("`Glob` or `LS` is `glob`"), "{prompt}");
         assert!(prompt.contains("`Skill` is `skill`") && !prompt.contains("`Task` is"), "only registered tools");
-        assert!(prompt.contains("`WebSearch`"));
+        assert!(prompt.contains("`WebSearch` is `deepseek_search`"), "{prompt}");
+        assert!(prompt.contains("`TodoWrite`") && prompt.contains("`NotebookEdit`"));
         let mut def = crate::subagent::explore();
         assert!(!subagent(&def).contains("Claude Code"));
         def.name = "p:x".into();

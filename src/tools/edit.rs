@@ -145,10 +145,10 @@ impl Tool for EditTool {
             }
         };
         crate::session::checkpoint::before_change(path).await;
-        if let Err(e) = tokio::fs::write(path, &after).await {
+        if let Err(e) = super::write_atomic(path, after.as_bytes()).await {
             return ToolOutput::error(format!("Cannot write {}: {e}", input.path));
         }
-        self.files.record(path);
+        self.files.record_edited(path);
 
         let line = before[..before.find(&old).unwrap_or(0)].matches('\n').count() + 1;
         let summary = match found {

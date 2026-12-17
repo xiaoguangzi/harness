@@ -270,19 +270,24 @@ fn attach_text(mention: &Mention, size: u64, files: &FileTracker) -> Result<Atta
     }
     let text = String::from_utf8_lossy(&bytes);
     let total = text.lines().count();
-    let (body, label, attr) = match mention.lines {
+    let (body, label, attr, whole) = match mention.lines {
         Some((start, end)) => {
             let body = number_lines(&text, start, end - start + 1)?;
             let end = end.min(total);
-            (body, format!("{} (lines {start}-{end})", mention.path), format!(" lines=\"{start}-{end}\""))
+            let whole = start == 1 && end >= total;
+            (body, format!("{} (lines {start}-{end})", mention.path), format!(" lines=\"{start}-{end}\""), whole)
         }
-        None if text.is_empty() => ("(empty file)\n".to_string(), format!("{} (empty)", mention.path), String::new()),
+        None if text.is_empty() => ("(empty file)\n".to_string(), format!("{} (empty)", mention.path), String::new(), true),
         None => {
             let body = number_lines(&text, 1, MAX_TEXT_LINES)?;
-            (body, format!("{} ({total} lines)", mention.path), String::new())
+            (body, format!("{} ({total} lines)", mention.path), String::new(), total <= MAX_TEXT_LINES)
         }
     };
-    files.record(path);
+    if whole {
+        files.record(path);
+    } else {
+        files.record_partial(path);
+    }
     Ok(Attachment {
         label,
         blocks: vec![json!({
@@ -313,7 +318,11 @@ pub fn reattach(path: &Path, max_bytes: usize, files: &FileTracker) -> Option<Va
         true => (format!(" lines=\"1-{shown}\""), format!("... ({total} lines in all; read the rest if you need it)\n")),
         false => (String::new(), String::new()),
     };
-    files.record(path);
+    if shown >= total {
+        files.record(path);
+    } else {
+        files.record_partial(path);
+    }
     Some(json!({"type": "text", "text": format!("<file path=\"{name}\"{attr}>\n{body}{note}</file>")}))
 }
 

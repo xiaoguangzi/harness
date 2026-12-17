@@ -407,30 +407,90 @@ impl Stamp {
 
 #[derive(Default)]
 struct Seen {
-    files: HashMap<PathBuf, (Option<Stamp>, u64)>,
+    files: HashMap<PathBuf, SeenFile>,
     counter: u64,
     /// The `AGENTS.md` files of subdirectories the model was shown.
     notes: HashSet<PathBuf>,
 }
 
+struct SeenFile {
+    stamp: Option<Stamp>,
+    /// When it was recorded, larger being later.
+    at: u64,
+    /// Whether the model was shown all of the file, not just some lines.
+    whole: bool,
+}
+
 impl FileTracker {
+    /// One key for every name a file has: absolute, without `.` or `..`,
+    /// with symlinks resolved. A path that does not exist yet resolves its
+    /// nearest existing ancestor and keeps the rest lexically.
     fn key(path: &Path) -> PathBuf {
-        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(canonical) = std::fs::canonicalize(&absolute) {
+            return canonical;
+        }
+        let mut rest = Vec::new();
+        let mut current = absolute.as_path();
+        while let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
+            rest.push(name.to_os_string());
+            current = parent;
+            if let Ok(mut canonical) = std::fs::canonicalize(current) {
+                for part in rest.iter().rev() {
+                    match part.as_os_str() {
+                        s if s == "." => {}
+                        s if s == ".." => {
+                            canonical.pop();
+                        }
+                        _ => canonical.push(part),
+                    }
+                }
+                return canonical;
+            }
+        }
+        absolute
     }
 
+    /// Records `path` as read in full.
     pub fn record(&self, path: &Path) {
+        self.record_seen(path, true);
+    }
+
+    /// Records `path` as read, but not in full: only some of its lines
+    /// were shown, so `write` must still refuse to overwrite it.
+    pub fn record_partial(&self, path: &Path) {
+        self.record_seen(path, false);
+    }
+
+    fn record_seen(&self, path: &Path, whole: bool) {
         let stamp = Stamp::of(path);
+        let key = Self::key(path);
         let mut seen = self.seen.lock().unwrap();
         seen.counter += 1;
-        let entry = (stamp, seen.counter);
-        seen.files.insert(Self::key(path), entry);
+        let at = seen.counter;
+        // A partial read of a file that was already read whole (and has
+        // not changed) does not unsee the rest.
+        let whole = whole || seen.files.get(&key).is_some_and(|f| f.stamp == stamp && f.whole);
+        seen.files.insert(key, SeenFile { stamp, at, whole });
+    }
+
+    /// Records `path` after `edit` changed it: the model saw the rest of it
+    /// before only if it had read the whole file.
+    pub fn record_edited(&self, path: &Path) {
+        let stamp = Stamp::of(path);
+        let key = Self::key(path);
+        let mut seen = self.seen.lock().unwrap();
+        seen.counter += 1;
+        let at = seen.counter;
+        let whole = seen.files.get(&key).is_some_and(|f| f.whole);
+        seen.files.insert(key, SeenFile { stamp, at, whole });
     }
 
     /// The `n` files recorded most recently, most recent first, as
     /// absolute paths.
     pub fn recent(&self, n: usize) -> Vec<PathBuf> {
         let seen = self.seen.lock().unwrap();
-        let mut files: Vec<(&PathBuf, u64)> = seen.files.iter().map(|(path, (_, at))| (path, *at)).collect();
+        let mut files: Vec<(&PathBuf, u64)> = seen.files.iter().map(|(path, f)| (path, f.at)).collect();
         files.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
         files.into_iter().take(n).map(|(path, _)| path.clone()).collect()
     }
@@ -448,7 +508,8 @@ impl FileTracker {
     /// yet, outermost first; they count as shown from now on.
     pub fn new_notes(&self, root: &Path, file: &Path) -> Vec<PathBuf> {
         let file = Self::key(file);
-        let Ok(inside) = file.strip_prefix(root) else { return Vec::new() };
+        let root_key = Self::key(root);
+        let Ok(inside) = file.strip_prefix(&root_key) else { return Vec::new() };
         let dirs: Vec<PathBuf> =
             inside.parent().into_iter().flat_map(Path::ancestors).filter(|d| !d.as_os_str().is_empty()).map(|d| root.join(d)).collect();
         let mut seen = self.seen.lock().unwrap();
@@ -470,6 +531,17 @@ impl FileTracker {
 
     /// Ok for a new file, or for an existing file read since it last changed.
     pub fn check_writable(&self, path: &Path) -> Result<(), String> {
+        self.check_writable_with(path, false)
+    }
+
+    /// Like [`FileTracker::check_writable`], and the whole file must have
+    /// been read: `write` replaces everything, so part of it the model was
+    /// not shown would be lost unseen.
+    pub fn check_writable_whole(&self, path: &Path) -> Result<(), String> {
+        self.check_writable_with(path, true)
+    }
+
+    fn check_writable_with(&self, path: &Path, whole: bool) -> Result<(), String> {
         if !path.exists() {
             return Ok(());
         }
@@ -479,12 +551,119 @@ impl FileTracker {
                 "{} already exists; read it with the `read` tool before changing it",
                 path.display()
             )),
-            Some((seen, _)) if *seen != now => Err(format!(
+            Some(seen) if seen.stamp != now => Err(format!(
                 "{} changed since it was last read (another agent, a command or the user may have \
                  changed it); read it again before changing it",
                 path.display()
             )),
+            Some(seen) if whole && !seen.whole => Err(format!(
+                "{} was only partly read; read all of it with the `read` tool before replacing it \
+                 with `write` (or use `edit` for part of it)",
+                path.display()
+            )),
             Some(_) => Ok(()),
         }
+    }
+}
+
+/// Writes `contents` to `path` through a temporary file in the same
+/// directory and a rename, so the file is never seen half written. A
+/// symlink is followed, and an existing file keeps its permissions.
+pub(crate) async fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| {
+            std::fs::read_link(path)
+                .map(|link| match link.is_absolute() {
+                    true => link,
+                    false => path.parent().unwrap_or(Path::new(".")).join(link),
+                })
+                .unwrap_or_else(|_| path.to_path_buf())
+        }),
+        _ => path.to_path_buf(),
+    };
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = target.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let result = async {
+        let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&temp).await?;
+        file.write_all(contents).await?;
+        drop(file);
+        if let Some(permissions) = permissions {
+            tokio::fs::set_permissions(&temp, permissions).await?;
+        }
+        tokio::fs::rename(&temp, &target).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_file_has_one_key_through_dot_dot_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "v0").unwrap();
+        let files = FileTracker::default();
+        files.record(&file);
+
+        assert!(files.check_writable(&sub.join("..").join("f.txt")).is_ok(), "`..` names the same file");
+        assert_eq!(FileTracker::key(&file.join(".")), FileTracker::key(&file), "`.` too");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(files.check_writable(&link).is_ok(), "a symlink names the same file");
+            files.record(&link);
+            assert!(files.check_writable(&file).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn atomic_write_keeps_permissions_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_atomic(&file, b"new").await.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            write_atomic(&link, b"through the link").await.unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "through the link");
+        }
+        #[cfg(not(unix))]
+        {
+            write_atomic(&file, b"new").await.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }
