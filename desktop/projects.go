@@ -12,12 +12,15 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// projectState is the window state kept for a project while another one is
-// active: its last task and session lists, the open conversation, drafts,
-// picker choices, and the server details shown in the header.
+// projectLists is a single snapshot of the two lists used to decide
+// whether a conversation belongs under running tasks or saved history.
+type projectLists struct {
+	tasks    []TaskSummary
+	sessions []SessionSummary
+}
+
+// projectState is the window state kept while another project is active.
 type projectState struct {
-	tasks          []TaskSummary
-	sessions       []SessionSummary
 	selected       int64
 	status         statusInfo
 	query          string
@@ -48,6 +51,10 @@ type project struct {
 	phaseSig   *ui.Signal[string]
 	runningSig *ui.Signal[int]
 	waitingSig *ui.Signal[int]
+	sendingSig *ui.Signal[int] // pending message POSTs across this project’s drafts
+	lists      *ui.Signal[projectLists]
+	expanded   *ui.Signal[bool]
+	collapsed  *ui.Signal[bool]
 
 	mu       sync.Mutex
 	dir      string
@@ -57,8 +64,10 @@ type project struct {
 	starting bool
 	startGen int
 
-	// state changes on the UI thread alone.
-	state projectState
+	// Only deliberate navigation inside this project supersedes a new chat
+	// request. Switching projects does not change this value.
+	lastNavigation uint64
+	state          projectState
 }
 
 func (p *project) dirValue() string {
@@ -136,17 +145,6 @@ func (a *app) findProject(key string) *project {
 	return nil
 }
 
-func (a *app) findProjectByDir(dir string) *project {
-	a.projectsMu.Lock()
-	defer a.projectsMu.Unlock()
-	for _, p := range a.projects {
-		if p.dirValue() == dir {
-			return p
-		}
-	}
-	return nil
-}
-
 func (a *app) setProjects(list []*project) {
 	a.projectsMu.Lock()
 	a.projects = list
@@ -186,6 +184,10 @@ func (a *app) newProject(dir string) *project {
 		phaseSig:   ui.NewSignal(""),
 		runningSig: ui.NewSignal(0),
 		waitingSig: ui.NewSignal(0),
+		sendingSig: ui.NewSignal(0),
+		lists:      ui.NewSignalFunc(projectLists{}, nil),
+		expanded:   ui.NewSignal(false),
+		collapsed:  ui.NewSignal(false),
 	}
 	return p
 }
@@ -244,20 +246,48 @@ func (a *app) initProjects() {
 	a.setProjects(list)
 }
 
-// openProjectDir opens a workspace as a project, or switches to it when it
-// is already open.
-func (a *app) openProjectDir(dir string) {
-	dir = cleanProjectDir(dir)
-	if dir == "" {
+// openProjectDirs adds a whole picker selection at once. Activate only the
+// first folder so that adding a batch never replays intermediate chats.
+func (a *app) openProjectDirs(dirs []string) {
+	list := a.allProjects()
+	byDir := make(map[string]*project, len(list))
+	for _, p := range list {
+		byDir[p.dirValue()] = p
+	}
+	firstNew := len(list)
+	var target *project
+	for _, dir := range dirs {
+		dir = cleanProjectDir(dir)
+		if dir == "" {
+			continue
+		}
+		p := byDir[dir]
+		if p == nil {
+			p = a.newProject(dir)
+			byDir[dir] = p
+			list = append(list, p)
+		}
+		p.collapsed.Set(false)
+		if target == nil {
+			target = p
+		}
+	}
+	if target == nil {
 		return
 	}
-	if p := a.findProjectByDir(dir); p != nil {
-		a.switchProject(p)
-		return
+	a.sidebarOpen.Set(true)
+	if len(list) > firstNew {
+		a.setProjects(list)
 	}
-	p := a.newProject(dir)
-	a.setProjects(append(a.allProjects(), p))
-	a.switchProject(p)
+	switched := target != a.activeProject() && a.switchProject(target)
+	for _, p := range list[firstNew:] {
+		if p != a.activeProject() {
+			a.startProject(p)
+		}
+	}
+	if !switched && len(list) > firstNew {
+		a.persistPreferences()
+	}
 }
 
 // saveProjectState copies the active project's window state into its
@@ -269,8 +299,7 @@ func (a *app) saveProjectState(p *project) {
 	}
 	a.saveDraft()
 	st := &p.state
-	st.tasks = a.tasks.Peek()
-	st.sessions = a.sessions.Peek()
+	p.lists.Set(projectLists{a.tasks.Peek(), a.sessions.Peek()})
 	st.selected = a.selected.Peek()
 	st.status = a.status.Peek()
 	st.query = a.query.Peek()
@@ -296,8 +325,9 @@ func (a *app) saveProjectState(p *project) {
 func (a *app) restoreProjectState(p *project) {
 	st := &p.state
 	a.workspace.Set(p.dirValue())
-	a.tasks.Set(st.tasks)
-	a.sessions.Set(st.sessions)
+	lists := p.lists.Peek()
+	a.tasks.Set(lists.tasks)
+	a.sessions.Set(lists.sessions)
 	a.selected.Set(st.selected)
 	a.status.Set(st.status)
 	a.query.Set(st.query)
@@ -325,7 +355,6 @@ func (a *app) restoreProjectState(p *project) {
 	a.draftEditor.Update(func(key uint64) uint64 { return key + 1 })
 	a.loadingChat.Set(st.selected != 0)
 	a.opening.Set(false)
-	a.busy.Set(false)
 	a.mu.Lock()
 	a.lastSeq = -1
 	a.streamTask = 0
@@ -402,13 +431,8 @@ func (a *app) clearProjectUI() {
 }
 
 // switchProject saves the current project, loads the target's state, and
-// resumes or starts its server. It returns false when the switch was
-// refused, such as while a message is being sent.
+// resumes or starts its server. Pending sends stay with the outgoing draft.
 func (a *app) switchProject(p *project) bool {
-	if a.busy.Peek() {
-		a.toast("消息正在发送，请稍候再切换项目")
-		return false
-	}
 	cur := a.activeProject()
 	if p == cur {
 		return true
@@ -434,6 +458,7 @@ func (a *app) switchProject(p *project) bool {
 		a.persistPreferences()
 		return true
 	}
+	p.collapsed.Set(false)
 	a.activeProjectKeySig.Set(p.key)
 	a.restoreProjectState(p)
 	cl := p.client()
@@ -549,10 +574,10 @@ func (a *app) startProject(p *project) {
 				a.phase.Set("ready")
 				a.banner.Set("")
 				a.openProjectLanding(p)
-				a.refresh()
 				a.refreshGit()
 				a.refreshGitIndex()
 			}
+			a.refreshProject(p)
 			a.persistPreferences()
 		})
 	}()
@@ -569,6 +594,14 @@ func (a *app) storeProjectInfo(p *project, info *Info) {
 	p.state.configPath = info.Config.Path
 	if active := info.Config.Active; active != nil {
 		p.state.models = active.Models
+		// A project started in the background can receive a message as soon
+		// as the user switches to it, before the next info request returns.
+		if p.state.modelChoice == "" {
+			p.state.modelChoice = active.DefaultModel
+		}
+		if p.state.selected == 0 && p.state.subagentChoice == "" {
+			p.state.subagentChoice = active.SubagentModel
+		}
 	}
 }
 
@@ -759,6 +792,9 @@ func (a *app) restartProject(p *project) {
 	a.stopProjectWatchers(p)
 	a.clearProjectNotifications(p)
 	p.state = projectState{}
+	p.sendingSig.Set(0)
+	p.lists.Set(projectLists{})
+	a.updateProjectCounts(p, nil)
 	// Keep the project marked as starting while the old process stops, so a
 	// quick switch back cannot launch a second server alongside it.
 	p.mu.Lock()
@@ -810,7 +846,7 @@ func (a *app) closeProject(p *project) {
 		return
 	}
 	isActive := a.activeProject() == p
-	if isActive && a.busy.Peek() {
+	if p.sendingSig.Peek() > 0 {
 		a.toast("消息正在发送，请稍候再关闭项目")
 		return
 	}

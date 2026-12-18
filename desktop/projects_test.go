@@ -58,9 +58,11 @@ func TestSwitchProjectSavesAndRestoresIndependentState(t *testing.T) {
 	a.drafts[77] = conversationDraft{text: "other alpha draft"}
 
 	// Project two has its own saved state.
+	p2.lists.Set(projectLists{
+		tasks:    []TaskSummary{{ID: 2, Title: "beta task", Status: "idle"}},
+		sessions: []SessionSummary{{ID: "s-beta", Title: "beta history"}},
+	})
 	p2.state = projectState{
-		tasks:        []TaskSummary{{ID: 2, Title: "beta task", Status: "idle"}},
-		sessions:     []SessionSummary{{ID: "s-beta", Title: "beta history"}},
 		selected:     0,
 		status:       statusInfo{},
 		query:        "beta",
@@ -145,25 +147,127 @@ func TestSwitchProjectSavesAndRestoresIndependentState(t *testing.T) {
 	}
 }
 
-func TestSwitchProjectRefusedWhileSending(t *testing.T) {
+// Pump asynchronous server replies on the same thread as the UI.
+func projectUpdates(t *testing.T, a *app) func(func() bool) {
+	t.Helper()
+	updates := make(chan func(), 256)
+	a.postTest = func(fn func()) { updates <- fn }
+	return func(done func() bool) {
+		t.Helper()
+		timeout := time.After(10 * time.Second)
+		for !done() {
+			select {
+			case fn := <-updates:
+				fn()
+			case <-timeout:
+				t.Fatalf("timed out in %s: phase=%s, status=%+v, error=%s",
+					a.workspace.Peek(), a.phase.Peek(), a.status.Peek(), a.sendError.Peek())
+			}
+		}
+	}
+}
+
+func TestConcurrentProjectSends(t *testing.T) {
 	a := testApp()
+	pump := projectUpdates(t, a)
+	defer a.shutdown()
 	root := t.TempDir()
-	p1 := readyTestProject(t, a, filepath.Join(root, "one"))
-	p2 := readyTestProject(t, a, filepath.Join(root, "two"))
-	a.setProjects([]*project{p1, p2})
-	a.setActiveProject(p1)
-	a.activeProjectKeySig.Set(p1.key)
-	a.restoreProjectState(p1)
-	a.busy.Set(true)
-	if a.switchProject(p2) {
-		t.Fatal("switched projects while a message was being sent")
+	var projects []*project
+	received := make(chan string, 4)
+	var replies []chan struct{}
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		reply := make(chan struct{}, 1)
+		replies = append(replies, reply)
+		summary := TaskSummary{ID: 1, Title: name + " chat", Status: "idle", SessionID: name}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "POST" && r.URL.Path == "/api/tasks":
+				var body struct{ Prompt string }
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				received <- name + ":" + body.Prompt
+				<-reply
+				if name == "beta" {
+					http.Error(w, "beta failed", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(summary)
+			case r.URL.Path == "/api/tasks/1":
+				_ = json.NewEncoder(w).Encode(summary)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(func() { close(reply) })
+		p := a.newProject(filepath.Join(root, name))
+		p.phase, p.cl = "ready", newClient(srv.URL, "")
+		projects = append(projects, p)
 	}
-	if a.activeProject() != p1 {
-		t.Fatal("active project changed while sending")
+	a.setProjects(projects)
+	a.switchProject(projects[0])
+	tt := ui.NewTester(a.view, 1100, 760)
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
 	}
-	a.busy.Set(false)
-	if !a.switchProject(p2) {
-		t.Fatal("switch refused after sending finished")
+	// No server may acknowledge a request until all three have received one.
+	for i, name := range []string{"alpha", "beta", "gamma"} {
+		if i != 0 {
+			click(name)
+		}
+		if err := tt.Focus("消息输入框"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Type("ask " + name)
+		tt.Key(0, ui.KeyEnter)
+		select {
+		case got := <-received:
+			if got != name+":ask "+name {
+				t.Fatalf("sent %q", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("could not submit %s while other projects were sending", name)
+		}
+		if !tt.HasText("发送中") || projects[i].sendingSig.Peek() != 1 {
+			t.Fatalf("missing pending send for %s", name)
+		}
+		if i == 0 {
+			a.draft.Set("next alpha message")
+		}
+	}
+	click("alpha")
+	if !a.busy.Peek() || a.draft.Peek() != "next alpha message" {
+		t.Fatal("switching lost the pending send or subsequent edits")
+	}
+	a.sendText("duplicate")
+	if projects[0].sendingSig.Peek() != 1 {
+		t.Fatal("duplicate send allowed")
+	}
+	// A background failure preserves its own draft. A background success
+	// selects the created chat there, without navigating the visible window.
+	replies[1] <- struct{}{}
+	replies[2] <- struct{}{}
+	pump(func() bool { return projects[1].sendingSig.Peek() == 0 && projects[2].sendingSig.Peek() == 0 })
+	if a.activeProject() != projects[0] || !a.busy.Peek() || a.selected.Peek() != 0 || a.sendError.Peek() != "" {
+		t.Fatal("a background callback changed the visible composer")
+	}
+	replies[0] <- struct{}{}
+	pump(func() bool { return !a.busy.Peek() })
+	if a.status.Peek().Title != "alpha chat" || a.draft.Peek() != "next alpha message" {
+		t.Fatal("returning before the response lost the new chat or later typing")
+	}
+	click("beta")
+	if a.busy.Peek() || a.draft.Peek() != "ask beta" || !strings.Contains(a.sendError.Peek(), "beta failed") {
+		t.Fatalf("wrong failed draft: %q %q", a.draft.Peek(), a.sendError.Peek())
+	}
+	click("gamma")
+	if a.selected.Peek() != 1 || a.status.Peek().Title != "gamma chat" || a.draft.Peek() != "" || a.sendError.Peek() != "" {
+		t.Fatal("wrong background conversation restored")
 	}
 }
 
@@ -374,7 +478,7 @@ func TestOpenNotificationTaskSwitchesProject(t *testing.T) {
 
 func TestRefreshProjectUpdatesBackgroundProjectAndNotifies(t *testing.T) {
 	a := testApp()
-	a.postSync = true
+	a.postTest = func(fn func()) { fn() }
 	dir := filepath.Join(t.TempDir(), "bg")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -425,10 +529,10 @@ func TestRefreshProjectUpdatesBackgroundProjectAndNotifies(t *testing.T) {
 	if key, id, ok := parseNotificationID(notificationID(notice)); !ok || key != p.key || id != 5 {
 		t.Fatalf("notice parse (%q, %d, %v)", key, id, ok)
 	}
-	if got := p.state.tasks; len(got) != 1 || got[0].Title != "后台任务" {
+	if got := p.lists.Peek().tasks; len(got) != 1 || got[0].Title != "后台任务" {
 		t.Fatalf("saved background tasks %#v", got)
 	}
-	if got := p.state.sessions; len(got) != 1 || got[0].ID != "s-bg" {
+	if got := p.lists.Peek().sessions; len(got) != 1 || got[0].ID != "s-bg" {
 		t.Fatalf("saved background sessions %#v", got)
 	}
 	if got := p.waitingSig.Peek(); got != 1 {
@@ -483,8 +587,8 @@ func TestSwitchProjectReloadsSelectedConversationAndDraft(t *testing.T) {
 	p.phase = "ready"
 	p.cl = newClient(srv.URL, "")
 	p.mu.Unlock()
+	p.lists.Set(projectLists{tasks: []TaskSummary{task}})
 	p.state = projectState{
-		tasks:    []TaskSummary{task},
 		selected: 7,
 		status:   statusInfo{ID: 7, Title: "保存的对话"},
 		drafts:   map[int64]conversationDraft{7: {text: "unsent while away"}},
@@ -564,5 +668,183 @@ func TestProjectSidebarWelcomeWhenNoProjects(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(tt.Texts(), " "), "服务未连接") {
 		t.Fatal("empty project state should not read as a failed server")
+	}
+}
+
+func TestProjectSidebarIndependentHistories(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	one := readyTestProject(t, a, filepath.Join(root, "alpha"))
+	two := readyTestProject(t, a, filepath.Join(root, "beta"))
+	a.setProjects([]*project{one, two})
+	a.switchProject(one)
+	defer a.cancelStream()
+	history := func(prefix string) []SessionSummary {
+		var sessions []SessionSummary
+		for i := 1; i <= 6; i++ {
+			sessions = append(sessions, SessionSummary{
+				ID: fmt.Sprint(i), Title: fmt.Sprintf("%s-%d", prefix, i), Updated: int64(7 - i),
+			})
+		}
+		return sessions
+	}
+	a.sessions.Set(history("first"))
+	tt := ui.NewTester(a.view, 1100, 800)
+	two.lists.Set(projectLists{sessions: history("second")})
+	tt.Frame()
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	if !tt.HasText("first-5") || !tt.HasText("second-5") || tt.HasText("first-6") || tt.HasText("second-6") {
+		t.Fatalf("unexpected recent rows %v", tt.Texts())
+	}
+	click("展开显示")
+	if !tt.HasText("first-6") || tt.HasText("second-6") || a.activeProject() != one {
+		t.Fatalf("expanding alpha changed beta: %v", tt.Texts())
+	}
+	if !tt.HasText("收起") {
+		t.Fatalf("expanded project missing collapse action: %v", tt.Texts())
+	}
+	click("收起")
+	if tt.HasText("first-6") || !tt.HasText("first-5") || a.projectCollapsed(one) {
+		t.Fatalf("collapse action did not fold recent rows: %v", tt.Texts())
+	}
+	click("展开显示")
+	click("alpha")
+	if tt.HasText("first-1") || !tt.HasText("second-1") {
+		t.Fatalf("collapsed group %v", tt.Texts())
+	}
+	a.query.Set("-6")
+	tt.Frame()
+	if !tt.HasText("first-6") || !tt.HasText("second-6") || tt.HasText("second-1") {
+		t.Fatalf("search missed hidden conversations: %v", tt.Texts())
+	}
+	a.query.Set("")
+	tt.Frame()
+	tt.HoldModifiers(ui.Cmd)
+	click("second-2")
+	tt.HoldModifiers(0)
+	if a.activeProject() != two || !a.sessionSelecting.Peek() || len(a.pickedSessionItems()) != 1 || a.pickedSessionItems()[0].Title != "second-2" {
+		t.Fatalf("selection crossed projects: %v", a.pickedSessionItems())
+	}
+	click("全选")
+	if len(a.pickedSessionItems()) != 6 {
+		t.Fatalf("select all: %v", a.pickedSessionItems())
+	}
+	click("完成")
+	click("alpha")
+	if !tt.HasText("first-6") || tt.HasText("second-6") {
+		t.Fatalf("per-project expansion lost after switch: %v", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) != 0 {
+		t.Errorf("untracked signals %v", u)
+	}
+}
+
+func TestSidebarRoutesMatchingTaskIDsToTheirOwnProjects(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	one := readyTestProject(t, a, filepath.Join(root, "alpha"))
+	two := readyTestProject(t, a, filepath.Join(root, "beta"))
+	a.setProjects([]*project{one, two})
+	id := int64(1)
+	for _, p := range []*project{one, two} {
+		name := filepath.Base(p.dirValue())
+		p.lists.Set(projectLists{
+			tasks:    []TaskSummary{{ID: id, Title: name + " task", Status: "running"}},
+			sessions: []SessionSummary{{ID: "saved", Task: &id, Title: name + " duplicate"}},
+		})
+	}
+	a.switchProject(one)
+	defer a.cancelStream()
+	a.selected.Set(id)
+	a.draft.Set("unfinished")
+	tt := ui.NewTester(a.view, 1100, 760)
+	if tt.HasText("alpha duplicate") || tt.HasText("beta duplicate") {
+		t.Fatalf("duplicated live conversations: %v", tt.Texts())
+	}
+	if err := tt.Click("beta task"); err != nil {
+		t.Fatal(err)
+	}
+	if a.activeProject() != two || a.status.Peek().Title != "beta task" || a.client() != two.client() || a.draft.Peek() != "" {
+		t.Fatalf("wrong project or task: %s, %#v", a.workspace.Peek(), a.status.Peek())
+	}
+	if err := tt.Click("alpha task"); err != nil {
+		t.Fatal(err)
+	}
+	if a.activeProject() != one || a.status.Peek().Title != "alpha task" || a.draft.Peek() != "unfinished" {
+		t.Fatal("failed to return to alpha's task and draft")
+	}
+}
+
+func TestSecondInstanceProjectDirectory(t *testing.T) {
+	t.Setenv("HARNESS_DESKTOP_URL", "")
+	t.Setenv("HARNESS_DESKTOP_DIR", "/ignore")
+	cwd := t.TempDir()
+	if dir := secondInstanceDir([]string{"--dir", "other project"}, cwd); dir != filepath.Join(cwd, "other project") {
+		t.Fatalf("relative project resolved to %q", dir)
+	}
+	if dir := secondInstanceDir([]string{"--dir=" + cwd}, "/"); dir != cwd {
+		t.Fatalf("absolute project resolved to %q", dir)
+	}
+	if dir := secondInstanceDir(nil, cwd); dir != "" {
+		t.Fatalf("reactivation should keep the current project, got %q", dir)
+	}
+}
+
+func TestSidebarResumesHistoryOnItsOwnServer(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	one := readyTestProject(t, a, filepath.Join(root, "alpha"))
+	two := readyTestProject(t, a, filepath.Join(root, "beta"))
+	requests := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			requests <- r.URL.Path
+			_ = json.NewEncoder(w).Encode(TaskSummary{ID: 1, Title: "beta history", SessionID: "saved"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	two.cl = newClient(server.URL, "")
+	two.lists.Set(projectLists{sessions: []SessionSummary{{ID: "saved", Title: "beta history"}}})
+	a.setProjects([]*project{one, two})
+	a.setActiveProject(one)
+	a.activeProjectKeySig.Set(one.key)
+	a.restoreProjectState(one)
+	a.setClient(one.client())
+	a.status.Set(statusInfo{ID: 1, SessionID: "saved", Title: "alpha history"})
+	a.selected.Set(1)
+	updates := make(chan func(), 32)
+	a.postTest = func(fn func()) { updates <- fn }
+	defer a.cancelStream()
+	tt := ui.NewTester(a.view, 1100, 760)
+	if err := tt.Click("beta history"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case path := <-requests:
+		if path != "/api/sessions/saved/resume" {
+			t.Fatalf("wrong resume request %s", path)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("beta did not receive the resume request")
+	}
+	timeout := time.After(3 * time.Second)
+	for a.opening.Peek() {
+		select {
+		case fn := <-updates:
+			fn()
+		case <-timeout:
+			t.Fatal("resume did not finish")
+		}
+	}
+	if a.activeProject() != two || a.status.Peek().Title != "beta history" || a.selected.Peek() != 1 {
+		t.Fatalf("wrong resumed conversation: %s, %#v", a.workspace.Peek(), a.status.Peek())
 	}
 }

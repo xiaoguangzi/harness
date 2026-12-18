@@ -145,7 +145,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 
 ## 桌面端
 
-`desktop/` 是用 Go 和 [MyGo](https://github.com/egoist/mygo) 写的原生桌面客户端，界面由 MyGo 自己绘制，不含 webview，也没有 JavaScript 前端。它可以同时打开多个项目，每个项目有自己的 `harness --web` 服务器（启动时带上 `--server` 的项目则连接到已运行的服务器）；切换项目会保留各自的任务、当前对话、草稿和模型选择，后台项目的任务继续运行。侧栏列出已打开的项目并显示运行中、待处理的数量；用 ⌘O 或文件夹选择器打开项目，在项目菜单里关闭项目，下次启动时会恢复上次打开的项目。它在侧栏列出任务和历史会话，流式显示任务的 Markdown 回复、可折叠的工具卡片、权限按钮和 `ask_user_question` 表单，并能在输入框中开始、继续和停止任务。应用保持单实例并带有原生菜单。
+`desktop/` 是用 Go 和 [MyGo](https://github.com/egoist/mygo) 写的原生桌面客户端，界面由 MyGo 自己绘制，不含 webview，也没有 JavaScript 前端。它可以同时打开多个项目，每个项目有自己的 `harness --web` 服务器（启动时带上 `--server` 的项目则连接到已运行的服务器）；切换项目会保留各自的任务、当前对话、草稿和模型选择，后台项目的任务继续运行。用 ⌘O 或侧栏的「+ 打开项目…」可一次添加多个文件夹。按回车发送后，即使项目仍显示「发送中」，也可以立即切换到其他项目发起并行对话。多个项目同时打开时，侧栏按项目列出最近五条对话，运行中和待处理的任务优先显示。点「展开显示」查看更多，点任意对话直接进入所属项目。右键项目可关闭，下次本地启动会恢复各项目的会话列表。桌面端流式显示任务的 Markdown 回复、可折叠的工具卡片、权限按钮和 `ask_user_question` 表单，并能在输入框中开始、继续和停止任务。应用保持单实例并带有原生菜单。
 
 任务完成或出错时，应用会发送桌面通知；有操作待批准或问题待回答时，也会按任务归并提醒，所有已打开项目都适用。点击通知会切换到对应项目，打开该任务并定位到最新内容。macOS 需运行打包后的 `.app`，并在系统设置中允许 Harness 发送通知；系统通知不可用或被拒绝时，应用会改用界面提示并提醒窗口注意。**设置 → 通知** 可以开关桌面通知、查看系统权限状态、打开 macOS 通知设置并发送测试通知；偏好保存在本机（macOS 为 `~/Library/Application Support/Harness/preferences.json`），不写入 harness 的 `settings.json`，改动立即生效。
 
@@ -201,6 +201,7 @@ go tool mygo build -skip-dmg   # 生成 build/Harness.app
 | `context_window` | 模型的上下文窗口（token 数）：顶层、按 provider 或按模型设置；会话在窗口占满前会被[压缩](#上下文压缩)。不设置时，常见模型用它们自己的窗口（Claude Opus 4.6 及以后、Sonnet 4.6 及以后、Haiku 5.5 和 Fable 为 1M；更早的 Claude 模型为 200k；GPT-5 为 400k；网关加了前缀如 `anthropic/claude-…` 也能识别），其他模型为 `200000`；网关允许的更小时请手动设置 |
 | `effort` | 顶层或按模型设置：`low`、`medium`、`high`（默认）、`xhigh` 或 `max`。以 Anthropic 的 `output_config.effort` 或 OpenAI 的 `reasoning.effort` 发送；`extra_body` 仍可覆盖它，例如对不支持 effort 的模型用 `{"output_config": null}` |
 | `extra_body` | 合并进每个请求体，也可按模型设置；`null` 会移除默认键，例如对不支持自适应思考的模型用 `{"thinking": null}`，或对拒绝加密推理的网关用 `{"include": null}` |
+| `multimodal` | 按模型设置，默认 `true`：该模型是否接受图片和 PDF。设为 `false` 后，用户发送的图片/PDF 会被拦截并提示；工具返回的图片/PDF 在请求里替换为文字占位。桌面端供应商对话框和 Web 模型配置页都能按模型编辑 `max_tokens`、`context_window`、`effort`、`price`、`extra_body` 和 `multimodal` |
 | `fallbacks`、`eager_input_streaming` | 仅 Anthropic 的 API 特性；`api.anthropic.com` 默认开启，网关默认关闭 |
 | `advisor` | 仅 Anthropic：设置了顾问时请求带上 [advisor](#顾问advisor) 工具。`api.anthropic.com` 默认开启，网关默认关闭（网关可能不转发它） |
 | `tool_result_media` | 仅 Anthropic：工具返回的图片和 PDF（`read`、MCP 工具）放在 `tool_result` 里。`api.anthropic.com` 默认开启；网关默认关闭，此时它们放在同一条消息里、紧跟工具结果之后，因为很多网关会丢掉工具结果里的图片 |

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -21,14 +22,35 @@ type flags struct {
 	token   string
 }
 
+func (f *flags) bind(fs *flag.FlagSet) {
+	fs.StringVar(&f.dir, "dir", os.Getenv("HARNESS_DESKTOP_DIR"), "workspace directory to run harness in")
+	fs.StringVar(&f.harness, "harness", os.Getenv("HARNESS_BIN"), "path to the harness program")
+	fs.StringVar(&f.server, "server", os.Getenv("HARNESS_DESKTOP_URL"), "attach to a running harness web server instead of starting one")
+	fs.StringVar(&f.token, "token", os.Getenv("HARNESS_DESKTOP_TOKEN"), "token of the server given with --server")
+}
+
 func parseFlags() flags {
 	var f flags
-	flag.StringVar(&f.dir, "dir", os.Getenv("HARNESS_DESKTOP_DIR"), "workspace directory to run harness in")
-	flag.StringVar(&f.harness, "harness", os.Getenv("HARNESS_BIN"), "path to the harness program")
-	flag.StringVar(&f.server, "server", os.Getenv("HARNESS_DESKTOP_URL"), "attach to a running harness web server instead of starting one")
-	flag.StringVar(&f.token, "token", os.Getenv("HARNESS_DESKTOP_TOKEN"), "token of the server given with --server")
+	f.bind(flag.CommandLine)
 	flag.Parse()
 	return f
+}
+
+// MyGo forwards the second launch's arguments without argv[0]. Only an
+// explicit directory should change projects when reactivating the window.
+func secondInstanceDir(args []string, cwd string) string {
+	fs := flag.NewFlagSet("Harness", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var f flags
+	f.bind(fs)
+	f.dir = ""
+	if fs.Parse(args) != nil || f.dir == "" || f.server != "" {
+		return ""
+	}
+	if !filepath.IsAbs(f.dir) {
+		return filepath.Join(cwd, f.dir)
+	}
+	return f.dir
 }
 
 func (a *app) chooseWorkspace() {
@@ -38,6 +60,8 @@ func (a *app) chooseWorkspace() {
 			Title:       "选择项目",
 			ButtonLabel: "打开",
 			Directory:   true,
+			Multiple:    true,
+			Message:     "可同时选择多个项目文件夹",
 		})
 		if err != nil {
 			a.toast(err.Error())
@@ -46,10 +70,7 @@ func (a *app) chooseWorkspace() {
 		if len(paths) == 0 {
 			return
 		}
-		dir := paths[0]
-		a.post(func() {
-			a.openProjectDir(dir)
-		})
+		a.post(func() { a.openProjectDirs(paths) })
 	}()
 }
 
@@ -132,6 +153,14 @@ func (a *app) menu() *mygo.Menu {
 
 func main() {
 	f := parseFlags()
+	if f.harness == "" {
+		exe, _ := os.Executable()
+		f.harness = checkoutHarness(filepath.Dir(exe))
+		if f.harness == "" && filepath.Base(exe) == "desktop" {
+			cwd, _ := os.Getwd()
+			f.harness = checkoutHarness(cwd)
+		}
+	}
 	opts := backendOptions{
 		Workspace:  f.dir,
 		HarnessBin: f.harness,
@@ -176,12 +205,15 @@ func main() {
 		return
 	}
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
+		dir := secondInstanceDir(args, workingDir)
 		a.post(func() {
 			if a.win != nil {
 				a.win.Show()
 				a.win.Focus()
 			}
-			if _, id, _ := a.pendingNotification(); id != 0 {
+			if dir != "" {
+				a.openProjectDirs([]string{dir})
+			} else if _, id, _ := a.pendingNotification(); id != 0 {
 				a.openNotificationTask(id)
 			}
 		})

@@ -81,3 +81,26 @@ func TestResolveHarnessBinarySkipsSelf(t *testing.T) {
 		t.Fatalf("HARNESS_BIN pointing at the desktop app was accepted")
 	}
 }
+
+func TestCheckoutHarnessOutsideWorkspace(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "desktop")
+	bin := filepath.Join(root, "target", "release", "harness")
+	for _, d := range []string{dir, filepath.Dir(bin)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkoutHarness(dir); got != "" {
+		t.Fatalf("unrelated desktop directory picked %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module harness/desktop\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkoutHarness(dir); got != bin {
+		t.Fatalf("checkout harness = %q, want %q", got, bin)
+	}
+}

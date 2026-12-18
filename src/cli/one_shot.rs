@@ -43,7 +43,8 @@ pub(super) async fn run(
     }
     let prompt = prompt?;
     let mut term = Terminal::new(out.clone());
-    let attached = turn::attachments(line, &[], &env.files);
+    let multimodal = agent.client().multimodal();
+    let attached = turn::attachments(line, &[], &env.files, multimodal);
     let (content, title) = turn::prompt_content(agent, line, &prompt, attached, out);
     // The turns' outcomes are already shown.
     let mut result = turn::run_shown(agent, content, title, out, &mut term, recorder.as_mut(), None).await;
@@ -87,7 +88,7 @@ async fn run_json(
     let mut result = match prompt {
         Ok(prompt) => {
             agent.set_prompt_label(line);
-            let content = turn::attachments(line, &[], files).into_content(&prompt);
+            let content = turn::attachments(line, &[], files, agent.client().multimodal()).into_content(&prompt);
             run_turn(agent, content, &mut events, &mut interrupted).await
         }
         Err(e) => Err(e),

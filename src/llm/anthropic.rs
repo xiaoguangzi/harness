@@ -143,10 +143,14 @@ fn build_body(target: &Target<'_>, system: &str, tools: &[ToolDef], messages: &[
         tools.push(advisor::tool(model));
     }
     let media_inside = target.tool_result_media();
+    let multimodal = target.multimodal();
     let messages: Vec<Value> = messages
         .iter()
         .filter_map(|m| {
             let mut content = history_blocks(m, &spec);
+            if !multimodal {
+                content = super::omit_media(&content);
+            }
             for block in content.iter_mut().filter(|b| b["type"] == "tool_result") {
                 block["content"] = tool_references(&block["content"], defer.then_some(&names));
             }
@@ -554,6 +558,35 @@ mod tests {
     fn references_stay_in_tool_results_on_gateways() {
         let results = vec![json!({"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "tool_reference", "tool_name": "x"}]})];
         assert_eq!(lift_tool_media(results.clone()), results);
+    }
+
+    #[test]
+    fn omits_media_for_text_only_models() {
+        let p = Providers::from_parts(
+            &file(json!({"model": "gw/m", "providers": {"gw": {
+                "protocol": "anthropic", "base_url": "https://gw.example.com",
+                "models": {"m": {}, "text-only": {"multimodal": false}}
+            }}})),
+            &no_env,
+        )
+        .unwrap();
+        let messages = vec![Message::user(vec![
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}),
+            json!({"type": "text", "text": "look"}),
+            json!({"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "text", "text": "shot"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BBB"}},
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "CCC"}},
+            ]}),
+        ])];
+        let body = build_body(&p.target("gw/text-only").unwrap(), "sys", &[], &messages, false);
+        let sent = body["messages"].to_string();
+        assert!(!sent.contains("\"image\""));
+        assert!(!sent.contains("\"document\""));
+        assert!(sent.contains("[image omitted: this model does not support multimodal input]"));
+        assert!(sent.contains("[document omitted: this model does not support multimodal input]"));
+        let body = build_body(&p.target("gw/m").unwrap(), "sys", &[], &messages, false);
+        assert!(body["messages"].to_string().contains("\"image\""));
     }
 
     #[tokio::test]

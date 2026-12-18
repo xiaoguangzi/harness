@@ -38,17 +38,18 @@ func (a *app) listPane() {
 			ui.Text(func() string { return a.listTitle.Get() }).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
 			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).OnClick(func() { a.listAsk.Set(false) })
 		})
-		if a.listTitle.Get() == "继续会话" {
+		ui.Show(func() bool { return a.listTitle.Get() == "继续会话" }, func() {
 			ui.SearchField(a.resumeFilter).Placeholder("搜索会话标题或模型…").Label("搜索会话").
 				Style(s.FontSize(12.5), s.MinHeight(34), s.BorderColor(hairline))
-		}
+		})
 		ui.Box().Style(dividerStyle)
 		ui.Show(func() bool { return len(a.filteredListItems()) == 0 }, func() {
-			message := "这里什么都没有"
-			if a.listTitle.Get() == "继续会话" && strings.TrimSpace(a.resumeFilter.Get()) != "" {
-				message = "没有匹配的会话"
-			}
-			ui.Text(message).Style(smallStyle, s.Padding(16, 0))
+			ui.Text(func() string {
+				if a.listTitle.Get() == "继续会话" && strings.TrimSpace(a.resumeFilter.Get()) != "" {
+					return "没有匹配的会话"
+				}
+				return "这里什么都没有"
+			}).Style(smallStyle, s.Padding(16, 0))
 		}, func() {
 			ui.ScrollView().Style(s.MaxHeight(400)).Children(func() {
 				ui.Column().Style(s.Gap(2)).Children(func() {

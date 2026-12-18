@@ -3,7 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,4 +94,179 @@ func TestBackendWithHarness(t *testing.T) {
 		t.Errorf("history events %v", types)
 	}
 	t.Logf("replayed %d events of types %v", total, types)
+}
+
+// TestMultipleProjectServers exercises the picker and the next launch
+// against two independent servers, without using the user's session store.
+func TestMultipleProjectServers(t *testing.T) {
+	bin := os.Getenv("HARNESS_TEST_BIN")
+	if bin == "" {
+		t.Skip("set HARNESS_TEST_BIN to a built harness program")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("HARNESS_SANDBOX", "0")
+	store := filepath.Join(root, ".harness", "sessions")
+	if err := os.MkdirAll(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var dirs []string
+	for _, name := range []string{"alpha", "beta"} {
+		dir := filepath.Join(root, name)
+		dirs = append(dirs, dir)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		header, err := json.Marshal(map[string]any{
+			"version": 1, "id": name, "cwd": dir, "title": name + " history",
+			"created": 1, "updated": 2, "messages": 1, "model": "test",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(store, name+".jsonl"), append(header, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, launch := range []string{"picker", "restore"} {
+		t.Run(launch, func(t *testing.T) {
+			a := newApp(backendOptions{HarnessBin: bin})
+			defer a.shutdown()
+			updates := make(chan func(), 32)
+			a.postTest = func(fn func()) { updates <- fn }
+			a.desktopPrefPath = filepath.Join(root, "preferences.json")
+			if launch == "picker" {
+				a.openProjectDirs([]string{dirs[0], dirs[1], dirs[0] + "/."})
+			} else {
+				a.loadDesktopPreferences()
+				a.restoreProjects()
+			}
+			list := a.allProjects()
+			if len(list) != 2 || a.activeProject() != list[0] {
+				t.Fatalf("unexpected open projects: %v", list)
+			}
+			timeout := time.After(15 * time.Second)
+			for _, p := range list {
+				for len(p.lists.Peek().sessions) == 0 {
+					if p.phaseSig.Peek() == "error" {
+						t.Fatal(p.errValue())
+					}
+					select {
+					case fn := <-updates:
+						fn()
+					case <-timeout:
+						t.Fatalf("timed out loading %s (%s)", p.dirValue(), p.phaseValue())
+					}
+				}
+				sessions := p.lists.Peek().sessions
+				if len(sessions) != 1 || sessions[0].CWD != p.dirValue() || sessions[0].ID != filepath.Base(p.dirValue()) {
+					t.Fatalf("wrong sessions in %s: %#v", p.dirValue(), sessions)
+				}
+			}
+			if list[0].client().baseURL == list[1].client().baseURL || a.sessions.Peek()[0].ID != "alpha" {
+				t.Fatal("projects did not keep separate servers and histories")
+			}
+		})
+	}
+}
+
+// Both real harness processes must reach the model before either gets a
+// response. The local gateway echoes a unique marker for transcript checks.
+func TestConcurrentHarnessConversations(t *testing.T) {
+	bin := os.Getenv("HARNESS_TEST_BIN")
+	if bin == "" {
+		t.Skip("set HARNESS_TEST_BIN to a built harness program")
+	}
+	arrived := make(chan string, 4)
+	release := make(chan struct{})
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages json.RawMessage }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		name := ""
+		for _, project := range []string{"alpha", "beta"} {
+			if strings.Contains(string(req.Messages), "ask-"+project) {
+				name = project
+			}
+		}
+		if name == "" {
+			http.Error(w, "missing prompt", http.StatusBadRequest)
+			return
+		}
+		arrived <- name
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, `data: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":5,"output_tokens":0}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"reply-%s"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+
+data: {"type":"message_stop"}
+
+`, name)
+	}))
+	defer gateway.Close()
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("HARNESS_SANDBOX", "0")
+	settings := filepath.Join(root, "settings.json")
+	t.Setenv("HARNESS_SETTINGS", settings)
+	config := fmt.Sprintf(`{"model":"mock/main","providers":{"mock":{"protocol":"anthropic","base_url":%q,"api_key":"test","models":{"main":{}}}}}`, gateway.URL)
+	if err := os.WriteFile(settings, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp(backendOptions{HarnessBin: bin})
+	a.notificationsEnabled.Store(false)
+	defer a.shutdown()
+	pump := projectUpdates(t, a)
+	a.openProjectDirs([]string{t.TempDir(), t.TempDir()})
+	list := a.allProjects()
+	pump(func() bool { return list[0].phaseSig.Peek() == "ready" && list[1].phaseSig.Peek() == "ready" })
+	for i, name := range []string{"alpha", "beta"} {
+		a.switchProject(list[i])
+		if a.modelChoice.Peek() != "mock/main" {
+			t.Fatalf("expected local model, got %q (%s)", a.modelChoice.Peek(), a.configErr.Peek())
+		}
+		a.draft.Set("ask-" + name)
+		a.submitDraft(a.draft.Peek())
+	}
+	pump(func() bool { return list[0].sendingSig.Peek() == 0 && list[1].sendingSig.Peek() == 0 })
+	seen := map[string]bool{}
+	for len(seen) < 2 {
+		select {
+		case name := <-arrived:
+			seen[name] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("concurrent model requests from %v, expected both projects", seen)
+		}
+	}
+	close(release)
+	for i, name := range []string{"beta", "alpha"} {
+		a.switchProject(list[1-i])
+		pump(func() bool {
+			for _, item := range a.items.Peek() {
+				if item.Kind == "assistant" && item.Done.Peek() {
+					if got := item.Text.Peek(); got != "reply-"+name {
+						t.Fatalf("%s received %q", name, got)
+					}
+					return true
+				}
+			}
+			return false
+		})
+	}
 }

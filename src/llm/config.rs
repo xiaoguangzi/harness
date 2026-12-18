@@ -226,6 +226,8 @@ pub struct ModelConfig {
     pub extra_body: Option<Map<String, Value>>,
     /// What its tokens cost, for `/usage`'s estimate.
     pub price: Option<Price>,
+    /// Whether the model takes images and PDFs; true unless set to false.
+    pub multimodal: Option<bool>,
 }
 
 /// A model's prices in dollars per million tokens. Without their own,
@@ -577,6 +579,12 @@ impl Target<'_> {
         self.config.tool_result_media.unwrap_or_else(|| self.config.is_official_anthropic())
     }
 
+    /// Whether the model takes images and PDFs: true unless the model's
+    /// `multimodal` is set to false.
+    pub fn multimodal(&self) -> bool {
+        self.model_config().and_then(|m| m.multimodal).unwrap_or(true)
+    }
+
     pub fn prompt_cache(&self) -> bool {
         match self.config.protocol {
             Protocol::Anthropic => self.config.prompt_cache.unwrap_or(true),
@@ -741,6 +749,23 @@ pub(crate) mod tests {
         assert_eq!(p.target("relay-b/gpt-5").unwrap().context_window(), 400_000, "the model's own wins");
         let env = |k: &str| (k == "HARNESS_MAX_TOKENS").then(|| "3000".to_string());
         assert_eq!(Providers::from_parts(&s, &env).unwrap().target("relay-a/m").unwrap().max_tokens(), 3000);
+    }
+
+    #[test]
+    fn models_can_turn_off_multimodal_input() {
+        let s = file(json!({
+            "model": "gw/default",
+            "providers": {"gw": {
+                "protocol": "anthropic", "base_url": "https://gw.example.com", "api_key": "k",
+                "models": {"default": {}, "text-only": {"multimodal": false}}
+            }}
+        }));
+        let p = Providers::from_parts(&s, &no_env).unwrap();
+        assert!(p.target("gw/default").unwrap().multimodal(), "multimodal by default");
+        assert!(!p.target("gw/text-only").unwrap().multimodal());
+        let client = crate::llm::Client::new(Providers::from_parts(&s, &no_env).unwrap()).unwrap();
+        assert!(client.multimodal());
+        assert!(!client.switch("gw/text-only").unwrap().multimodal());
     }
 
     #[test]

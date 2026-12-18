@@ -70,6 +70,7 @@ pub(super) async fn run_shown(
         rec.set_title(title);
     }
     let prompt = content.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+    let multimodal = agent.client().multimodal();
     if !prompt.is_empty() { out.transcript_text("❯ You", &prompt, false); }
     let inbox = agent.inbox().clone();
     let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
@@ -85,7 +86,7 @@ pub(super) async fn run_shown(
             KeyWatch::for_prompt(move |key| {
                 if typed.question_key(&key) || typed.panel_key(&key) || typed.tool_output_key(&key) { return; }
                 if key == Key::Esc { let _ = interrupt_tx.send(()); }
-                else { type_key(&typed, menu.as_deref(), key, &tx); }
+                else { type_key(&typed, menu.as_deref(), key, &tx, multimodal); }
             })
         }
         None => KeyWatch::start(),
@@ -114,7 +115,7 @@ pub(super) async fn run_shown(
                         let (view, out) = (view.clone(), out.clone());
                         command = Some(Box::pin(commands::during_turn(parsed, panel, view, input.env, input.skills, out)));
                     }
-                    _ => send(out, &inbox, input.files, text, images),
+                    _ => send(out, &inbox, input.files, text, images, multimodal),
                 }
             }
             () = async { command.as_mut().unwrap().await }, if command.is_some() => command = None,
@@ -169,11 +170,26 @@ pub(super) async fn compact_shown(
 }
 
 /// The files `@`-mentioned in `line`, and the pasted `images` whose
-/// placeholders are still in it.
-pub(super) fn attachments(line: &str, images: &[(usize, Image)], files: &FileTracker) -> mentions::Expanded {
+/// placeholders are still in it. A model without multimodal input gets
+/// none of the images or PDFs; each is left out with a warning.
+pub(super) fn attachments(line: &str, images: &[(usize, Image)], files: &FileTracker, multimodal: bool) -> mentions::Expanded {
     let mut expanded = mentions::expand(line, files);
     for (n, image) in images.iter().filter(|(n, _)| line.contains(&mentions::image_placeholder(*n))) {
         expanded.attachments.push(mentions::pasted_image(*n, &image.media_type, &image.data));
+    }
+    if !multimodal {
+        let mut kept = Vec::new();
+        for attachment in std::mem::take(&mut expanded.attachments) {
+            if attachment.blocks.iter().any(|b| matches!(b["type"].as_str(), Some("image" | "document"))) {
+                expanded.warnings.push(format!(
+                    "{}: this model does not support images or PDFs (multimodal input); enable \"multimodal\" for it or switch models",
+                    attachment.label
+                ));
+            } else {
+                kept.push(attachment);
+            }
+        }
+        expanded.attachments = kept;
     }
     expanded
 }
@@ -198,6 +214,7 @@ fn type_key(
     menu: Option<&Menu>,
     key: Key,
     tx: &tokio::sync::mpsc::UnboundedSender<(String, Vec<(usize, Image)>)>,
+    multimodal: bool,
 ) {
     if out.tool_output_key(&key) { return; }
     if let Some(menu) = menu
@@ -213,15 +230,18 @@ fn type_key(
         }
         Key::Up if out.edit_queued() => {}
         Key::Position(_) => {},
-        Key::PasteImage => paste_clipboard(out),
+        Key::PasteImage => paste_clipboard(out, multimodal),
         key => {
             out.edit_input(|typing| typing.draft.edit(key));
         }
     }
 }
 
-pub(super) fn paste_clipboard(out: &Output) {
+pub(super) fn paste_clipboard(out: &Output, multimodal: bool) {
     match clipboard::read() {
+        Ok(Some(Clip::Image(_))) if !multimodal => {
+            out.input_notice("this model does not support images or PDFs (multimodal input); enable \"multimodal\" for it or switch models".into());
+        }
         Ok(Some(Clip::Image(image))) => { out.edit_input(|typing| typing.draft.paste_image(image)); }
         Ok(Some(Clip::Files(paths))) => {
             let cwd = crate::tools::workdir::get();
@@ -239,11 +259,11 @@ pub(super) fn paste_clipboard(out: &Output) {
 /// to the model with its next request (or makes it carry on rather than
 /// end the turn); a command (`/command`, `!command`) waits for the turn to
 /// end. Until then it is listed above the box.
-fn send(out: &Output, inbox: &Inbox, files: &FileTracker, text: String, images: Vec<(usize, Image)>) {
+fn send(out: &Output, inbox: &Inbox, files: &FileTracker, text: String, images: Vec<(usize, Image)>, multimodal: bool) {
     let queued = if text.starts_with(['/', '!']) || matches!(text.as_str(), "exit" | "quit") {
         Queued { text, images, id: None, shown: Vec::new() }
     } else {
-        let expanded = attachments(&text, &images, files);
+        let expanded = attachments(&text, &images, files, multimodal);
         let mut shown = prompt_lines(out, &text);
         shown.extend(attachment_lines(out, &expanded));
         let id = inbox.push_content(expanded.into_content(&text), true);
@@ -263,8 +283,12 @@ mod tests {
     fn attaches_pasted_images_still_in_the_line() {
         let image = |n: usize| (n, Image { media_type: "image/png".into(), data: vec![n as u8] });
         let images = [image(1), image(2), image(10)];
-        let attached = attachments("compare [Image #2] with [Image #10]", &images, &FileTracker::default());
+        let attached = attachments("compare [Image #2] with [Image #10]", &images, &FileTracker::default(), true);
         let labels: Vec<&str> = attached.attachments.iter().map(|a| a.label.as_str()).collect();
         assert_eq!(labels, vec!["[Image #2] (image, 1 B)", "[Image #10] (image, 1 B)"]);
+        let text_only = attachments("compare [Image #2] with [Image #10]", &images, &FileTracker::default(), false);
+        assert!(text_only.attachments.is_empty());
+        assert_eq!(text_only.warnings.len(), 2);
+        assert!(text_only.warnings[0].contains("multimodal"));
     }
 }

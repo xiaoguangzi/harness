@@ -23,19 +23,23 @@ saved locally in `preferences.json` under the app's user data directory
 (`~/Library/Application Support/Harness` on macOS), not in the server's
 `settings.json`, and applies immediately.
 
-It keeps several projects open at once. Each project is a workspace with its
-own harness server (or an attached one), its task and session lists, open
-conversation, drafts and composer choices; switching projects swaps that state
-in the window without stopping the other projects' servers or tasks. The
-sidebar lists the open projects with waiting and running badges; click one to
-switch, use its context menu or **文件 → 关闭当前项目** to close it, and
-**文件 → 打开项目…** (⌘O) or the sidebar's **+** to open another. Open projects
-and the active one are remembered in `preferences.json` and reopened on the
-next launch (folders that no longer exist are skipped). Each project starts its
-own harness server for its workspace; with `--server`, the project the app was
-launched with attaches to that server instead. The app lists tasks and saved
-sessions, and streams a task's transcript with Markdown, tool cards, permission
-prompts, `ask_user_question` forms, live subagent cards and system notes.
+Use **文件 → 打开项目…** (⌘O) or **+ 打开项目…** in the sidebar to add one
+or more folders. Each project has its own server, conversation, drafts and
+composer choices. After pressing Enter, you can immediately switch to another
+project and send there, even while the first project still shows **发送中**.
+The conversations run concurrently. Each project keeps its own replies and
+any drafts that failed to send.
+With several projects open, each folder shows five conversations, with
+live tasks first. Click **展开显示** to see more, click a conversation to go
+straight to it, or click the active folder to fold its list. Search includes
+hidden rows across all open projects. Multi-select applies to one project.
+
+Close a project from its context menu or **文件 → 关闭当前项目**. On the next
+local launch, the app restores the folders and active project from
+`preferences.json`, skips missing directories and loads each folder's history.
+Launching again with `--dir` adds the folder to the existing window.
+With `--server`, the initial project uses the attached server and additional
+folders start local servers.
 
 On macOS the title bar is integrated into the window while keeping the
 native traffic lights. The sidebar opens with ⌘B; ⌘K opens it and focuses
@@ -139,7 +143,11 @@ notifications are available or denied, and offers **发送测试通知** and
 The provider dialog's **获取模型…** fetches the provider's `/v1/models` list
 into a searchable picker rather than appending every model: the models
 already in the field start checked, the fetched ones start unchecked, and
-确定 writes back only the checked ones.
+确定 writes back only the checked ones. Under the model list, every model
+has an **编辑** dialog for its own `max_tokens`, `context_window`, `effort`,
+`price`, `extra_body` and **支持多模态（图片 / PDF 输入）** switch; with that
+switch off, pasting or sending an image is refused with a notice, and images
+a tool returns become text placeholders for that model.
 
 The plugin browser is what `harness plugin …` does, in the app: **已安装**
 lists each plugin with what it adds or why it failed, and turns it on or
@@ -159,7 +167,8 @@ section edits the whole file; **保存并重启服务** applies MCP and sandbox 
 which only take effect on a restart.
 
 From a task's header menu you can **rewind to a checkpoint** or **delete**
-it. The sidebar keeps its two lists apart, each ordered by time: **任务**
+it. With one project open or during multi-select, the sidebar shows two lists.
+**任务**
 holds the tasks still running or waiting, plus a finished one whose
 conversation was never saved at all — cancelled mid its first round, where
 nothing reached the disk — which stays there until a turn saves a session;
@@ -235,13 +244,13 @@ The startup line of `harness --web` prints the token in its URL.
 ```sh
 cd desktop
 go tool mygo build -skip-dmg
-open build/Harness.app
+open build/darwin-arm64/Harness.app
 ```
 
 `mygo build` produces a signed `.app` (and a `.dmg`, unless `-skip-dmg` is
-given). The bundle does not contain the harness program yet: copy it into
-`Harness.app/Contents/Resources/harness` before distributing the app, or rely
-on `PATH` / `HARNESS_BIN` on the user's machine.
+given). To include the server on Apple Silicon, place the release build at
+`resources/darwin-arm64/harness` before running the build command so MyGo
+signs it with the app. Otherwise set `HARNESS_BIN` or install it on `PATH`.
 
 Tests:
 

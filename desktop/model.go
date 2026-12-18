@@ -152,8 +152,8 @@ type app struct {
 	savedProjects       []string
 	savedActiveProject  string
 	attachUsed          bool
-	// postSync runs posted callbacks inline in tests that have no window.
-	postSync bool
+	// Headless tests can deliver server callbacks on their own UI loop.
+	postTest func(func())
 
 	tasks          *ui.Signal[[]TaskSummary]
 	sessions       *ui.Signal[[]SessionSummary]
@@ -291,6 +291,22 @@ type app struct {
 	providerDlgCtxWindow *ui.Signal[string]
 	providerDlgFetchErr  *ui.Signal[string]
 	providerDlgErr       *ui.Signal[string]
+	// Per-model settings edited in the provider dialog, by model name, and
+	// the model dialog that edits one of them.
+	providerDlgModelConfigs  map[string]map[string]any
+	providerModelRev         *ui.Signal[int]
+	providerModelAsk         *ui.Signal[bool]
+	providerModelName        *ui.Signal[string]
+	providerModelMaxTokens   *ui.Signal[string]
+	providerModelCtxWindow   *ui.Signal[string]
+	providerModelEffort      *ui.Signal[string]
+	providerModelPriceInput  *ui.Signal[string]
+	providerModelPriceOutput *ui.Signal[string]
+	providerModelPriceCacheR *ui.Signal[string]
+	providerModelPriceCacheW *ui.Signal[string]
+	providerModelExtraBody   *ui.Signal[string]
+	providerModelMultimodal  *ui.Signal[bool]
+	providerModelErr         *ui.Signal[string]
 
 	// The provider model picker: the models the provider reports plus the
 	// ones already filled in, which of them are checked, and the search.
@@ -491,17 +507,30 @@ func newApp(opts backendOptions) *app {
 		mcpAddHeaders: ui.NewSignal(""),
 		mcpAddErr:     ui.NewSignal(""),
 
-		providerAsk:          ui.NewSignal(false),
-		providerEditName:     ui.NewSignal(""),
-		providerDlgName:      ui.NewSignal(""),
-		providerDlgProtocol:  ui.NewSignal("anthropic"),
-		providerDlgBaseURL:   ui.NewSignal(""),
-		providerDlgAPIKey:    ui.NewSignal(""),
-		providerDlgModels:    ui.NewSignal(""),
-		providerDlgMaxTokens: ui.NewSignal(""),
-		providerDlgCtxWindow: ui.NewSignal(""),
-		providerDlgFetchErr:  ui.NewSignal(""),
-		providerDlgErr:       ui.NewSignal(""),
+		providerAsk:              ui.NewSignal(false),
+		providerEditName:         ui.NewSignal(""),
+		providerDlgName:          ui.NewSignal(""),
+		providerDlgProtocol:      ui.NewSignal("anthropic"),
+		providerDlgBaseURL:       ui.NewSignal(""),
+		providerDlgAPIKey:        ui.NewSignal(""),
+		providerDlgModels:        ui.NewSignal(""),
+		providerDlgMaxTokens:     ui.NewSignal(""),
+		providerDlgCtxWindow:     ui.NewSignal(""),
+		providerDlgFetchErr:      ui.NewSignal(""),
+		providerDlgErr:           ui.NewSignal(""),
+		providerModelRev:         ui.NewSignal(0),
+		providerModelAsk:         ui.NewSignal(false),
+		providerModelName:        ui.NewSignal(""),
+		providerModelMaxTokens:   ui.NewSignal(""),
+		providerModelCtxWindow:   ui.NewSignal(""),
+		providerModelEffort:      ui.NewSignal("默认"),
+		providerModelPriceInput:  ui.NewSignal(""),
+		providerModelPriceOutput: ui.NewSignal(""),
+		providerModelPriceCacheR: ui.NewSignal(""),
+		providerModelPriceCacheW: ui.NewSignal(""),
+		providerModelExtraBody:   ui.NewSignal(""),
+		providerModelMultimodal:  ui.NewSignal(true),
+		providerModelErr:         ui.NewSignal(""),
 
 		providerPickAsk:    ui.NewSignal(false),
 		providerPickModels: ui.NewSignalFunc[[]string](nil, nil),
@@ -670,8 +699,8 @@ func (a *app) post(fn func()) {
 		a.win.Update(fn)
 		return
 	}
-	if a.postSync {
-		fn()
+	if a.postTest != nil {
+		a.postTest(fn)
 	}
 }
 
@@ -684,10 +713,14 @@ func (a *app) toast(message string) {
 	})
 }
 
-// boot restores the open projects, starts the active project's server and
+// boot restores the open projects, starts each project's server and
 // starts the poll loop; the window must exist.
 func (a *app) boot() {
 	a.pollStart.Do(func() { go a.pollLoop() })
+	a.restoreProjects()
+}
+
+func (a *app) restoreProjects() {
 	a.initProjects()
 	p := a.activeProject()
 	if p == nil {
@@ -696,7 +729,9 @@ func (a *app) boot() {
 	}
 	a.activeProjectKeySig.Set(p.key)
 	a.restoreProjectState(p)
-	a.startProject(p)
+	for _, project := range a.allProjects() {
+		a.startProject(project)
+	}
 }
 
 // refreshGit reads the workspace's checkout for the sidebar's branch
@@ -779,8 +814,7 @@ func (a *app) refreshProject(p *project) {
 			if p.client() != cl || a.findProject(p.key) != p {
 				return
 			}
-			p.state.tasks = tasks
-			p.state.sessions = sessions
+			p.lists.Set(projectLists{tasks, sessions})
 			a.updateProjectCounts(p, tasks)
 			a.syncProjectNotificationWatchers(p, tasks)
 			if a.activeProject() != p || a.client() != cl {
@@ -815,6 +849,15 @@ func (a *app) refreshProject(p *project) {
 	}()
 }
 
+// A project switch invalidates window callbacks (navigateSeq), but does
+// not supersede the conversation the user chose in the outgoing project.
+func (a *app) beginNavigation() {
+	a.navigateSeq++
+	if p := a.activeProject(); p != nil {
+		p.lastNavigation = a.navigateSeq
+	}
+}
+
 func (a *app) newConversation() {
 	a.clearPendingNotification()
 	previousTask := a.selected.Peek()
@@ -824,7 +867,7 @@ func (a *app) newConversation() {
 	if info := a.info.Peek(); info != nil && info.Config.Active != nil {
 		configured = info.Config.Active.SubagentModel
 	}
-	a.navigateSeq++
+	a.beginNavigation()
 	a.opening.Set(false)
 	if a.selected.Peek() != 0 {
 		a.saveDraft()
@@ -854,7 +897,7 @@ func (a *app) openTask(id int64) {
 	if pending := a.pendingNotificationTask.Load(); pending != 0 && pending != id {
 		a.clearPendingNotification()
 	}
-	a.navigateSeq++
+	a.beginNavigation()
 	seq := a.navigateSeq
 	a.opening.Set(false)
 	if id == 0 {
@@ -997,7 +1040,23 @@ func (a *app) showTaskSummary(t TaskSummary) {
 	a.resetTranscript()
 	a.restoreDraft(t.ID)
 	a.draftEditor.Update(func(key uint64) uint64 { return key + 1 })
-	a.status.Set(statusInfo{
+	a.status.Set(taskStatus(t))
+	if t.Model != "" {
+		a.modelChoice.Set(t.Model)
+	}
+	a.effortChoice.Set(t.Effort)
+	a.subagentChoice.Set(t.SubagentModel)
+	if t.PermissionMode != "" {
+		a.modeChoice.Set(t.PermissionMode)
+	}
+	go a.stream(ctx, gen, t.ID)
+	if wasNotificationNavigation && t.EventSeq == 0 {
+		a.clearPendingNotification()
+	}
+}
+
+func taskStatus(t TaskSummary) statusInfo {
+	return statusInfo{
 		ID:            t.ID,
 		Title:         t.Title,
 		Agent:         t.Agent,
@@ -1014,18 +1073,6 @@ func (a *app) showTaskSummary(t TaskSummary) {
 		PendingPermissions: 0,
 		PendingQuestions:   0,
 		Turns:              t.Turns,
-	})
-	if t.Model != "" {
-		a.modelChoice.Set(t.Model)
-	}
-	a.effortChoice.Set(t.Effort)
-	a.subagentChoice.Set(t.SubagentModel)
-	if t.PermissionMode != "" {
-		a.modeChoice.Set(t.PermissionMode)
-	}
-	go a.stream(ctx, gen, t.ID)
-	if wasNotificationNavigation && t.EventSeq == 0 {
-		a.clearPendingNotification()
 	}
 }
 
@@ -1679,6 +1726,58 @@ func stringsFrom(values []any) []string {
 // as the CLI's clipboard limits them.
 const maxImageBytes = 3_932_160
 
+// currentModel is the model the next message goes to: the one picked in the
+// composer (or the open task's model), else the server's default.
+func (a *app) currentModel() string {
+	if m := strings.TrimSpace(a.modelChoice.Peek()); m != "" {
+		return m
+	}
+	if info := a.info.Peek(); info != nil && info.Config.Active != nil {
+		return info.Config.Active.DefaultModel
+	}
+	return ""
+}
+
+// supportsMultimodal reports whether model takes images and PDFs. The live
+// config from the server decides when it knows the model; the settings doc
+// is the fallback.
+func (a *app) supportsMultimodal(model string) bool {
+	if model == "" {
+		return true
+	}
+	if info := a.info.Peek(); info != nil && info.Config.Active != nil {
+		if ok, known := info.Config.Active.Multimodal[model]; known {
+			return ok
+		}
+	}
+	provider, name, ok := strings.Cut(model, "/")
+	if !ok {
+		return true
+	}
+	cfg := docMap(docMap(docMap(a.settingsDoc.Peek(), "providers"), provider), "models")
+	if mc := docMap(cfg, name); mc != nil {
+		if on, known := mc["multimodal"].(bool); known {
+			return on
+		}
+	}
+	return true
+}
+
+func (a *app) rejectImagesIfTextOnly(model string) bool {
+	if model == "" {
+		model = a.currentModel()
+	}
+	if a.supportsMultimodal(model) {
+		return false
+	}
+	label := model
+	if label == "" {
+		label = "当前模型"
+	}
+	a.toast(fmt.Sprintf("%s 不支持多模态（图片/PDF 输入）；请在供应商设置中编辑该模型或切换模型", label))
+	return true
+}
+
 // pasteImage attaches the clipboard's image to the draft, as the CLI's
 // Ctrl+V does: the image stands in for itself as `[Image #n]`, numbered
 // after the images this conversation already holds, put at the caret, and
@@ -1688,6 +1787,9 @@ func (a *app) pasteImage() bool {
 	img, ok := clipboardImage()
 	if !ok {
 		return false
+	}
+	if a.rejectImagesIfTextOnly(a.currentModel()) {
+		return true
 	}
 	if len(img.data) > maxImageBytes {
 		a.toast(fmt.Sprintf("剪贴板里的图片超过 %.1f MB 的限制", float64(maxImageBytes)/1024/1024))
@@ -1756,10 +1858,17 @@ func (a *app) sendText(text string) {
 		a.toast("harness 服务尚未就绪")
 		return
 	}
-	id, nav := a.selected.Peek(), a.navigateSeq
-	original := a.draft.Peek()
 	images := a.takeImages(text)
 	model, effort, subagent := a.modelChoice.Peek(), a.effortChoice.Peek(), a.subagentChoice.Peek()
+	if len(images) > 0 && a.rejectImagesIfTextOnly(model) {
+		return
+	}
+	p := a.activeProject()
+	if p != nil {
+		p.sendingSig.Update(func(n int) int { return n + 1 })
+	}
+	id, nav := a.selected.Peek(), a.navigateSeq
+	original := a.draft.Peek()
 	worktree := a.worktreeChoice.Peek()
 	mode, imgSeq := a.modeChoice.Peek(), a.imgSeq
 	a.busy.Set(true)
@@ -1775,39 +1884,85 @@ func (a *app) sendText(text string) {
 			summary, err = cl.sendMessage(ctx, id, text, images)
 		}
 		a.post(func() {
-			if a.client() != cl {
+			if p != nil {
+				if p.client() != cl || a.findProject(p.key) != p {
+					return // closed or restarted while the request was in flight
+				}
+				p.sendingSig.Update(func(n int) int { return n - 1 })
+			} else if a.client() != cl || a.activeProject() != nil {
 				return
 			}
-			a.completeSend(id, original, err)
+			if a.activeProject() == p {
+				a.completeSend(id, original, err)
+			} else {
+				completeDraftSend(p.state.drafts, id, original, err)
+			}
 			if err != nil {
 				return
 			}
 			if id == 0 {
-				if imgSeq != 0 {
-					a.drafts[summary.ID] = conversationDraft{seq: imgSeq}
-				}
-				if a.selected.Peek() == 0 && a.navigateSeq == nav {
-					a.saveDraft()
-					a.drafts[summary.ID] = a.drafts[0]
-					delete(a.drafts, 0)
-					a.restoreDraft(0)
-					a.focusDraftOnMount = true
-					a.openTaskSummary(*summary)
-				}
+				a.acceptCreatedTask(p, *summary, nav, imgSeq)
 				if mode != "" && mode != "default" {
 					a.setTaskMode(cl, summary.ID, mode)
 				}
-			} else if a.selected.Peek() == id {
-				// Live progress comes from SSE, which may already be newer
-				// than the POST reply.
-				a.status.Update(func(st statusInfo) statusInfo {
-					st.Turns, st.SessionID = summary.Turns, summary.SessionID
-					return st
-				})
+			} else {
+				a.acceptMessage(p, *summary)
 			}
-			a.refresh()
+			if p != nil {
+				a.refreshProject(p)
+			}
 		})
 	}()
+}
+
+// acceptCreatedTask follows the new conversation in the submitting project
+// unless the user has since chosen another chat there. It never switches the
+// active project or steals focus when a background server responds.
+func (a *app) acceptCreatedTask(p *project, task TaskSummary, nav uint64, imgSeq int) {
+	active := a.activeProject() == p
+	drafts, selected := a.drafts, a.selected.Peek()
+	if !active {
+		drafts, selected = p.state.drafts, p.state.selected
+	}
+	if selected != 0 || (p != nil && p.lastNavigation > nav) || (p == nil && a.navigateSeq != nav) {
+		if imgSeq != 0 {
+			d := drafts[task.ID]
+			d.seq = max(d.seq, imgSeq)
+			drafts[task.ID] = d
+		}
+		return
+	}
+
+	// Keep any edits made after Enter in the newly created conversation.
+	if active {
+		a.saveDraft()
+	}
+	drafts[task.ID] = drafts[0]
+	delete(drafts, 0)
+	if active {
+		a.restoreDraft(0)
+		a.focusDraftOnMount = true
+		a.openTaskSummary(task)
+	} else {
+		p.state.selected = task.ID
+		p.state.status = taskStatus(task)
+	}
+}
+
+// Live progress from SSE may already be newer than the POST reply.
+func (a *app) acceptMessage(p *project, task TaskSummary) {
+	if a.activeProject() != p {
+		if p.state.selected == task.ID {
+			p.state.status.Turns, p.state.status.SessionID = task.Turns, task.SessionID
+		}
+		return
+	}
+	if a.selected.Peek() == task.ID {
+		a.status.Update(func(st statusInfo) statusInfo {
+			st.Turns, st.SessionID = task.Turns, task.SessionID
+			return st
+		})
+	}
 }
 
 func (a *app) stopTask() {
@@ -1827,7 +1982,7 @@ func (a *app) stopTask() {
 }
 
 func (a *app) resumeSession(id string) {
-	a.navigateSeq++
+	a.beginNavigation()
 	seq := a.navigateSeq
 	a.opening.Set(false)
 	if a.status.Peek().SessionID == id {
@@ -2252,15 +2407,22 @@ func taskActive(t TaskSummary) bool {
 // before the first save), which would be invisible in both lists; it
 // stays here until a turn saves a session or the task goes away.
 func (a *app) filteredTasks() []TaskSummary {
-	q := strings.ToLower(strings.TrimSpace(a.query.Get()))
+	return a.currentLists().filteredTasks(strings.ToLower(strings.TrimSpace(a.query.Get())))
+}
+
+func (a *app) currentLists() projectLists {
+	return projectLists{a.tasks.Get(), a.sessions.Get()}
+}
+
+func (l projectLists) filteredTasks(q string) []TaskSummary {
 	saved := map[int64]bool{}
-	for _, x := range a.sessions.Get() {
+	for _, x := range l.sessions {
 		if x.Task != nil {
 			saved[*x.Task] = true
 		}
 	}
 	var out []TaskSummary
-	for _, t := range a.tasks.Get() {
+	for _, t := range l.tasks {
 		if !taskActive(t) && saved[t.ID] {
 			continue
 		}
@@ -2288,14 +2450,18 @@ func (a *app) filteredSessions() []SessionSummary {
 }
 
 func (a *app) historySessions(q string) []SessionSummary {
+	return a.currentLists().historySessions(q)
+}
+
+func (l projectLists) historySessions(q string) []SessionSummary {
 	running := map[int64]bool{}
-	for _, t := range a.tasks.Get() {
+	for _, t := range l.tasks {
 		if taskActive(t) {
 			running[t.ID] = true
 		}
 	}
 	var out []SessionSummary
-	for _, x := range a.sessions.Get() {
+	for _, x := range l.sessions {
 		if x.Task != nil && running[*x.Task] {
 			continue
 		}

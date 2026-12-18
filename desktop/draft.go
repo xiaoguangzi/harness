@@ -102,7 +102,14 @@ func (a *app) completeSend(id int64, original string, err error) {
 	if current {
 		a.saveDraft()
 	}
-	d := a.drafts[id]
+	completeDraftSend(a.drafts, id, original, err)
+	if current {
+		a.restoreDraft(id)
+	}
+}
+
+func completeDraftSend(drafts map[int64]conversationDraft, id int64, original string, err error) {
+	d := drafts[id]
 	d.busy = false
 	if err != nil {
 		d.err = err.Error()
@@ -117,8 +124,5 @@ func (a *app) completeSend(id int64, original string, err error) {
 			}
 		}
 	}
-	a.drafts[id] = d
-	if current {
-		a.restoreDraft(id)
-	}
+	drafts[id] = d
 }

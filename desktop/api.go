@@ -103,12 +103,13 @@ type SkillInfo struct {
 // ActiveConfig is the configuration the server runs with: the models a
 // task can be given and where they come from.
 type ActiveConfig struct {
-	DefaultModel  string         `json:"default_model"`
-	SubagentModel string         `json:"subagent_model"`
-	AdvisorModel  string         `json:"advisor_model"`
-	Effort        string         `json:"effort"`
-	Providers     []ProviderInfo `json:"providers"`
-	Models        []string       `json:"models"`
+	DefaultModel  string          `json:"default_model"`
+	SubagentModel string          `json:"subagent_model"`
+	AdvisorModel  string          `json:"advisor_model"`
+	Effort        string          `json:"effort"`
+	Providers     []ProviderInfo  `json:"providers"`
+	Models        []string        `json:"models"`
+	Multimodal    map[string]bool `json:"multimodal"`
 }
 
 type ProviderInfo struct {

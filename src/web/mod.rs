@@ -30,7 +30,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::agent::Agent;
 use crate::extensions::skills::Skill;
@@ -325,6 +325,25 @@ fn providers_json(providers: &Providers) -> Value {
             }))
         })
         .collect();
+    let mut multimodal = Map::new();
+    let mut record = |spec: &str| {
+        if let Ok(target) = providers.target(spec) {
+            multimodal.insert(spec.to_string(), json!(target.multimodal()));
+        }
+    };
+    for name in providers.names() {
+        if let Some(p) = providers.provider(name) {
+            for model in p.models.keys() {
+                record(&format!("{name}/{model}"));
+            }
+        }
+    }
+    for spec in [Some(&providers.default_model), providers.subagent_model.as_ref(), providers.advisor_model.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        record(spec);
+    }
     json!({
         "default_model": providers.default_model,
         "subagent_model": providers.subagent_model,
@@ -332,6 +351,7 @@ fn providers_json(providers: &Providers) -> Value {
         "effort": providers.effort.as_str(),
         "providers": list,
         "models": providers.listed_models(),
+        "multimodal": multimodal,
     })
 }
 
@@ -494,11 +514,35 @@ fn pasted_attachments(line: &str, images: &[PastedImage]) -> Result<Vec<mentions
     Ok(out)
 }
 
+/// Rejects images and PDFs for a model whose `multimodal` is off.
+fn check_multimodal(
+    attachments: &[mentions::Attachment],
+    model: &str,
+    multimodal: bool,
+) -> ApiResult<()> {
+    let media = attachments.iter().flat_map(|a| a.blocks.iter()).any(|b| {
+        matches!(b["type"].as_str(), Some("image" | "document"))
+    });
+    if media && !multimodal {
+        return Err(bad_request(format!(
+            "model {model} does not support multimodal input (images or PDFs); enable \"multimodal\" for it in settings or switch to another model"
+        )));
+    }
+    Ok(())
+}
+
 /// What a task does for `line`: a turn on its message, where `/init` asks
 /// for `AGENTS.md`, `/<skill> args` loads that skill (or runs it in a
 /// subagent first, if it forks), `@path` mentions are attached and pasted
 /// images resolve. Also returns the user event for the log.
-async fn user_message(state: &AppState, line: &str, files: &FileTracker, images: &[PastedImage]) -> ApiResult<(Work, Value)> {
+async fn user_message(
+    state: &AppState,
+    line: &str,
+    files: &FileTracker,
+    images: &[PastedImage],
+    model: &str,
+    multimodal: bool,
+) -> ApiResult<(Work, Value)> {
     let prompt = match line.strip_prefix('/') {
         Some(command) => {
             let (name, args) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
@@ -512,6 +556,7 @@ async fn user_message(state: &AppState, line: &str, files: &FileTracker, images:
                     .ok_or_else(|| bad_request(format!("unknown skill /{name}")))?;
                 let mut expanded = mentions::expand(line, files);
                 expanded.attachments.extend(pasted_attachments(line, images).map_err(bad_request)?);
+                check_multimodal(&expanded.attachments, model, multimodal)?;
                 let attached = tasks::media_blocks(expanded.attachments.iter().flat_map(|a| a.blocks.iter()));
                 let labels = expanded.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>();
                 let user = json!({"type":"user", "text":line, "warnings":expanded.warnings,
@@ -523,6 +568,7 @@ async fn user_message(state: &AppState, line: &str, files: &FileTracker, images:
     };
     let mut expanded = mentions::expand(line, files);
     expanded.attachments.extend(pasted_attachments(line, images).map_err(bad_request)?);
+    check_multimodal(&expanded.attachments, model, multimodal)?;
     let attached = tasks::media_blocks(expanded.attachments.iter().flat_map(|a| a.blocks.iter()));
     let event = json!({
         "type": "user",
@@ -785,7 +831,9 @@ async fn create_task(State(state): State<Shared>, Json(req): Json<NewTask>) -> A
         agent.set_git_status(true);
         agent
     };
-    let (work, user) = user_message(&state, prompt, &files, &req.images).await?;
+    let model = agent.client().spec().to_string();
+    let multimodal = agent.client().multimodal();
+    let (work, user) = user_message(&state, prompt, &files, &req.images, &model, multimodal).await?;
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let title = req.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| title_for(prompt));
     let task = Task::new(id, title, def, files, agent, state.forks.clone(), worktree);
@@ -818,7 +866,10 @@ async fn send_message(
             let focus = Some(focus.trim()).filter(|f| !f.is_empty()).map(String::from);
             (Work::Compact(focus), json!({"type": "user", "text": prompt, "attachments": [], "warnings": [], "images": []}))
         }
-        None => user_message(&state, prompt, &task.files, &req.images).await?,
+        None => {
+            let client = task.current_client(state.live.read().unwrap().client()?);
+            user_message(&state, prompt, &task.files, &req.images, client.spec(), client.multimodal()).await?
+        }
     };
     task.send(work, user).map_err(|e| api_error(StatusCode::CONFLICT, e))?;
     Ok(Json(task.summary()))
@@ -1080,6 +1131,36 @@ mod tests {
     fn titles() {
         assert_eq!(title_for("fix the bug\nmore"), "fix the bug");
         assert_eq!(title_for(&"字".repeat(70)).chars().count(), 61);
+    }
+
+    #[test]
+    fn blocks_media_for_text_only_models() {
+        use crate::llm::config::tests::{file, no_env};
+        use crate::llm::Providers;
+        let image = mentions::Attachment {
+            label: "pic.png (image, 1 B)".into(),
+            blocks: vec![json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}})],
+        };
+        let document = mentions::Attachment {
+            label: "spec.pdf (pdf, 1 B)".into(),
+            blocks: vec![json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA=="}})],
+        };
+        assert!(check_multimodal(&[], "gw/m", false).is_ok());
+        assert!(check_multimodal(std::slice::from_ref(&image), "gw/m", true).is_ok());
+        assert!(check_multimodal(std::slice::from_ref(&image), "gw/text-only", false).is_err());
+        assert!(check_multimodal(std::slice::from_ref(&document), "gw/text-only", false).is_err());
+
+        let providers = Providers::from_parts(
+            &file(json!({"model": "gw/m", "providers": {"gw": {
+                "protocol": "anthropic", "base_url": "https://gw.example.com", "api_key": "k",
+                "models": {"m": {}, "text-only": {"multimodal": false}}
+            }}})),
+            &no_env,
+        )
+        .unwrap();
+        let info = providers_json(&providers);
+        assert_eq!(info["multimodal"]["gw/m"], true);
+        assert_eq!(info["multimodal"]["gw/text-only"], false);
     }
 
     #[test]

@@ -266,7 +266,8 @@ impl<'a> Repl<'a> {
         let inbox = self.agent.inbox().clone();
         let session = self.recorder.as_ref().map(|rec| (rec.meta().id, rec.file()));
         status_line::refresh(self.agent, session.as_ref().map(|(id, file)| (id.as_str(), file.clone())), &self.out);
-        let read = self.editor.helper().unwrap().read_box(&self.out, &mut self.typing, inbox, past).await;
+        let multimodal = self.agent.client().multimodal();
+        let read = self.editor.helper().unwrap().read_box(&self.out, &mut self.typing, inbox, past, multimodal).await;
         self.out.set_status(None);
         let Some((line, images)) = read? else { return Ok(Read::Again) };
         let line = repl::join_continuations(line.trim());
@@ -364,7 +365,7 @@ impl<'a> Repl<'a> {
     /// Runs the turn for `prompt`, what `line`, typed with `images`,
     /// expanded to.
     async fn prompt(&mut self, line: &str, prompt: &str, images: &[(usize, Image)]) {
-        let attached = turn::attachments(line, images, &self.files);
+        let attached = turn::attachments(line, images, &self.files, self.agent.client().multimodal());
         let (content, title) = turn::prompt_content(self.agent, line, prompt, attached, &self.out);
         self.run_turn(content, title).await;
     }

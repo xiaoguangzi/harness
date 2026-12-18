@@ -94,6 +94,135 @@ func TestEditProviderDialogRenaming(t *testing.T) {
 	}
 }
 
+// TestModelDialogAppliesMultimodalAndParams walks the per-model editor: the
+// model dialog saves limits, effort, price, extra_body and the multimodal
+// switch into the provider dialog, and the provider dialog keeps that config
+// for the listed models and the existing config for the untoched ones.
+func TestModelDialogAppliesMultimodalAndParams(t *testing.T) {
+	a := testApp()
+	var info Info
+	info.Config.Text = `{
+		"providers": {
+			"gw": {
+				"protocol": "anthropic",
+				"base_url": "https://gw.example.com",
+				"models": {
+					"m": {"context_window": 1000},
+					"text": {"multimodal": true}
+				}
+			}
+		}
+	}`
+	a.loadSettings(&info)
+	a.openProviderDialog("gw")
+	a.openProviderModelDialog("text")
+	if !a.providerModelMultimodal.Peek() {
+		t.Fatal("multimodal=true did not load as supported")
+	}
+	a.providerModelMultimodal.Set(false)
+	a.providerModelMaxTokens.Set("4096")
+	a.providerModelCtxWindow.Set("64000")
+	a.providerModelEffort.Set("high")
+	a.providerModelPriceInput.Set("1.25")
+	a.providerModelPriceOutput.Set("10")
+	a.providerModelPriceCacheR.Set("0.5")
+	a.providerModelExtraBody.Set(`{"reasoning": {"effort": "high"}}`)
+	a.saveProviderModelDialog()
+	if a.providerModelAsk.Peek() {
+		t.Fatal("the model dialog stayed open after 确定")
+	}
+	cfg := a.providerDlgModelConfigs["text"]
+	if on, ok := cfg["multimodal"].(bool); !ok || on {
+		t.Errorf("multimodal = %v", cfg["multimodal"])
+	}
+	if got := docNumber(cfg, "max_tokens"); got != "4096" {
+		t.Errorf("max_tokens = %q", got)
+	}
+	if got := docNumber(cfg, "context_window"); got != "64000" {
+		t.Errorf("context_window = %q", got)
+	}
+	if got := docString(cfg, "effort"); got != "high" {
+		t.Errorf("effort = %q", got)
+	}
+	if price := docMap(cfg, "price"); price["input"] != 1.25 || price["output"] != 10.0 || price["cache_read"] != 0.5 {
+		t.Errorf("price = %v", price)
+	}
+	if docMap(cfg, "extra_body") == nil {
+		t.Errorf("extra_body missing: %v", cfg)
+	}
+
+	// An invalid extra_body keeps the dialog open and reports why.
+	a.openProviderModelDialog("text")
+	a.providerModelExtraBody.Set("[1, 2]")
+	a.saveProviderModelDialog()
+	if !a.providerModelAsk.Peek() || a.providerModelErr.Peek() == "" {
+		t.Fatal("invalid extra_body was accepted")
+	}
+	if _, ok := a.providerDlgModelConfigs["text"]["multimodal"].(bool); !ok {
+		t.Fatal("a rejected edit changed the stored model config")
+	}
+	a.saveProviderDialog()
+
+	providers := docMap(a.settingsDoc.Get(), "providers")
+	gw := docMap(providers, "gw")
+	models := docMap(gw, "models")
+	text := docMap(models, "text")
+	if on, ok := text["multimodal"].(bool); !ok || on {
+		t.Errorf("saved multimodal = %v", text["multimodal"])
+	}
+	if got := docNumber(text, "max_tokens"); got != "4096" {
+		t.Errorf("saved max_tokens = %q", got)
+	}
+	if got := docNumber(docMap(models, "m"), "context_window"); got != "1000" {
+		t.Errorf("untouched model context_window = %q", got)
+	}
+}
+
+func TestProviderModelEditorRenders(t *testing.T) {
+	a := testApp()
+	var info Info
+	info.Config.Text = `{"providers": {"gw": {"protocol": "anthropic", "models": {"text": {"multimodal": false}}}}}`
+	a.loadSettings(&info)
+	a.openProviderDialog("gw")
+	a.settingsAsk.Set(true)
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.Frame()
+	for _, want := range []string{"按模型设置（可单独编辑每个模型的参数与多模态）", "text", "不支持多模态"} {
+		if !tt.HasText(want) {
+			t.Fatalf("provider dialog lacks %q; have %v", want, tt.Texts())
+		}
+	}
+	a.openProviderModelDialog("text")
+	tt.Frame()
+	if !tt.HasText("编辑模型") || !tt.HasText("支持多模态（图片 / PDF 输入）") {
+		t.Fatalf("model dialog did not render; have %v", tt.Texts())
+	}
+	if a.providerModelMultimodal.Peek() {
+		t.Fatal("model dialog did not load multimodal=false")
+	}
+}
+
+func TestSupportsMultimodalUsesLiveConfigAndSettingsDoc(t *testing.T) {
+	a := testApp()
+	var info Info
+	info.Config.Text = `{"providers": {"gw": {"models": {"text": {"multimodal": false}}}}}`
+	a.loadSettings(&info)
+	if a.supportsMultimodal("gw/text") {
+		t.Error("settings doc said gw/text is text only")
+	}
+	if !a.supportsMultimodal("gw/vision") {
+		t.Error("unconfigured model should default to multimodal")
+	}
+	info.Config.Active = &ActiveConfig{
+		DefaultModel: "gw/text",
+		Multimodal:   map[string]bool{"gw/text": true},
+	}
+	a.loadSettings(&info)
+	if !a.supportsMultimodal("gw/text") {
+		t.Error("live config should override the settings doc")
+	}
+}
+
 // TestDeepSeekKeyField walks the DeepSeek tab: it loads the settings
 // file's own deepseek section, takes a typed key, and writes it back —
 // apart from the providers, which the 模型配置 tab holds.

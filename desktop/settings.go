@@ -467,6 +467,16 @@ func (a *app) openProviderDialog(edit string) {
 	}
 	a.providerDlgErr.Set("")
 	a.providerDlgFetchErr.Set("")
+	a.providerDlgModelConfigs = map[string]map[string]any{}
+	if cfg != nil {
+		for name, raw := range docMap(cfg, "models") {
+			if m, ok := raw.(map[string]any); ok {
+				a.providerDlgModelConfigs[name] = cloneDocMap(m)
+			}
+		}
+	}
+	a.providerModelAsk.Set(false)
+	a.providerModelRev.Set(a.providerModelRev.Peek() + 1)
 	a.providerAsk.Set(true)
 }
 
@@ -518,9 +528,11 @@ func (a *app) saveProviderDialog() {
 		if model == "" {
 			continue
 		}
-		// Keep what the model already configures, so the dialog does not
-		// wipe per-model settings the JSON tab holds.
-		if prev, ok := models[model]; ok {
+		// Keep the settings edited in the model dialog, or what the model
+		// already configures, so the dialog does not wipe per-model settings.
+		if edited, ok := a.providerDlgModelConfigs[model]; ok {
+			listed[model] = cloneDocMap(edited)
+		} else if prev, ok := models[model]; ok {
 			listed[model] = prev
 		} else {
 			listed[model] = map[string]any{}
@@ -546,6 +558,7 @@ func (a *app) saveProviderDialog() {
 	doc["providers"] = providers
 	a.settingsDoc.Set(doc)
 	a.providerAsk.Set(false)
+	a.providerModelAsk.Set(false)
 }
 
 // fetchDialogModels opens the model picker for the provider in the dialog
@@ -965,6 +978,7 @@ func (a *app) providerDialogPane() {
 					Style(tinyStyle, s.TextColor(s.Palette.Danger))
 			})
 		})
+		a.providerModelSettingsList()
 		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 			ui.Text("max_tokens").Style(tinyStyle)
 			ui.TextInput(a.providerDlgMaxTokens).Style(s.FontSize(12), s.Width(90))
@@ -989,6 +1003,307 @@ func (a *app) dialogField(label string, value *ui.Signal[string], hint string, p
 		ui.Text(label).Style(smallStyle)
 		ui.TextInput(value).Placeholder(hint).Password(password).Style(s.FontSize(12))
 	})
+}
+
+// providerModelRow is one model's line in the provider dialog: its name and
+// a one-line summary of its per-model settings.
+type providerModelRow struct {
+	Name    string
+	Summary string
+}
+
+func (a *app) providerModelRows() []providerModelRow {
+	_ = a.providerModelRev.Get()
+	var rows []providerModelRow
+	seen := map[string]bool{}
+	for _, line := range strings.Split(a.providerDlgModels.Get(), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		rows = append(rows, providerModelRow{
+			Name:    name,
+			Summary: modelConfigSummary(a.providerDlgModelConfigs[name]),
+		})
+	}
+	return rows
+}
+
+func (a *app) providerModelSettingsList() {
+	ui.Show(func() bool { return len(a.providerModelRows()) > 0 }, func() {
+		ui.Column().Style(s.Gap(3)).Children(func() {
+			ui.Text("按模型设置（可单独编辑每个模型的参数与多模态）").Style(tinyStyle)
+			ui.ScrollView().Style(s.MaxHeight(128)).Children(func() {
+				ui.Column().Style(s.Gap(4)).Children(func() {
+					ui.For(func() []providerModelRow { return a.providerModelRows() },
+						func(r providerModelRow) string { return r.Name },
+						func(r providerModelRow) {
+							ui.Row().Style(
+								s.Gap(8), s.Align(s.Center), s.MinWidth(0), s.Padding(4, 8),
+								s.Radius(6), s.Background(s.Palette.Background),
+								s.BorderWidth(1), s.BorderColor(hairline),
+							).Children(func() {
+								ui.Text(r.Name).Style(s.FontSize(11.5), s.Font("monospace"), s.Grow(1), s.MinWidth(0), s.SingleLine(true)).TooltipTruncated()
+								ui.Text(r.Summary).Style(tinyStyle, s.TextColor(s.Palette.TextMuted), s.SingleLine(true)).TooltipTruncated()
+								ui.Button("编辑").Style(s.FontSize(11), pickerStyle).
+									OnClick(func() { a.openProviderModelDialog(r.Name) })
+							})
+						})
+				})
+			})
+		})
+	})
+}
+
+func (a *app) openProviderModelDialog(model string) {
+	cfg := cloneDocMap(a.providerDlgModelConfigs[model])
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	a.providerModelName.Set(model)
+	a.providerModelMaxTokens.Set(docNumber(cfg, "max_tokens"))
+	a.providerModelCtxWindow.Set(docNumber(cfg, "context_window"))
+	effort := docString(cfg, "effort")
+	if effort == "" {
+		effort = "默认"
+	}
+	a.providerModelEffort.Set(effort)
+	price := docMap(cfg, "price")
+	a.providerModelPriceInput.Set(docFloatString(price, "input"))
+	a.providerModelPriceOutput.Set(docFloatString(price, "output"))
+	a.providerModelPriceCacheR.Set(docFloatString(price, "cache_read"))
+	a.providerModelPriceCacheW.Set(docFloatString(price, "cache_write"))
+	if extra := docMap(cfg, "extra_body"); extra != nil {
+		if b, err := json.MarshalIndent(extra, "", "  "); err == nil {
+			a.providerModelExtraBody.Set(string(b))
+		} else {
+			a.providerModelExtraBody.Set("")
+		}
+	} else {
+		a.providerModelExtraBody.Set("")
+	}
+	on := true
+	if v, ok := cfg["multimodal"].(bool); ok {
+		on = v
+	}
+	a.providerModelMultimodal.Set(on)
+	a.providerModelErr.Set("")
+	a.providerModelAsk.Set(true)
+}
+
+func (a *app) saveProviderModelDialog() {
+	name := a.providerModelName.Get()
+	cfg := cloneDocMap(a.providerDlgModelConfigs[name])
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	for _, key := range []string{"max_tokens", "context_window", "effort", "price", "extra_body", "multimodal"} {
+		delete(cfg, key)
+	}
+	setNumber := func(key, value string) bool {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return true
+		}
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			a.providerModelErr.Set(fmt.Sprintf("%s 不是有效的非负整数：%s", key, value))
+			return false
+		}
+		cfg[key] = n
+		return true
+	}
+	if !setNumber("max_tokens", a.providerModelMaxTokens.Get()) ||
+		!setNumber("context_window", a.providerModelCtxWindow.Get()) {
+		return
+	}
+	if effort := a.providerModelEffort.Get(); effort != "" && effort != "默认" {
+		cfg["effort"] = effort
+	}
+	prices := []struct {
+		key, value string
+	}{
+		{"input", strings.TrimSpace(a.providerModelPriceInput.Get())},
+		{"output", strings.TrimSpace(a.providerModelPriceOutput.Get())},
+		{"cache_read", strings.TrimSpace(a.providerModelPriceCacheR.Get())},
+		{"cache_write", strings.TrimSpace(a.providerModelPriceCacheW.Get())},
+	}
+	anyPrice := false
+	for _, p := range prices {
+		if p.value != "" {
+			anyPrice = true
+		}
+	}
+	if anyPrice {
+		if prices[0].value == "" || prices[1].value == "" {
+			a.providerModelErr.Set("price 需要同时填写 input 和 output")
+			return
+		}
+		price := map[string]any{}
+		for _, p := range prices {
+			if p.value == "" {
+				continue
+			}
+			n, err := strconv.ParseFloat(p.value, 64)
+			if err != nil || n < 0 {
+				a.providerModelErr.Set(fmt.Sprintf("price.%s 不是有效的非负数：%s", p.key, p.value))
+				return
+			}
+			price[p.key] = n
+		}
+		cfg["price"] = price
+	}
+	if text := strings.TrimSpace(a.providerModelExtraBody.Get()); text != "" {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(text), &obj); err != nil || obj == nil {
+			msg := "extra_body 必须是合法的 JSON 对象"
+			if err != nil {
+				msg += "：" + err.Error()
+			}
+			a.providerModelErr.Set(msg)
+			return
+		}
+		cfg["extra_body"] = obj
+	}
+	if !a.providerModelMultimodal.Get() {
+		cfg["multimodal"] = false
+	}
+	a.providerDlgModelConfigs[name] = cfg
+	a.providerModelAsk.Set(false)
+	a.providerModelRev.Set(a.providerModelRev.Peek() + 1)
+}
+
+// providerModelDialog edits one model's settings inside the provider dialog.
+func (a *app) providerModelDialog() {
+	ui.Dialog(a.providerModelAsk, func(panel ui.Element) {
+		panel.Style(s.Width(560), s.MaxWidth(600), dialogPanelStyle)
+		panel.Children(func() { a.providerModelDialogPane() })
+	})
+}
+
+func (a *app) providerModelDialogPane() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Text("编辑模型").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
+			ui.Button("关闭").Style(s.FontSize(12), pickerStyle).
+				OnClick(func() { a.providerModelAsk.Set(false) })
+		})
+		ui.Text(func() string { return a.providerModelName.Get() }).
+			Style(s.FontSize(12.5), s.Font("monospace"), s.TextColor(s.Palette.TextMuted), s.SingleLine(true)).
+			TooltipTruncated()
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			a.modelNumberField("max_tokens", a.providerModelMaxTokens)
+			a.modelNumberField("context_window", a.providerModelCtxWindow)
+			ui.Column().Style(s.Gap(3)).Children(func() {
+				ui.Text("effort").Style(tinyStyle)
+				ui.Select(a.providerModelEffort, []string{"默认", "low", "medium", "high", "xhigh", "max"}).
+					Style(s.FontSize(12), s.Width(110))
+			})
+		})
+		ui.Column().Style(s.Gap(3)).Children(func() {
+			ui.Text("price（美元 / 百万 token；填写时 input 与 output 必填）").Style(tinyStyle)
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				a.modelNumberField("input", a.providerModelPriceInput)
+				a.modelNumberField("output", a.providerModelPriceOutput)
+				a.modelNumberField("cache_read", a.providerModelPriceCacheR)
+				a.modelNumberField("cache_write", a.providerModelPriceCacheW)
+			})
+		})
+		ui.Column().Style(s.Gap(3)).Children(func() {
+			ui.Text("extra_body（JSON 对象，合并进请求）").Style(tinyStyle)
+			ui.TextArea(a.providerModelExtraBody).Lines(2, 5).Placeholder("{\"key\": \"value\"}").
+				Style(s.FontSize(12), s.Font("monospace"))
+		})
+		ui.Column().Style(s.Gap(3)).Children(func() {
+			ui.Checkbox(a.providerModelMultimodal, "支持多模态（图片 / PDF 输入）").Style(s.FontSize(12))
+			ui.Text("关闭后，粘贴或发送图片会被拦截；工具返回的图片在发给该模型时替换为文字占位。").
+				Style(tinyStyle, s.TextColor(s.Palette.TextMuted))
+		})
+		ui.Show(func() bool { return a.providerModelErr.Get() != "" }, func() {
+			ui.Text(func() string { return a.providerModelErr.Get() }).
+				Style(smallStyle, s.TextColor(s.Palette.Danger))
+		})
+		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+			ui.Button("取消").Style(s.FontSize(12), pickerStyle).
+				OnClick(func() { a.providerModelAsk.Set(false) })
+			ui.PrimaryButton("确定").Style(s.FontSize(12)).OnClick(a.saveProviderModelDialog)
+		})
+	})
+}
+
+func (a *app) modelNumberField(label string, value *ui.Signal[string]) {
+	ui.Column().Style(s.Gap(3)).Children(func() {
+		ui.Text(label).Style(tinyStyle)
+		ui.TextInput(value).Style(s.FontSize(12), s.Width(96))
+	})
+}
+
+func cloneDocValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneDocMap(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = cloneDocValue(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func cloneDocMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneDocValue(v)
+	}
+	return out
+}
+
+func docFloatString(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case string:
+		return v
+	}
+	return ""
+}
+
+func modelConfigSummary(cfg map[string]any) string {
+	parts := make([]string, 0, 6)
+	if v := docNumber(cfg, "max_tokens"); v != "" {
+		parts = append(parts, "max "+v)
+	}
+	if v := docNumber(cfg, "context_window"); v != "" {
+		parts = append(parts, "ctx "+v)
+	}
+	if v := docString(cfg, "effort"); v != "" {
+		parts = append(parts, "effort "+v)
+	}
+	if docMap(cfg, "price") != nil {
+		parts = append(parts, "price")
+	}
+	if docMap(cfg, "extra_body") != nil {
+		parts = append(parts, "extra_body")
+	}
+	if on, ok := cfg["multimodal"].(bool); ok && !on {
+		parts = append(parts, "不支持多模态")
+	}
+	if len(parts) == 0 {
+		return "默认配置"
+	}
+	return strings.Join(parts, " · ")
 }
 
 // providerPickDialog is the model picker over the provider dialog: the
@@ -1648,6 +1963,10 @@ func docNumber(m map[string]any, key string) string {
 		return strconv.FormatInt(int64(v), 10)
 	case int64:
 		return strconv.FormatInt(v, 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case int:
+		return strconv.Itoa(v)
 	case string:
 		return v
 	}

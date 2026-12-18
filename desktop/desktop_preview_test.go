@@ -43,7 +43,25 @@ func TestDesktopPreview(t *testing.T) {
 		}
 	}
 	save("welcome-light")
+	first := a.newProject(a.workspace.Peek())
+	second := a.newProject("/Users/demo/code/storefront")
+	second.lists.Set(projectLists{sessions: []SessionSummary{
+		{ID: "home", Title: "调整首页推荐商品布局", Updated: now},
+		{ID: "cart", Title: "修复购物车数量同步", Updated: now - 86400},
+		{ID: "mobile", Title: "完善移动端结算页交互", Updated: now - 90000},
+		{ID: "i18n", Title: "补充订单详情页的国际化文案和回归测试", Updated: now - 91000},
+		{ID: "login", Title: "优化登录流程", Updated: now - 92000},
+		{ID: "test", Title: "运行单元测试", Updated: now - 93000},
+	}})
+	a.setActiveProject(first)
+	a.activeProjectKeySig.Set(first.key)
+	a.setProjects([]*project{first, second})
+	tt.Frame()
+	save("projects-light")
 	tt.SetDark(true)
+	save("projects-dark")
+	a.setProjects([]*project{first})
+	tt.Frame()
 	save("welcome-dark")
 
 	a.selected.Set(1)

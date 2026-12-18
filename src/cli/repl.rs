@@ -60,6 +60,7 @@ impl ReplHelper {
         typing: &mut super::input::Typing,
         inbox: Arc<Inbox>,
         history: Vec<String>,
+        multimodal: bool,
     ) -> Result<Option<(String, Vec<(usize, Image)>)>, rustyline::error::ReadlineError> {
         use super::keys::KeyWatch;
         use rustyline::error::ReadlineError;
@@ -87,7 +88,7 @@ impl ReplHelper {
             };
             if out.question_key(&key) || out.tool_output_key(&key) { continue; }
             if key == Key::PasteImage {
-                super::turn::paste_clipboard(out);
+                super::turn::paste_clipboard(out, multimodal);
                 continue;
             }
             let action = out.edit_input(|t| {

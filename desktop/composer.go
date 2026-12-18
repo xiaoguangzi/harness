@@ -393,6 +393,7 @@ func (a *app) dialogs() {
 	// The provider, MCP and plugin dialogs open on top of the settings.
 	a.providerDialog()
 	a.providerPickDialog()
+	a.providerModelDialog()
 	a.mcpImportDialog()
 	a.mcpAddDialog()
 	a.pluginDialog()

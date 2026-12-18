@@ -266,6 +266,26 @@ func resolveWorkspace(explicit string) string {
 	return dir
 }
 
+// A checkout build (desktop/desktop or go run . from desktop/) can open
+// folders outside this repository. Keep using its own Rust build for those
+// projects, even when harness isn't installed on PATH.
+func checkoutHarness(desktopDir string) string {
+	if filepath.Base(desktopDir) != "desktop" {
+		return ""
+	}
+	mod, err := os.ReadFile(filepath.Join(desktopDir, "go.mod"))
+	if err != nil || !strings.HasPrefix(string(mod), "module harness/desktop\n") {
+		return ""
+	}
+	for _, profile := range []string{"release", "debug"} {
+		bin := filepath.Join(filepath.Dir(desktopDir), "target", profile, "harness")
+		if isExecutableFile(bin) {
+			return bin
+		}
+	}
+	return ""
+}
+
 func resolveHarnessBinary(workspace string) (string, error) {
 	var self os.FileInfo
 	if exe, err := os.Executable(); err == nil {

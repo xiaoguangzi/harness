@@ -52,6 +52,16 @@ fn build_body(target: &Target<'_>, system: &str, tools: &[ToolDef], messages: &[
             })
         })
         .collect();
+    let sanitized;
+    let messages = if target.multimodal() {
+        messages
+    } else {
+        sanitized = messages
+            .iter()
+            .map(|m| Message { role: m.role, content: super::omit_media(&m.content), source: m.source.clone() })
+            .collect::<Vec<_>>();
+        &sanitized
+    };
     let mut body = json!({
         "model": target.model,
         "instructions": system,
@@ -475,6 +485,35 @@ mod tests {
             body["tools"],
             json!([{"type": "function", "name": "grep", "description": "search", "parameters": {"type": "object"}, "strict": false}])
         );
+    }
+
+    #[test]
+    fn omits_media_for_text_only_models() {
+        let p = Providers::from_parts(
+            &file(json!({"model": "gw/m", "providers": {"gw": {
+                "protocol": "openai-responses", "base_url": "https://gw.example.com/v1",
+                "models": {"m": {}, "text-only": {"multimodal": false}}
+            }}})),
+            &no_env,
+        )
+        .unwrap();
+        let messages = [Message::user(vec![
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}),
+            json!({"type": "text", "text": "look"}),
+            json!({"type": "tool_result", "tool_use_id": "call_1", "content": [
+                {"type": "text", "text": "shot"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BBB"}},
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "CCC"}},
+            ]}),
+        ])];
+        let body = build_body(&p.target("gw/text-only").unwrap(), "sys", &[], &messages);
+        let sent = body["input"].to_string();
+        assert!(!sent.contains("input_image"));
+        assert!(!sent.contains("input_file"));
+        assert!(sent.contains("[image omitted: this model does not support multimodal input]"));
+        assert!(sent.contains("[document omitted: this model does not support multimodal input]"));
+        let body = build_body(&p.target("gw/m").unwrap(), "sys", &[], &messages);
+        assert!(body["input"].to_string().contains("input_image"));
     }
 
     #[test]

@@ -45,22 +45,17 @@ var (
 
 	sidebarHeadStyle = s.Of(s.Direction(s.Horizontal), s.Gap(9), s.Align(s.Center), s.Padding(0, 10, 0, 14), s.MinHeight(56))
 
-	// workspaceChipStyle is the workspace switcher under the sidebar's
-	// header, a full-width row that reads as a button.
-	workspaceChipStyle = s.Of(
+	// The branch picker follows the active checkout below the project list.
+	branchChipStyle = s.Of(
 		s.Direction(s.Horizontal), s.Gap(7), s.Align(s.Center),
 		s.Padding(6, 10), s.Radius(9), s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(sidebarHover)),
 	)
 
-	// branchChipStyle is the branch switcher under the project list,
-	// its sibling: same look, showing the checkout's branch.
-	branchChipStyle = workspaceChipStyle
-
 	// projectHeadStyle is the 项目 heading above the open project rows.
 	projectHeadStyle = s.Of(
 		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4),
-		s.Padding(8, 4, 2, 4),
+		s.Padding(4, 12),
 	)
 
 	sidebarPadStyle = s.Of(s.Padding(8, 12, 6, 12), s.Gap(8))
@@ -363,22 +358,6 @@ func (a *app) banners() {
 }
 
 func (a *app) sidebarPane() {
-	tasks := ui.NewMemoFunc(func() []TaskSummary { return a.filteredTasks() }, func(x, y []TaskSummary) bool {
-		if len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if x[i].ID != y[i].ID || x[i].Title != y[i].Title || x[i].Status != y[i].Status || x[i].Active != y[i].Active || x[i].PendingTasks != y[i].PendingTasks || x[i].PendingPermissions != y[i].PendingPermissions || x[i].PendingQuestions != y[i].PendingQuestions {
-				return false
-			}
-		}
-		return true
-	})
-	sessions := ui.NewMemoFunc(func() []SessionSummary { return a.filteredSessions() }, slices.Equal)
-	// The history groups by date, as the desktop chat apps group theirs.
-	groups := ui.NewMemoFunc(func() []sessionGroup {
-		return groupSessionsByDate(sessions.Get())
-	}, sessionGroupsEqual)
 	bar := ui.Current().TitleBar()
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Background(sidebarBg)).Children(func() {
 		ui.Row().DragWindow().Style(sidebarHeadStyle, s.Dynamic(func() s.Attr {
@@ -391,27 +370,50 @@ func (a *app) sidebarPane() {
 			ui.Text("Harness").Style(wordmarkStyle, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 			a.iconButton(iconPanel, "收起侧栏", func() { a.sidebarOpen.Set(false) })
 		})
-		// The open projects, the active checkout's branch, and the picker
-		// that adds another project sit together as the sidebar's context:
-		// where the next prompt runs and where its changes land.
-		ui.Column().Style(s.Padding(0, 10, 2, 10), s.Gap(1)).Children(func() {
-			ui.Row().Style(projectHeadStyle).Children(func() {
-				ui.Text("项目").Style(historyLabelStyle)
-				a.iconButton(iconPlus, "打开项目…", a.chooseWorkspace)
+		ui.Column().Style(sidebarPadStyle).Children(func() {
+			ui.Button("").Label("新对话").Style(s.Width(s.Fill), s.MinHeight(36), s.Padding(6, 10),
+				s.Radius(10), s.Justify(s.Start), s.Gap(8), s.Background(accentSoft),
+				s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.Accent.Alpha(0.16)))).
+				OnClick(a.startConversation).Children(func() {
+				ui.Icon(iconPencil).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
+				ui.Text("新对话").Style(s.Grow(1), s.FontSize(13), s.FontWeight(s.Semibold))
+				ui.Text(shortcutLabel("N")).Style(keycapStyle)
 			})
-			ui.Show(func() bool { return len(a.projectList.Get()) <= 5 }, func() {
-				a.projectRows()
-			}, func() {
-				ui.ScrollView().Style(s.Height(160)).Children(func() {
-					a.projectRows()
-				})
-			})
-			ui.Button("").Label("打开项目…").Style(quietButtonStyle, workspaceChipStyle, s.Width(s.Fill), s.Justify(s.Start)).
-				Tooltip("打开项目（" + shortcutLabel("O") + "）").
+			a.searchEl = ui.SearchField(a.query).Placeholder("搜索任务与会话").Label("搜索").
+				Tooltip("搜索会话（"+shortcutLabel("K")+"）").
+				Style(s.FontSize(12.5), s.MinHeight(34), s.Background(s.Palette.Surface), s.BorderColor(hairline))
+			if a.focusSearchOnMount {
+				a.focusSearchOnMount = false
+				a.searchEl.AutoFocus()
+			}
+		})
+		ui.Row().Style(projectHeadStyle).Children(func() {
+			ui.Text("项目").Style(historyLabelStyle)
+			ui.Button("").Label("打开项目…").Tooltip("打开项目（"+shortcutLabel("O")+"）").
+				Style(sidebarLinkStyle, s.Gap(4), s.Align(s.Center)).
 				OnClick(a.chooseWorkspace).Children(func() {
-				ui.Icon(iconPlus).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
-				ui.Text("打开项目…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+				ui.Icon(iconPlus).Style(s.Width(13), s.Height(13))
+				ui.Text("打开项目…").Style(s.FontSize(12))
 			})
+		})
+		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Padding(2, 6, 12, 6), s.Gap(6)).Children(func() {
+				ui.For(a.projectList, func(p *project) string { return p.key }, func(p *project) {
+					ui.Column().Style(s.MinWidth(0), s.Gap(1)).Children(func() {
+						a.projectRow(p)
+						ui.Show(func() bool { return !a.projectCollapsed(p) }, func() {
+							ui.Show(func() bool {
+								return len(a.projectList.Get()) == 1 || a.selectingIn(p)
+							}, a.conversationDetails, func() { a.projectConversations(p) })
+						})
+					})
+				})
+				ui.Show(func() bool {
+					return len(a.projectList.Get()) == 0 && (len(a.tasks.Get()) > 0 || len(a.sessions.Get()) > 0)
+				}, a.conversationDetails)
+			})
+		})
+		ui.Column().Style(s.Padding(0, 8, 2, 8)).Children(func() {
 			// The branch chip: where the checkout stands now — and so where
 			// the AI's changes land — with a picker to switch branches. It
 			// stays hidden outside a git repository.
@@ -432,61 +434,6 @@ func (a *app) sidebarPane() {
 				})
 			})
 		})
-		ui.Column().Style(sidebarPadStyle).Children(func() {
-			ui.Button("").Label("新对话").Style(s.Width(s.Fill), s.MinHeight(36), s.Padding(6, 10),
-				s.Radius(10), s.Justify(s.Start), s.Gap(8), s.Background(accentSoft),
-				s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.Accent.Alpha(0.16)))).
-				OnClick(a.startConversation).Children(func() {
-				ui.Icon(iconPencil).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
-				ui.Text("新对话").Style(s.Grow(1), s.FontSize(13), s.FontWeight(s.Semibold))
-				ui.Text(shortcutLabel("N")).Style(keycapStyle)
-			})
-			a.searchEl = ui.SearchField(a.query).Placeholder("搜索任务与会话").Label("搜索").
-				Tooltip("搜索会话（"+shortcutLabel("K")+"）").
-				Style(s.FontSize(12.5), s.MinHeight(34), s.Background(s.Palette.Surface), s.BorderColor(hairline))
-			if a.focusSearchOnMount {
-				a.focusSearchOnMount = false
-				a.searchEl.AutoFocus()
-			}
-		})
-		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Padding(2, 4, 12, 4), s.Gap(1)).Children(func() {
-				ui.Show(func() bool { return len(tasks.Get()) > 0 }, func() {
-					ui.Text("任务").Style(sectionStyle)
-					ui.For(tasks, func(t TaskSummary) int64 { return t.ID }, func(t TaskSummary) {
-						a.taskRow(t)
-					})
-				})
-				ui.Show(func() bool { return len(sessions.Get()) > 0 }, func() {
-					ui.Row().Style(historyHeadStyle).Children(func() {
-						ui.Text("历史会话").Style(historyLabelStyle)
-						ui.Show(func() bool { return !a.sessionSelecting.Get() }, func() {
-							ui.Button("多选").Style(sidebarLinkStyle).
-								Tooltip("选择多个会话批量删除（" + batchDeleteLabel() + "）").
-								OnClick(a.enterSessionSelect)
-						}, func() {
-							ui.Button("完成").Style(sidebarLinkStyle).
-								Tooltip("结束多选").
-								OnClick(a.exitSessionSelect)
-						})
-					})
-					ui.For(groups, func(g sessionGroup) string { return g.Label }, func(g sessionGroup) {
-						ui.Text(g.Label).Style(groupStyle)
-						ui.For(g.Items, func(x SessionSummary) string { return x.ID }, func(x SessionSummary) {
-							a.sessionRow(x)
-						})
-					})
-				})
-				ui.Show(func() bool { return len(tasks.Get()) == 0 && len(sessions.Get()) == 0 }, func() {
-					ui.Text(func() string {
-						if strings.TrimSpace(a.query.Get()) != "" {
-							return "没有匹配的任务或会话"
-						}
-						return "此工作区还没有会话"
-					}).Style(smallStyle, s.Padding(12, 10))
-				})
-			})
-		})
 		ui.Show(a.sessionSelecting.Get, func() {
 			a.sessionSelectionBar()
 		}, func() {
@@ -495,15 +442,69 @@ func (a *app) sidebarPane() {
 	})
 }
 
-// sessionSelectionBar is the sidebar's footer while multi-select is on:
-// how many sessions are picked, 全选 / 取消全选, and 删除所选.
-// projectRows lists the open projects in the sidebar.
-func (a *app) projectRows() {
+// conversationDetails keeps the full task metadata, date groups and
+// selection controls for a single workspace or a batch operation.
+func (a *app) conversationDetails() {
+	tasks := ui.NewMemoFunc(func() []TaskSummary { return a.filteredTasks() }, func(x, y []TaskSummary) bool {
+		if len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if x[i].ID != y[i].ID || x[i].Title != y[i].Title || x[i].Status != y[i].Status || x[i].Active != y[i].Active || x[i].PendingTasks != y[i].PendingTasks || x[i].PendingPermissions != y[i].PendingPermissions || x[i].PendingQuestions != y[i].PendingQuestions {
+				return false
+			}
+		}
+		return true
+	})
+	sessions := ui.NewMemoFunc(func() []SessionSummary { return a.filteredSessions() }, slices.Equal)
+	// The history groups by date, as the desktop chat apps group theirs.
+	groups := ui.NewMemoFunc(func() []sessionGroup {
+		return groupSessionsByDate(sessions.Get())
+	}, sessionGroupsEqual)
 	ui.Column().Style(s.Gap(1)).Children(func() {
-		ui.For(a.projectList, func(p *project) string { return p.key }, func(p *project) {
-			a.projectRow(p)
+		ui.Show(func() bool { return len(tasks.Get()) > 0 }, func() {
+			ui.Text("任务").Style(sectionStyle)
+			ui.For(tasks, func(t TaskSummary) int64 { return t.ID }, func(t TaskSummary) {
+				a.taskRow(t)
+			})
+		})
+		ui.Show(func() bool { return len(sessions.Get()) > 0 }, func() {
+			ui.Row().Style(historyHeadStyle).Children(func() {
+				ui.Text("历史会话").Style(historyLabelStyle)
+				ui.Show(func() bool { return !a.sessionSelecting.Get() }, func() {
+					ui.Button("多选").Style(sidebarLinkStyle).
+						Tooltip("选择多个会话批量删除（" + batchDeleteLabel() + "）").
+						OnClick(a.enterSessionSelect)
+				}, func() {
+					ui.Button("完成").Style(sidebarLinkStyle).
+						Tooltip("结束多选").
+						OnClick(a.exitSessionSelect)
+				})
+			})
+			ui.For(groups, func(g sessionGroup) string { return g.Label }, func(g sessionGroup) {
+				ui.Text(g.Label).Style(groupStyle)
+				ui.For(g.Items, func(x SessionSummary) string { return x.ID }, func(x SessionSummary) {
+					a.sessionRow(x)
+				})
+			})
+		})
+		ui.Show(func() bool { return len(tasks.Get()) == 0 && len(sessions.Get()) == 0 }, func() {
+			ui.Text(func() string {
+				if strings.TrimSpace(a.query.Get()) != "" {
+					return "没有匹配的任务或会话"
+				}
+				return "此工作区还没有会话"
+			}).Style(smallStyle, s.Padding(12, 10))
 		})
 	})
+}
+
+func (a *app) selectingIn(p *project) bool {
+	return a.activeProjectKeySig.Get() == p.key && a.sessionSelecting.Get()
+}
+
+func (a *app) projectCollapsed(p *project) bool {
+	return p.collapsed.Get() && strings.TrimSpace(a.query.Get()) == "" && !a.selectingIn(p)
 }
 
 // projectRow is one open project: click to switch, right-click to close.
@@ -516,19 +517,29 @@ func (a *app) projectRow(p *project) {
 			return rowActiveStyle
 		}
 		return s.Of()
-	})).OnClick(func() { a.switchProject(p) }).Children(func() {
-		ui.Box().Style(s.Width(2), s.Height(24), s.Radius(1), s.Dynamic(func() s.Attr {
+	})).Tooltip(func() string { return p.dirSig.Get() }).OnClick(func() {
+		if p != a.activeProject() {
+			a.switchProject(p)
+		} else if !a.sessionSelecting.Peek() && strings.TrimSpace(a.query.Peek()) == "" {
+			p.collapsed.Update(func(v bool) bool { return !v })
+		}
+	}).Children(func() {
+		ui.Box().Style(s.Width(2), s.Height(19), s.Radius(1), s.Dynamic(func() s.Attr {
 			if active() {
 				return s.Background(s.Palette.Accent)
 			}
 			return s.Background(s.Transparent)
 		}))
-		ui.Icon(iconFolder).Style(s.Width(14), s.Height(14), s.Dynamic(func() s.Attr {
-			if active() {
-				return s.TextColor(s.Palette.Accent)
-			}
-			return s.TextColor(s.Palette.TextMuted)
-		}))
+		ui.Show(func() bool { return a.projectCollapsed(p) }, func() {
+			ui.Icon(iconChevron).Style(s.Width(15), s.Height(15), mutedStyle)
+		}, func() {
+			ui.Icon(iconFolder).Style(s.Width(14), s.Height(14), s.Dynamic(func() s.Attr {
+				if active() {
+					return s.TextColor(s.Palette.Accent)
+				}
+				return s.TextColor(s.Palette.TextMuted)
+			}))
+		})
 		ui.Text(func() string {
 			dir := p.dirSig.Get()
 			if name := workspaceName(dir); name != "" {
@@ -551,15 +562,35 @@ func (a *app) projectRow(p *project) {
 					Style(tinyStyle, s.SingleLine(true))
 			})
 		})
+		ui.Show(func() bool { return p.sendingSig.Get() > 0 }, func() {
+			ui.Text("发送中").Style(tinyStyle, s.SingleLine(true))
+		})
 		ui.Show(func() bool { return p.phaseSig.Get() == "error" }, func() {
 			ui.Icon(iconWarning).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Danger))
 		})
+		ui.Show(func() bool {
+			return p.expanded.Get() && !a.projectCollapsed(p) &&
+				strings.TrimSpace(a.query.Get()) == "" &&
+				len(a.projectConversationRows(p)) > recentConversationLimit
+		}, func() {
+			ui.Button("收起").Style(sidebarLinkStyle).
+				OnClick(func() { p.expanded.Set(false) })
+		})
+	})
+	ui.Effect(func() {
+		if active() {
+			row.ScrollIntoView(ui.ScrollIntoViewOptions{})
+		}
 	})
 	row.ContextMenu(func(m *ui.Menu) {
+		m.Item("新对话").OnClick(a.inProject(p, a.startConversation))
+		m.Item("多选会话").OnClick(a.inProject(p, a.enterSessionSelect))
+		m.Separator()
 		m.Item("关闭项目").Danger().OnClick(func() { a.closeProject(p) })
 	})
 }
 
+// sessionSelectionBar is the sidebar footer while multi-select is on.
 func (a *app) sessionSelectionBar() {
 	selected := func() int {
 		return len(pickedSessions(a.sessionPicked.Get(), a.sessions.Get(), a.tasks.Get()))
@@ -674,10 +705,14 @@ func (a *app) taskRow(t TaskSummary) {
 			})
 		})
 	})
+	a.taskMenu(row, a.activeProject(), t)
+}
+
+func (a *app) taskMenu(row ui.Element, p *project, t TaskSummary) {
 	row.ContextMenu(func(m *ui.Menu) {
-		m.Item("打开").OnClick(func() { a.openTask(t.ID) })
+		m.Item("打开").OnClick(a.inProject(p, func() { a.openTask(t.ID) }))
 		m.Separator()
-		m.Item("删除").Danger().OnClick(func() { a.askDeleteTask(t) })
+		m.Item("删除").Danger().OnClick(a.inProject(p, func() { a.askDeleteTask(t) }))
 	})
 }
 
@@ -755,8 +790,12 @@ func (a *app) sessionRow(x SessionSummary) {
 			})
 		})
 	})
+	a.sessionMenu(row, a.activeProject(), x)
+}
+
+func (a *app) sessionMenu(row ui.Element, p *project, x SessionSummary) {
 	row.ContextMenu(func(m *ui.Menu) {
-		if a.sessionSelecting.Peek() {
+		if p == a.activeProject() && a.sessionSelecting.Peek() {
 			if sessionPickedContains(a.sessionPicked.Peek(), x.ID) {
 				m.Item("取消选择").OnClick(func() { a.toggleSessionPick(x.ID) })
 			} else {
@@ -773,19 +812,13 @@ func (a *app) sessionRow(x SessionSummary) {
 			m.Item("结束多选").OnClick(a.exitSessionSelect)
 			return
 		}
-		m.Item("继续会话").OnClick(func() { a.resumeSession(x.ID) })
-		m.Item("多选").OnClick(func() {
+		m.Item("继续会话").OnClick(a.inProject(p, func() { a.resumeSession(x.ID) }))
+		m.Item("多选").OnClick(a.inProject(p, func() {
 			a.enterSessionSelect()
 			a.toggleSessionPick(x.ID)
-		})
+		}))
 		m.Separator()
-		if x.Task != nil {
-			// The server only deletes a session through the task holding
-			// it, so this offers to delete that task instead.
-			m.Item("删除").Danger().OnClick(func() { a.askDeleteHeldSession(x) })
-		} else {
-			m.Item("删除").Danger().OnClick(func() { a.askDeleteSession(x) })
-		}
+		m.Item("删除").Danger().OnClick(a.inProject(p, func() { a.askDeleteHeldSession(x) }))
 	})
 }
 

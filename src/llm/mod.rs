@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub use config::{Effort, Protocol, Providers};
 
@@ -40,6 +40,31 @@ impl Message {
     pub fn user(content: Vec<Value>) -> Self {
         Self { role: "user", content, source: None }
     }
+}
+
+/// Copies content blocks with images and PDFs (inside tool results too)
+/// replaced by text placeholders, for a model without multimodal input.
+pub(crate) fn omit_media(blocks: &[Value]) -> Vec<Value> {
+    fn one(block: &Value) -> Value {
+        match block["type"].as_str().unwrap_or("") {
+            "image" => json!({"type": "text", "text": "[image omitted: this model does not support multimodal input]"}),
+            "document" => json!({"type": "text", "text": "[document omitted: this model does not support multimodal input]"}),
+            _ => block.clone(),
+        }
+    }
+    blocks
+        .iter()
+        .map(|block| {
+            if block["type"] == "tool_result" {
+                if let Some(items) = block["content"].as_array() {
+                    let mut copy = block.clone();
+                    copy["content"] = Value::Array(items.iter().map(one).collect());
+                    return copy;
+                }
+            }
+            one(block)
+        })
+        .collect()
 }
 
 /// Incremental output surfaced while a response streams in.
@@ -213,6 +238,11 @@ impl Client {
 
     pub fn providers(&self) -> &Providers {
         &self.providers
+    }
+
+    /// Whether the model can take images and PDFs.
+    pub fn multimodal(&self) -> bool {
+        self.providers.target(&self.spec).is_ok_and(|target| target.multimodal())
     }
 
     /// A client for another model. A spec without a known provider prefix

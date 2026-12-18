@@ -1165,7 +1165,7 @@ function renderModels() {
       h("table", { style: "margin-top:14px" },
         h("tr", {}, h("th", {}, "Provider"), h("th", {}, "协议"), h("th", {}, "Base URL"), h("th", {}, "API Key"), h("th", {}, "模型")),
         a.providers.map(p => h("tr", {}, h("td", { class: "mono" }, p.name), h("td", {}, p.protocol), h("td", { class: "mono" }, p.base_url),
-          h("td", { class: "mono" }, p.api_key || "—"), h("td", { class: "mono" }, p.models.join(", ") || "—"))))
+          h("td", { class: "mono" }, p.api_key || "—"), h("td", { class: "mono" }, p.models.map(m => (a.multimodal && a.multimodal[p.name + "/" + m] === false ? m + "（仅文本）" : m)).join(", ") || "—"))))
     ] : h("div", { class: "note err" }, "没有可用的模型：" + (info.config.error || "")));
 
   const save = h("button", { class: "btn primary" }, "保存并生效");
@@ -1198,6 +1198,66 @@ function cfgJson() {
 }
 
 function setOrDelete(obj, key, value) { if (value === "" || value === undefined || value === null) delete obj[key]; else obj[key] = value; }
+
+function modelConfigSummary(mc) {
+  const parts = [];
+  if (mc.max_tokens != null) parts.push("max " + mc.max_tokens);
+  if (mc.context_window != null) parts.push("ctx " + mc.context_window);
+  if (mc.effort) parts.push("effort " + mc.effort);
+  if (mc.price) parts.push("price");
+  if (mc.extra_body) parts.push("extra_body");
+  if (mc.multimodal === false) parts.push("不支持多模态");
+  return parts.join(" · ") || "默认配置";
+}
+
+function setModelNumber(mc, key, raw) {
+  if (raw === "") { delete mc[key]; return; }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) return;
+  mc[key] = n;
+}
+
+function setModelPrice(mc, key, raw) {
+  const price = (mc.price && typeof mc.price === "object" && !Array.isArray(mc.price)) ? mc.price : {};
+  if (raw === "") delete price[key];
+  else {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return;
+    price[key] = n;
+  }
+  if (Object.keys(price).length) mc.price = price;
+  else delete mc.price;
+}
+
+function modelConfigBlock(model, p) {
+  if (!p.models[model] || typeof p.models[model] !== "object" || Array.isArray(p.models[model])) p.models[model] = {};
+  const mc = p.models[model];
+  const summary = h("span", { class: "muted", style: "margin-left:8px" }, modelConfigSummary(mc));
+  const refresh = () => { summary.textContent = modelConfigSummary(mc); };
+  const numField = (key, label) => h("div", {}, h("label", {}, label),
+    h("input", { type: "number", min: "0", value: mc[key] ?? "", oninput: e => { setModelNumber(mc, key, e.target.value); refresh(); } }));
+  const priceField = (key, label) => h("div", {}, h("label", {}, label),
+    h("input", { type: "number", min: "0", step: "any", value: (mc.price && mc.price[key] != null) ? mc.price[key] : "", oninput: e => { setModelPrice(mc, key, e.target.value); refresh(); } }));
+  return h("details", { style: "margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px" },
+    h("summary", { style: "cursor:pointer" }, h("span", { class: "mono" }, model), summary),
+    h("div", { class: "grid2", style: "margin-top:8px" },
+      numField("max_tokens", "max_tokens"),
+      numField("context_window", "context_window"),
+      h("div", {}, h("label", {}, "effort"),
+        h("select", { onchange: e => { if (e.target.value) mc.effort = e.target.value; else delete mc.effort; refresh(); } },
+          ["", "low", "medium", "high", "xhigh", "max"].map(v => h("option", { value: v, selected: (mc.effort || "") === v }, v || "默认")))),
+      h("div", {}, h("label", {}, "多模态（图片 / PDF 输入）"),
+        h("label", { style: "display:flex;align-items:center;gap:6px;font-weight:normal;margin-top:6px" },
+          h("input", { type: "checkbox", checked: mc.multimodal !== false, onchange: e => {
+            if (e.target.checked) delete mc.multimodal; else mc.multimodal = false; refresh();
+          } }), "支持多模态")),
+      priceField("input", "price.input（美元 / 百万 token）"),
+      priceField("output", "price.output"),
+      priceField("cache_read", "price.cache_read"),
+      priceField("cache_write", "price.cache_write"),
+      h("div", { style: "grid-column:1/-1" }, jsonField(mc, "extra_body", "extra_body（合并进请求体）"))),
+    h("div", { class: "note", style: "margin-top:6px" }, "关闭多模态后，该模型的图片/PDF 输入会被拦截，工具返回的图片会替换为文字占位；填写 price 时 input 与 output 必填。"));
+}
 
 function cfgForm() {
   cfg.providers = cfg.providers || {};
@@ -1248,7 +1308,9 @@ function providerCard(name) {
     const names = e.target.value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
     const old = p.models || {};
     if (names.length) p.models = Object.fromEntries(names.map(m => [m, old[m] || {}])); else delete p.models;
+    renderModels();
   } });
+  const modelBlocks = Object.keys(p.models || {}).map(m => modelConfigBlock(m, p));
   return h("div", { class: "provider" },
     h("div", { class: "head" },
       h("input", { value: name, class: "mono", style: "font-weight:600;max-width:240px", onchange: rename, title: "provider 名称，模型写作 名称/模型" }),
@@ -1265,6 +1327,9 @@ function providerCard(name) {
         ["x-api-key", "bearer"].map(v => h("option", { value: v, selected: p.auth === v }, v)))),
       h("div", {}, h("label", {}, "models（逗号分隔，会出现在模型下拉中）"), models),
       h("div", {}, h("label", {}, "max_tokens（可空）"), h("input", { type: "number", value: p.max_tokens ?? "", oninput: e => setOrDelete(p, "max_tokens", e.target.value ? Number(e.target.value) : "") }))),
+    modelBlocks.length ? h("div", { style: "margin-top:10px" },
+      h("div", { class: "muted", style: "font-size:12px" }, "按模型设置（点击展开，单独配置每个模型）"),
+      modelBlocks) : null,
     h("details", { style: "margin-top:10px" }, h("summary", { class: "muted", style: "cursor:pointer" }, "高级：headers / extra_body"),
       h("div", { class: "grid2" }, jsonField(p, "headers", "headers（额外请求头）"), jsonField(p, "extra_body", "extra_body（合并进请求体）"))));
 }
