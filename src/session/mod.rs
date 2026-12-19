@@ -38,6 +38,8 @@ pub struct Meta {
     pub created: u64,
     pub updated: u64,
     pub messages: usize,
+    /// How long the conversation's last finished run took, in seconds.
+    pub elapsed: u64,
 }
 
 /// Where sessions are saved.
@@ -76,6 +78,7 @@ impl Store {
             "created": meta.created,
             "updated": meta.updated,
             "messages": messages.len(),
+            "elapsed": meta.elapsed,
         });
         let mut out = String::new();
         for line in std::iter::once(header).chain(messages.iter().map(message_json)) {
@@ -192,7 +195,7 @@ impl Autosave {
 
 impl Recorder {
     pub fn new(store: Store, cwd: String) -> Self {
-        let meta = Meta { id: String::new(), cwd, title: String::new(), model: String::new(), created: 0, updated: 0, messages: 0 };
+        let meta = Meta { id: String::new(), cwd, title: String::new(), model: String::new(), created: 0, updated: 0, messages: 0, elapsed: 0 };
         let recorder = Self { saver: Autosave { store, meta: Arc::new(Mutex::new(meta)) } };
         recorder.restart();
         recorder
@@ -220,7 +223,7 @@ impl Recorder {
     /// previous one stays saved. Changed in place, for [`Autosave`]s too.
     pub fn restart(&self) {
         let mut meta = self.saver.meta.lock().unwrap();
-        *meta = Meta { id: new_id(), created: now(), title: String::new(), ..meta.clone() };
+        *meta = Meta { id: new_id(), created: now(), title: String::new(), elapsed: 0, ..meta.clone() };
     }
 
     /// Continues recording a resumed conversation, now in this directory.
@@ -233,6 +236,11 @@ impl Recorder {
     pub fn set_title(&self, line: &str) {
         let first = line.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
         self.saver.meta.lock().unwrap().title = crate::util::ellipsize(first, 80);
+    }
+
+    /// Records how long the last finished run took, written on the next save.
+    pub fn set_elapsed(&self, seconds: u64) {
+        self.saver.meta.lock().unwrap().elapsed = seconds;
     }
 
     /// Saves the conversation as it is now; see [`Autosave::save`].
@@ -265,6 +273,7 @@ fn parse_header(line: &str) -> Result<Meta> {
         created: v["created"].as_u64().unwrap_or(0),
         updated: v["updated"].as_u64().unwrap_or(0),
         messages: v["messages"].as_u64().unwrap_or(0) as usize,
+        elapsed: v["elapsed"].as_u64().unwrap_or(0),
     })
 }
 
@@ -382,6 +391,7 @@ mod tests {
             created: 1,
             updated,
             messages: 0,
+            elapsed: 0,
         }
     }
 
@@ -425,6 +435,26 @@ mod tests {
         assert_eq!(rec.store().load(&first).unwrap().1.len(), 1, "the earlier conversation is left as it was");
         let (meta, loaded) = rec.store().load(&rec.meta().id).unwrap();
         assert_eq!((loaded.len(), meta.title.as_str()), (2, ""));
+    }
+
+    #[test]
+    fn keeps_the_last_run_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let messages = [Message::user(vec![json!({"type": "text", "text": "hi"})])];
+        let mut m = meta("saved", "/p", 1);
+        m.elapsed = 42;
+        store.save(&m, &messages).unwrap();
+        assert_eq!(store.load("saved").unwrap().0.elapsed, 42);
+
+        let rec = Recorder::new(store.clone(), "/p".into());
+        rec.save(&messages, "gw/m").unwrap();
+        rec.set_elapsed(9);
+        rec.save(&messages, "gw/m").unwrap();
+        assert_eq!(store.load(&rec.meta().id).unwrap().0.elapsed, 9);
+        rec.restart();
+        rec.save(&messages, "gw/m").unwrap();
+        assert_eq!(store.load(&rec.meta().id).unwrap().0.elapsed, 0);
     }
 
     #[test]

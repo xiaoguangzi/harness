@@ -791,6 +791,9 @@ func (a *app) sessionRow(x SessionSummary) {
 				}, func() {
 					ui.Box().Style(s.Grow(1))
 				})
+				if x.Elapsed > 0 {
+					ui.Text("用时 " + formatElapsed(x.Elapsed)).Style(tinyStyle)
+				}
 				if x.Messages > 0 {
 					ui.Text(fmt.Sprintf("%d 条消息", x.Messages)).Style(tinyStyle)
 				}
@@ -907,9 +910,12 @@ func (a *app) taskHeader() {
 							if a.loadingChat.Get() {
 								return "正在读取"
 							}
-							label := statusLabel(a.status.Get().Status)
+							st := a.status.Get()
+							label := statusLabel(st.Status)
 							if elapsed := a.runningElapsed(); elapsed != "" {
 								label += " · " + elapsed
+							} else if st.LastElapsed > 0 && st.Status != "running" && st.Status != "waiting" {
+								label += " · 用时 " + formatElapsed(st.LastElapsed)
 							}
 							return label
 						}).Style(tinyStyle, s.SingleLine(true))

@@ -49,16 +49,31 @@ func TestRunningElapsedTicksAndStops(t *testing.T) {
 		t.Fatalf("elapsed did not tick: %v", tt.Texts())
 	}
 
-	a.applyEvent(0, map[string]any{"type": "done", "pending_tasks": 0})
-	a.tasks.Set([]TaskSummary{{ID: 1, Title: "运行中的任务", Status: "idle", Created: 1}})
+	a.applyEvent(0, map[string]any{"type": "done", "pending_tasks": 0, "elapsed_seconds": 76})
+	a.tasks.Set([]TaskSummary{{ID: 1, Title: "运行中的任务", Status: "idle", Created: 1, Elapsed: 76}})
 	tt.Frame()
-	if tt.HasText("1 分 16 秒") {
-		t.Fatalf("elapsed stayed after the task finished: %v", tt.Texts())
+	if !tt.HasText("✓ 用时 1 分 16 秒") || !tt.HasText("空闲 · 用时 1 分 16 秒") {
+		t.Fatalf("finished duration missing: %v", tt.Texts())
+	}
+	if tt.HasText("运行中 · 1 分 16 秒") {
+		t.Fatalf("live timer stayed after the task finished: %v", tt.Texts())
 	}
 	stopped := a.clock.Peek()
 	tt.Advance(3 * time.Second)
 	tt.Frame()
 	if a.clock.Peek() != stopped {
 		t.Fatalf("clock kept ticking with no active task: %d -> %d", stopped, a.clock.Peek())
+	}
+}
+
+func TestSessionRowShowsSavedElapsed(t *testing.T) {
+	a := testApp()
+	a.phase.Set("ready")
+	a.workspace.Set("/tmp/workspace")
+	a.sessions.Set([]SessionSummary{{ID: "s1", Title: "旧会话", Model: "openai/gpt-5-codex", Messages: 12, Updated: 800, Elapsed: 75}})
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.Frame()
+	if !tt.HasText("用时 1 分 15 秒") {
+		t.Fatalf("saved elapsed missing from history: %v", tt.Texts())
 	}
 }

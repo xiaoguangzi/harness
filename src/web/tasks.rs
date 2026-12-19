@@ -104,6 +104,8 @@ struct Meta {
     /// stays set while waiting and is cleared when the task finishes,
     /// fails or is cancelled.
     started: Option<u64>,
+    /// How long the last finished active stretch took, in seconds.
+    elapsed: u64,
     handle: Option<AbortHandle>,
 }
 
@@ -287,11 +289,16 @@ impl Task {
     /// which `agent` holds.
     pub fn resumed(id: u64, files: FileTracker, agent: Agent, forks: Forks, store: Store, meta: session::Meta) -> Arc<Self> {
         let title = if meta.title.is_empty() { "(untitled)".to_string() } else { meta.title.clone() };
+        let elapsed = meta.elapsed;
         let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
         let recorder = Recorder::new(store, cwd);
         recorder.resume(meta);
         let task = Self::recording(id, title, None, files, agent, forks, Some(recorder), None);
-        task.meta.lock().unwrap().turns = 0;
+        {
+            let mut meta = task.meta.lock().unwrap();
+            meta.turns = 0;
+            meta.elapsed = elapsed;
+        }
         task
     }
 
@@ -326,6 +333,7 @@ impl Task {
             context_window,
             turns: 0,
             started: None,
+            elapsed: 0,
             handle: None,
         };
         Arc::new_cyclic(|task: &Weak<Task>| {
@@ -493,6 +501,7 @@ impl Task {
             "turns": meta.turns,
             "created": self.created,
             "started": meta.started.unwrap_or(0),
+            "elapsed": meta.elapsed,
             "active": meta.handle.is_some(),
             "pending_tasks": self.subagents.running_in_background() + self.shells.pending(),
             "permission_mode": self.permissions.mode().as_str(),
@@ -587,6 +596,7 @@ impl Task {
             "model": meta.model,
             "active": meta.handle.is_some(),
             "started": meta.started.unwrap_or(0),
+            "elapsed": meta.elapsed,
         }));
     }
 
@@ -620,6 +630,7 @@ impl Task {
         meta.turns += 1;
         if meta.started.is_none() {
             meta.started = Some(unix_now());
+            meta.elapsed = 0;
         }
         // A `/command` as typed, for the checkpoints and hooks.
         let command = user["text"].as_str().filter(|t| t.starts_with('/')).map(String::from);
@@ -652,10 +663,9 @@ impl Task {
                 turn.await
             };
             agent.finish_cancelled().await;
-            task.save(&agent);
             task.push_context(&agent);
+            task.finish(result, &agent);
             drop(agent);
-            task.finish(result);
             // Reports that arrived as the turn ended get a turn of their own.
             task.wake();
         };
@@ -674,7 +684,7 @@ impl Task {
         }
     }
 
-    fn finish(self: &Arc<Self>, result: anyhow::Result<()>) {
+    fn finish(self: &Arc<Self>, result: anyhow::Result<()>, agent: &Agent) {
         let mut meta = self.meta.lock().unwrap();
         meta.handle = None;
         if self.hooks.has(Event::Notification) {
@@ -692,23 +702,40 @@ impl Task {
                 }
             });
         }
+        let elapsed = meta.started.map(|started| unix_now().saturating_sub(started)).unwrap_or(0);
         match result {
             Ok(()) => {
                 let pending = self.subagents.running_in_background() + self.shells.pending();
                 let waiting = pending > 0 || self.inbox.wants_turn();
                 meta.status = if waiting { Status::Waiting } else { Status::Idle };
-                if !waiting {
+                if waiting {
+                    self.save(agent);
+                    self.push(json!({"type": "waiting", "pending_tasks": pending}));
+                } else {
                     meta.started = None;
+                    meta.elapsed = elapsed;
+                    self.record_elapsed(elapsed);
+                    self.save(agent);
+                    self.push(json!({"type": "done", "pending_tasks": pending, "elapsed_seconds": elapsed}));
                 }
-                self.push(json!({"type": if waiting { "waiting" } else { "done" }, "pending_tasks": pending}));
             }
             Err(e) => {
                 meta.status = Status::Error;
                 meta.started = None;
-                self.push(json!({"type": "error", "message": format!("{e:#}")}));
+                meta.elapsed = elapsed;
+                self.record_elapsed(elapsed);
+                self.save(agent);
+                self.push(json!({"type": "error", "message": format!("{e:#}"), "elapsed_seconds": elapsed}));
             }
         }
         self.push_status(&meta);
+    }
+
+    /// Writes the finished run's duration into the saved session header.
+    fn record_elapsed(&self, seconds: u64) {
+        if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+            rec.set_elapsed(seconds);
+        }
     }
 
     /// Stops the running turn. Dropping its future kills running `bash`
@@ -722,9 +749,14 @@ impl Task {
             self.shells.stop_pending();
             self.subagents.stop_all();
         } else { return false; }
+        let elapsed = meta.started.map(|started| unix_now().saturating_sub(started));
         meta.status = Status::Cancelled;
         meta.started = None;
-        self.push(json!({"type": "cancelled"}));
+        if let Some(seconds) = elapsed {
+            meta.elapsed = seconds;
+            self.record_elapsed(seconds);
+        }
+        self.push(json!({"type": "cancelled", "elapsed_seconds": elapsed.unwrap_or(0)}));
         self.push_status(&meta);
         true
     }
@@ -925,11 +957,19 @@ mod tests {
         let field = format!(r#""started":{started}"#);
         assert!(status.1.contains(field.as_str()), "{}", status.1);
 
+        // Pretend the turn has been running for a while, so the finished
+        // duration is measurable.
+        let five_ago = unix_now().saturating_sub(5);
+        task.meta.lock().unwrap().started = Some(five_ago);
         let mut seen = Vec::new();
         while !seen.iter().any(|e: &String| e.contains(r#""status":"idle""#)) {
             let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
             seen.push(event.to_string());
         }
+        let done = seen.iter().find(|e| e.contains(r#""type":"done""#)).expect("done event");
+        let elapsed = task.summary()["elapsed"].as_u64().unwrap();
+        assert!(elapsed >= 5, "{elapsed}");
+        assert!(done.contains(&format!(r#""elapsed_seconds":{elapsed}"#)), "{done}");
         assert_eq!(task.summary()["started"], json!(0));
         assert!(seen.iter().any(|e| e.contains(r#""type":"status""#) && e.contains(r#""started":0"#)), "{seen:?}");
     }

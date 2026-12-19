@@ -480,6 +480,11 @@ function elapsedText(started, status) {
   if (!started || (status !== "running" && status !== "waiting")) return "";
   return fmtElapsed(Math.max(0, Math.floor(Date.now() / 1000) - started));
 }
+// taskElapsedText is the live timer while active, else the saved duration of
+// the last finished run.
+function taskElapsedText(t) {
+  return elapsedText(t.started, t.status) || (t.elapsed > 0 ? "用时 " + fmtElapsed(t.elapsed) : "");
+}
 const oneLine = (v, n = 160) => { const s = typeof v === "string" ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + "…" : s; };
 const pretty = v => typeof v === "string" ? v : JSON.stringify(v, null, 2);
 
@@ -620,14 +625,17 @@ async function refreshTasks() {
   if (key === refreshTasks.last) return;
   refreshTasks.last = key;
   const list = document.getElementById("task-list");
-  list.replaceChildren(...(tasks.length ? tasks.map(t => h("div", {
+  list.replaceChildren(...(tasks.length ? tasks.map(t => {
+    const live = elapsedText(t.started, t.status);
+    const elapsed = taskElapsedText(t);
+    return h("div", {
       class: "item" + (t.id === currentTask ? " active" : ""), onclick: () => openTask(t.id) },
-    h("div", { class: "t" }, t.title),
-    h("div", { class: "s" }, h("span", { class: "dot " + t.status }), STATUS[t.status] || t.status,
-      elapsedText(t.started, t.status) ? h("span", {}, "·") : null,
-      elapsedText(t.started, t.status) ? h("span", { class: "elapsed", "data-started": t.started }, elapsedText(t.started, t.status)) : null,
-      h("span", {}, "·"), t.agent, h("span", { class: "mono", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, t.model))
-  )) : [h("div", { class: "empty" }, "还没有任务")]));
+      h("div", { class: "t" }, t.title),
+      h("div", { class: "s" }, h("span", { class: "dot " + t.status }), STATUS[t.status] || t.status,
+        elapsed ? h("span", {}, "·") : null,
+        elapsed ? h("span", Object.assign({ class: "elapsed" }, live ? { "data-started": t.started } : {}), elapsed) : null,
+        h("span", {}, "·"), t.agent, h("span", { class: "mono", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, t.model)));
+  }) : [h("div", { class: "empty" }, "还没有任务")]));
   const cur = tasks.find(t => t.id === currentTask);
   if (cur) updateTaskHead(cur);
 }
@@ -734,7 +742,7 @@ function openTask(id) {
   const head = h("div", { class: "taskhead" },
     h("span", { class: "title", id: "task-title" }, t.title),
     h("span", { class: "badge " + t.status, id: "task-status" }, STATUS[t.status] || t.status),
-    h("span", { class: "muted elapsed", id: "task-elapsed", "data-started": t.started || "" }, elapsedText(t.started, t.status)),
+    h("span", { class: "muted elapsed", id: "task-elapsed", "data-started": elapsedText(t.started, t.status) ? t.started || "" : "" }, taskElapsedText(t)),
     h("span", { class: "muted", id: "task-agent" }, t.agent),
     t.worktree && t.worktree.exists !== false ? h("span", { class: "muted", title: "任务在独立的 git worktree 中运行：" + t.worktree.dir }, "worktree " + t.worktree.branch) : null,
     h("button", { class: "btn", id: "task-cancel", onclick: async () => {
@@ -777,8 +785,9 @@ function updateTaskHead(t) {
   st.className = "badge " + t.status; st.textContent = STATUS[t.status] || t.status;
   const elapsed = document.getElementById("task-elapsed");
   if (elapsed) {
-    elapsed.textContent = elapsedText(t.started, t.status);
-    elapsed.dataset.started = t.started && (t.status === "running" || t.status === "waiting") ? t.started : "";
+    const live = elapsedText(t.started, t.status);
+    elapsed.textContent = taskElapsedText(t);
+    elapsed.dataset.started = live ? t.started : "";
   }
   document.getElementById("task-title").textContent = t.title;
   document.getElementById("task-agent").textContent = t.agent;
@@ -1125,13 +1134,20 @@ function renderEvent(ev) {
         } else transcript.append(out);
         break;
       }
-      case "error": transcript.append(h("div", { class: "note err" }, "✖ " + ev.message)); abandonPending("未完成"); break;
-      case "cancelled": transcript.append(h("div", { class: "note" }, "— 已取消 —")); abandonPending("已取消"); break;
+      case "done":
+        transcript.append(h("div", { class: "note" }, "✓ 用时 " + fmtElapsed(Number(ev.elapsed_seconds) || 0)));
+        break;
+      case "error":
+        transcript.append(h("div", { class: "note err" }, "✖ " + ev.message + (ev.elapsed_seconds > 0 ? " · 用时 " + fmtElapsed(ev.elapsed_seconds) : "")));
+        abandonPending("未完成"); break;
+      case "cancelled":
+        transcript.append(h("div", { class: "note" }, "— 已取消" + (ev.elapsed_seconds > 0 ? " · 用时 " + fmtElapsed(ev.elapsed_seconds) : "") + " —"));
+        abandonPending("已取消"); break;
       case "model": transcript.append(h("div", { class: "note" }, "模型切换为 " + ev.model)); break;
       case "context": updateTaskContext(ev); break;
       case "status": {
         const t = tasks.find(x => x.id === currentTask);
-        if (t) { t.status = ev.status; t.model = ev.model; t.active = ev.active; t.started = ev.started || 0; updateTaskHead(t); }
+        if (t) { t.status = ev.status; t.model = ev.model; t.active = ev.active; t.started = ev.started || 0; t.elapsed = ev.elapsed || 0; updateTaskHead(t); }
         if (ev.status !== "running") refreshTasks();
         break;
       }

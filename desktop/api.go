@@ -29,6 +29,7 @@ type TaskSummary struct {
 	Turns                int               `json:"turns"`
 	Created              int64             `json:"created"`
 	Started              int64             `json:"started"`
+	Elapsed              int64             `json:"elapsed"`
 	Active               bool              `json:"active"`
 	PendingTasks         int               `json:"pending_tasks"`
 	PermissionMode       string            `json:"permission_mode"`
@@ -54,6 +55,7 @@ type SessionSummary struct {
 	Messages int    `json:"messages"`
 	Created  int64  `json:"created"`
 	Updated  int64  `json:"updated"`
+	Elapsed  int64  `json:"elapsed"`
 	CWD      string `json:"cwd"`
 	Task     *int64 `json:"task"`
 }

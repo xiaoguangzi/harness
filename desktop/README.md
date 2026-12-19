@@ -74,9 +74,12 @@ lines and adjustable type size. Press Escape to return to the conversation.
 While a task runs, a status line above the composer reports reply generation,
 active tools and background waits, alongside how long the task has been
 running. The same elapsed time appears in the task header and the sidebar's
-task rows, updating once a second. **前往处理** scrolls to an outstanding
-permission or question without accepting it. Replayed question results are
-read-only, not requests for another answer.
+task rows, updating once a second. When the run finishes, the duration stays
+as a note at the end of the transcript (`✓ 用时 …`), in the task header and
+in the history row, and is saved with the session so reopening it later still
+shows how long it took. **前往处理** scrolls to an outstanding permission or
+question without accepting it. Replayed question results are read-only, not
+requests for another answer.
 
 User messages and tool results show embedded PNG and JPEG thumbnails,
 including in replayed conversations; tool thumbnails sit under **执行记录**.

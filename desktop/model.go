@@ -37,6 +37,7 @@ type statusInfo struct {
 	PendingQuestions   int
 	Turns              int
 	Started            int64
+	LastElapsed        int64
 	ContextUsed        int64
 	ContextWindow      int64
 }
@@ -671,7 +672,7 @@ func newApp(opts backendOptions) *app {
 }
 
 func statusInfoEqual(x, y statusInfo) bool {
-	return x.ID == y.ID && x.Title == y.Title && x.Agent == y.Agent && x.Model == y.Model && x.Effort == y.Effort && x.SubagentModel == y.SubagentModel && x.Status == y.Status && x.Mode == y.Mode && x.SessionID == y.SessionID && x.Active == y.Active && x.Pending == y.Pending && x.PendingPermissions == y.PendingPermissions && x.PendingQuestions == y.PendingQuestions && x.Turns == y.Turns && x.Started == y.Started && x.ContextUsed == y.ContextUsed && x.ContextWindow == y.ContextWindow
+	return x.ID == y.ID && x.Title == y.Title && x.Agent == y.Agent && x.Model == y.Model && x.Effort == y.Effort && x.SubagentModel == y.SubagentModel && x.Status == y.Status && x.Mode == y.Mode && x.SessionID == y.SessionID && x.Active == y.Active && x.Pending == y.Pending && x.PendingPermissions == y.PendingPermissions && x.PendingQuestions == y.PendingQuestions && x.Turns == y.Turns && x.Started == y.Started && x.LastElapsed == y.LastElapsed && x.ContextUsed == y.ContextUsed && x.ContextWindow == y.ContextWindow
 }
 
 // agentItemsEqual compares the agent list by name, as AgentInfo is not
@@ -1081,6 +1082,7 @@ func taskStatus(t TaskSummary) statusInfo {
 		PendingQuestions:   0,
 		Turns:              t.Turns,
 		Started:            t.Started,
+		LastElapsed:        t.Elapsed,
 		ContextUsed:        t.Context.UsedTokens,
 		ContextWindow:      t.Context.ContextWindowSize,
 	}
@@ -1278,6 +1280,9 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		}
 		st.Active = asBool(ev["active"])
 		st.Started = asInt64(ev["started"])
+		if _, ok := ev["elapsed"]; ok {
+			st.LastElapsed = asInt64(ev["elapsed"])
+		}
 		a.status.Set(st)
 	case "done":
 		st := a.status.Peek()
@@ -1285,8 +1290,15 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		st.Active = false
 		st.Started = 0
 		st.Pending = int(asInt64(ev["pending_tasks"]))
+		elapsed, hasElapsed := ev["elapsed_seconds"]
+		if hasElapsed {
+			st.LastElapsed = asInt64(elapsed)
+		}
 		a.status.Set(st)
 		a.finishAssistant()
+		if hasElapsed {
+			a.addNote("✓ 用时 " + formatElapsed(st.LastElapsed))
+		}
 	case "waiting":
 		st := a.status.Peek()
 		st.Status = "waiting"
@@ -1299,18 +1311,28 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		st.Status = "error"
 		st.Active = false
 		st.Started = 0
+		st.LastElapsed = asInt64(ev["elapsed_seconds"])
 		a.status.Set(st)
 		a.finishAssistant()
-		a.addNote("✖ " + asString(ev["message"]))
+		note := "✖ " + asString(ev["message"])
+		if st.LastElapsed > 0 {
+			note += " · 用时 " + formatElapsed(st.LastElapsed)
+		}
+		a.addNote(note)
 		a.abandonPending()
 	case "cancelled":
 		st := a.status.Peek()
 		st.Status = "cancelled"
 		st.Active = false
 		st.Started = 0
+		st.LastElapsed = asInt64(ev["elapsed_seconds"])
 		a.status.Set(st)
 		a.finishAssistant()
-		a.addNote("— 已取消 —")
+		note := "— 已取消"
+		if st.LastElapsed > 0 {
+			note += " · 用时 " + formatElapsed(st.LastElapsed)
+		}
+		a.addNote(note + " —")
 		a.abandonPending()
 	case "note":
 		a.addNote(asString(ev["text"]))

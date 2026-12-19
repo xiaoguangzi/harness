@@ -655,7 +655,7 @@ async fn list_sessions(State(state): State<Shared>) -> ApiResult<Json<Value>> {
         .into_iter()
         .map(|m| json!({
             "id": m.id, "title": m.title, "model": m.model, "messages": m.messages,
-            "created": m.created, "updated": m.updated, "cwd": m.cwd,
+            "created": m.created, "updated": m.updated, "elapsed": m.elapsed, "cwd": m.cwd,
             "task": open.get(&m.id),
         }))
         .collect();
@@ -687,10 +687,14 @@ async fn resume_session(State(state): State<Shared>, Path(session): Path<String>
         notes.push(format!("its checkpoints were not loaded: {e:#}"));
     }
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+    let elapsed = meta.elapsed;
     let task = Task::resumed(id, files, agent, state.forks.clone(), store, meta);
     {
         let agent = task.agent.lock().await;
         task.replay(&agent);
+    }
+    if elapsed > 0 {
+        task.push(json!({"type": "done", "pending_tasks": 0, "elapsed_seconds": elapsed}));
     }
     for note in notes {
         task.push(json!({"type": "hook", "message": note}));
