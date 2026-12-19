@@ -294,6 +294,7 @@ impl Agent {
             self.turn_compacted |= self.messages.len() == 1;
         }
         observer.on_compact_end(before, self.context_size(definitions));
+        observer.on_context(self.context_tokens(), self.context_window());
         let outcome = self.hooks.post_compact(trigger, &summary, self.client.spec()).await;
         super::show_notices(&outcome, observer);
         Ok(true)

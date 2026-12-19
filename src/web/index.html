@@ -88,6 +88,7 @@ main { height: calc(100vh - 58px); }
 .item.active { background: var(--accent-soft); box-shadow: inset 2.5px 0 0 var(--accent); }
 .item .t { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item .s { color: var(--muted); font-size: 12px; display: flex; gap: 7px; align-items: center; margin-top: 3px; }
+.elapsed { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .content { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 .content > .scroll { width: 100%; max-width: 940px; margin: 0 auto; }
 .scroll { flex: 1; overflow: auto; padding: 26px 32px; }
@@ -354,6 +355,18 @@ select {
   background: var(--panel) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23948e84' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E") right 11px center / 12px no-repeat;
 }
 .hint-enter { margin-left: auto; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.ctx {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+  font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.ctx[hidden] { display: none; }
+.ctx-bar { width: 32px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; flex: none; }
+.ctx-bar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--ok); transition: width .2s; }
+.ctx.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); }
+.ctx.warn .ctx-bar i { background: var(--warn); }
+.ctx.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--line)); }
+.ctx.danger .ctx-bar i { background: var(--err); }
 
 @media (max-width: 760px) {
   .page.active { flex-direction: column; }
@@ -457,6 +470,16 @@ function toast(msg, isErr) {
 }
 
 const STATUS = { running: "运行中", waiting: "等待后台任务", idle: "完成", error: "出错", cancelled: "已取消" };
+function fmtElapsed(seconds) {
+  if (!(seconds > 0)) return "0 秒";
+  if (seconds < 60) return seconds + " 秒";
+  if (seconds < 3600) return Math.floor(seconds / 60) + " 分 " + String(seconds % 60).padStart(2, "0") + " 秒";
+  return Math.floor(seconds / 3600) + " 小时 " + String(Math.floor((seconds % 3600) / 60)).padStart(2, "0") + " 分";
+}
+function elapsedText(started, status) {
+  if (!started || (status !== "running" && status !== "waiting")) return "";
+  return fmtElapsed(Math.max(0, Math.floor(Date.now() / 1000) - started));
+}
 const oneLine = (v, n = 160) => { const s = typeof v === "string" ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + "…" : s; };
 const pretty = v => typeof v === "string" ? v : JSON.stringify(v, null, 2);
 
@@ -601,6 +624,8 @@ async function refreshTasks() {
       class: "item" + (t.id === currentTask ? " active" : ""), onclick: () => openTask(t.id) },
     h("div", { class: "t" }, t.title),
     h("div", { class: "s" }, h("span", { class: "dot " + t.status }), STATUS[t.status] || t.status,
+      elapsedText(t.started, t.status) ? h("span", {}, "·") : null,
+      elapsedText(t.started, t.status) ? h("span", { class: "elapsed", "data-started": t.started }, elapsedText(t.started, t.status)) : null,
       h("span", {}, "·"), t.agent, h("span", { class: "mono", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, t.model))
   )) : [h("div", { class: "empty" }, "还没有任务")]));
   const cur = tasks.find(t => t.id === currentTask);
@@ -709,6 +734,7 @@ function openTask(id) {
   const head = h("div", { class: "taskhead" },
     h("span", { class: "title", id: "task-title" }, t.title),
     h("span", { class: "badge " + t.status, id: "task-status" }, STATUS[t.status] || t.status),
+    h("span", { class: "muted elapsed", id: "task-elapsed", "data-started": t.started || "" }, elapsedText(t.started, t.status)),
     h("span", { class: "muted", id: "task-agent" }, t.agent),
     t.worktree && t.worktree.exists !== false ? h("span", { class: "muted", title: "任务在独立的 git worktree 中运行：" + t.worktree.dir }, "worktree " + t.worktree.branch) : null,
     h("button", { class: "btn", id: "task-cancel", onclick: async () => {
@@ -734,6 +760,7 @@ function openTask(id) {
       h("div", { class: "newtask-composer" },
         h("div", { class: "composer-card" }, input,
           h("div", { class: "composer-foot" },
+            h("span", { class: "ctx", id: "task-context", hidden: "" }),
             h("span", { class: "hint-enter" }, "Enter 发送 · Shift+Enter 换行"),
             send)))));
   updateTaskHead(t);
@@ -748,6 +775,11 @@ function updateTaskHead(t) {
   const st = document.getElementById("task-status");
   if (!st) return;
   st.className = "badge " + t.status; st.textContent = STATUS[t.status] || t.status;
+  const elapsed = document.getElementById("task-elapsed");
+  if (elapsed) {
+    elapsed.textContent = elapsedText(t.started, t.status);
+    elapsed.dataset.started = t.started && (t.status === "running" || t.status === "waiting") ? t.started : "";
+  }
   document.getElementById("task-title").textContent = t.title;
   document.getElementById("task-agent").textContent = t.agent;
   document.getElementById("task-cancel").disabled = t.status !== "running" && t.status !== "waiting";
@@ -755,6 +787,29 @@ function updateTaskHead(t) {
   if (m && document.activeElement !== m) setModel(m, t.model);
   const pm = document.getElementById("task-mode");
   if (pm && document.activeElement !== pm && t.permission_mode) pm.value = t.permission_mode;
+  updateTaskContext(t.context);
+}
+
+function fmtTokens(n) {
+  if (n < 1000) return String(n);
+  if (n < 1e6) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+}
+
+function updateTaskContext(c) {
+  const el = document.getElementById("task-context");
+  if (!el) return;
+  const used = Number(c?.used_tokens || 0);
+  const window = Number(c?.context_window_size || 0);
+  if (!(window > 0) || window >= 4294967295) { el.hidden = true; return; }
+  const pct = Math.floor(used * 100 / window);
+  const remaining = Math.max(0, window - used);
+  el.hidden = false;
+  el.className = "ctx" + (pct >= 90 ? " danger" : pct >= 70 ? " warn" : "");
+  el.title = `上下文窗口：已用 ${fmtTokens(used)} / ${fmtTokens(window)} tokens（${pct}%），剩余 ${fmtTokens(remaining)}`;
+  el.replaceChildren(
+    h("span", { class: "ctx-bar" }, h("i", { style: `width:${Math.min(pct, 100)}%` })),
+    h("span", {}, `${fmtTokens(used)} / ${fmtTokens(window)} · ${pct}%`));
 }
 
 function stickToBottom(fn) {
@@ -1073,9 +1128,10 @@ function renderEvent(ev) {
       case "error": transcript.append(h("div", { class: "note err" }, "✖ " + ev.message)); abandonPending("未完成"); break;
       case "cancelled": transcript.append(h("div", { class: "note" }, "— 已取消 —")); abandonPending("已取消"); break;
       case "model": transcript.append(h("div", { class: "note" }, "模型切换为 " + ev.model)); break;
+      case "context": updateTaskContext(ev); break;
       case "status": {
         const t = tasks.find(x => x.id === currentTask);
-        if (t) { t.status = ev.status; t.model = ev.model; t.active = ev.active; updateTaskHead(t); }
+        if (t) { t.status = ev.status; t.model = ev.model; t.active = ev.active; t.started = ev.started || 0; updateTaskHead(t); }
         if (ev.status !== "running") refreshTasks();
         break;
       }
@@ -1085,6 +1141,12 @@ function renderEvent(ev) {
 
 document.getElementById("new-task-btn").addEventListener("click", showNewTask);
 setInterval(() => { if (document.getElementById("page-tasks").classList.contains("active")) refreshTasks(); }, 3000);
+setInterval(() => {
+  for (const el of document.querySelectorAll(".elapsed[data-started]")) {
+    const started = Number(el.dataset.started);
+    if (started > 0) el.textContent = elapsedText(started, "running");
+  }
+}, 1000);
 
 // ---------------------------------------------------------------- tools
 let tools = [];

@@ -306,6 +306,7 @@ func stateColor(status string) s.Color {
 
 func (a *app) view() {
 	applyBrandTheme(ui.Current())
+	a.runClock()
 	ui.Column().Style(pageStyle).Children(func() {
 		// The sidebar folds away, as the desktop chat apps fold theirs:
 		// with it closed the conversation takes the whole window.
@@ -682,7 +683,13 @@ func (a *app) taskRow(t TaskSummary) {
 			})
 			ui.Row().Style(s.Gap(5), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 				ui.Show(func() bool { return taskActive(t) }, func() {
-					ui.Text(statusLabel(t.Status)).Style(tinyStyle, s.TextColor(stateColor(t.Status)))
+					ui.Text(func() string {
+						label := statusLabel(t.Status)
+						if elapsed := a.elapsedSince(t.Started); elapsed != "" {
+							label += " · " + elapsed
+						}
+						return label
+					}).Style(tinyStyle, s.TextColor(stateColor(t.Status)))
 				})
 				ui.Show(func() bool { return t.PendingPermissions > 0 || t.PendingQuestions > 0 }, func() {
 					ui.Text(taskPendingLabel(t)).Style(tinyStyle, s.TextColor(s.Palette.Accent))
@@ -900,7 +907,11 @@ func (a *app) taskHeader() {
 							if a.loadingChat.Get() {
 								return "正在读取"
 							}
-							return statusLabel(a.status.Get().Status)
+							label := statusLabel(a.status.Get().Status)
+							if elapsed := a.runningElapsed(); elapsed != "" {
+								label += " · " + elapsed
+							}
+							return label
 						}).Style(tinyStyle, s.SingleLine(true))
 						ui.Text(func() string {
 							st := a.status.Get()

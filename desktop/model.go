@@ -36,6 +36,9 @@ type statusInfo struct {
 	PendingPermissions int
 	PendingQuestions   int
 	Turns              int
+	Started            int64
+	ContextUsed        int64
+	ContextWindow      int64
 }
 
 type questionOption struct {
@@ -116,6 +119,8 @@ type chatItem struct {
 	QState    *ui.Signal[questionState]
 	Custom    *ui.Signal[string]
 	Sub       *ui.Signal[subagentState]
+
+	md *markdown.Options // assistant row's options, kept so images stay cached
 }
 
 func newChatItem(kind string) *chatItem {
@@ -159,6 +164,7 @@ type app struct {
 	sessions       *ui.Signal[[]SessionSummary]
 	selected       *ui.Signal[int64]
 	status         *ui.Signal[statusInfo]
+	clock          *ui.Signal[int64] // the current Unix second, while an active task ticks
 	items          *ui.Signal[[]*chatItem]
 	transcript     *ui.Memo[[]*chatItem]
 	changes        *ui.Memo[[]*chatItem]
@@ -417,6 +423,7 @@ func newApp(opts backendOptions) *app {
 		sessions:             ui.NewSignalFunc[[]SessionSummary](nil, nil),
 		selected:             ui.NewSignal(int64(0)),
 		status:               ui.NewSignalFunc(statusInfo{}, statusInfoEqual),
+		clock:                ui.NewSignal(int64(0)),
 		items:                ui.NewSignalFunc[[]*chatItem](nil, nil),
 		review:               ui.NewSignal[*chatItem](nil),
 		gallery:              ui.NewSignal[*imageGallery](nil),
@@ -664,7 +671,7 @@ func newApp(opts backendOptions) *app {
 }
 
 func statusInfoEqual(x, y statusInfo) bool {
-	return x.ID == y.ID && x.Title == y.Title && x.Agent == y.Agent && x.Model == y.Model && x.Effort == y.Effort && x.SubagentModel == y.SubagentModel && x.Status == y.Status && x.Mode == y.Mode && x.SessionID == y.SessionID && x.Active == y.Active && x.Pending == y.Pending && x.PendingPermissions == y.PendingPermissions && x.PendingQuestions == y.PendingQuestions && x.Turns == y.Turns
+	return x.ID == y.ID && x.Title == y.Title && x.Agent == y.Agent && x.Model == y.Model && x.Effort == y.Effort && x.SubagentModel == y.SubagentModel && x.Status == y.Status && x.Mode == y.Mode && x.SessionID == y.SessionID && x.Active == y.Active && x.Pending == y.Pending && x.PendingPermissions == y.PendingPermissions && x.PendingQuestions == y.PendingQuestions && x.Turns == y.Turns && x.Started == y.Started && x.ContextUsed == y.ContextUsed && x.ContextWindow == y.ContextWindow
 }
 
 // agentItemsEqual compares the agent list by name, as AgentInfo is not
@@ -1073,6 +1080,9 @@ func taskStatus(t TaskSummary) statusInfo {
 		PendingPermissions: 0,
 		PendingQuestions:   0,
 		Turns:              t.Turns,
+		Started:            t.Started,
+		ContextUsed:        t.Context.UsedTokens,
+		ContextWindow:      t.Context.ContextWindowSize,
 	}
 }
 
@@ -1267,11 +1277,13 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 			st.Model = model
 		}
 		st.Active = asBool(ev["active"])
+		st.Started = asInt64(ev["started"])
 		a.status.Set(st)
 	case "done":
 		st := a.status.Peek()
 		st.Status = "idle"
 		st.Active = false
+		st.Started = 0
 		st.Pending = int(asInt64(ev["pending_tasks"]))
 		a.status.Set(st)
 		a.finishAssistant()
@@ -1286,6 +1298,7 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		st := a.status.Peek()
 		st.Status = "error"
 		st.Active = false
+		st.Started = 0
 		a.status.Set(st)
 		a.finishAssistant()
 		a.addNote("✖ " + asString(ev["message"]))
@@ -1294,6 +1307,7 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		st := a.status.Peek()
 		st.Status = "cancelled"
 		st.Active = false
+		st.Started = 0
 		a.status.Set(st)
 		a.finishAssistant()
 		a.addNote("— 已取消 —")
@@ -1323,6 +1337,11 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		a.finishAssistant()
 		a.addNote(fmt.Sprintf("✻ 已压缩会话：上下文 %dk → 约 %dk",
 			asInt64(ev["before"])/1000, asInt64(ev["after"])/1000))
+	case "context":
+		st := a.status.Peek()
+		st.ContextUsed = asInt64(ev["used_tokens"])
+		st.ContextWindow = asInt64(ev["context_window_size"])
+		a.status.Set(st)
 	case "model":
 		if model := asString(ev["model"]); model != "" {
 			a.modelChoice.Set(model)

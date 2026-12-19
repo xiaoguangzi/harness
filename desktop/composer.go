@@ -31,6 +31,7 @@ func (a *app) composer() {
 				a.iconButton(iconAttach, "引用文件…", a.attachFiles)
 				a.modelPicker()
 				a.modePicker()
+				a.contextMeter()
 				ui.Show(func() bool { return a.selected.Get() == 0 }, func() {
 					ui.Checkbox(a.worktreeChoice, "worktree").
 						Style(s.FontSize(12)).

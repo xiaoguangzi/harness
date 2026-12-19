@@ -103,7 +103,10 @@ func (a *app) userRow(it *chatItem) {
 
 func (a *app) assistantRow(it *chatItem) {
 	chatRowWrap(12, 8, func() {
-		markdown.Stream(it.Text, it.Done, &a.md).Style(s.MinWidth(0))
+		if it.md == nil {
+			it.md = a.markdownFor(it)
+		}
+		markdown.Stream(it.Text, it.Done, it.md).Style(s.MinWidth(0))
 	})
 }
 
@@ -124,7 +127,7 @@ func (a *app) activityRow(it *chatItem) {
 				s.BorderWidth(1), s.BorderColor(hairline), s.Background(s.Palette.Surface),
 				s.Hover(s.Background(s.Palette.SurfaceHover))).
 				OnClick(func() {
-					a.holdTranscript()
+					a.holdTranscript(it)
 					it.ActivityOpen.Update(func(open bool) bool { return !open })
 				}).Children(func() {
 				ui.Icon(iconTerminal).Style(s.Width(14), s.Height(14), mutedStyle)
@@ -173,10 +176,29 @@ func disclosureStyle(open *ui.Signal[bool]) s.Attr {
 	})
 }
 
-func (a *app) holdTranscript() {
-	if a.chatList != nil && a.chatList.Valid() {
-		a.chatList.HoldPlace()
+// holdTranscript keeps the clicked row in place while it expands or
+// collapses. The last row is left out: if the view is following the end,
+// growing the last row should keep following it rather than stop at the
+// old end and show the jump-to-latest button.
+func (a *app) holdTranscript(it *chatItem) {
+	if a.chatList == nil || !a.chatList.Valid() || a.transcriptRowEnds(it) {
+		return
 	}
+	a.chatList.HoldPlace()
+}
+
+// transcriptRowEnds reports whether it is shown by the transcript's last
+// row, including a tool grouped under the last row's activity.
+func (a *app) transcriptRowEnds(it *chatItem) bool {
+	if it == nil {
+		return false
+	}
+	rows := a.transcript.Peek()
+	if len(rows) == 0 {
+		return false
+	}
+	last := rows[len(rows)-1]
+	return it == last || it.Activity != nil && it.Activity == last.Activity
 }
 
 // toolIconChipTint colors a tool call's icon square by its state: the
@@ -216,7 +238,7 @@ func (a *app) toolCard(it *chatItem) {
 	}
 	ui.Column().Style(outer).Children(func() {
 		ui.Button("").Label(toolVerb(it.ToolName)).Style(quietButtonStyle, head, s.Width(s.Fill)).OnClick(func() {
-			a.holdTranscript()
+			a.holdTranscript(it)
 			it.Open.Update(func(v bool) bool { return !v })
 		}).Children(func() {
 			ui.Row().Style(toolIconChipStyle, s.Dynamic(func() s.Attr {

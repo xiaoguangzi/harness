@@ -82,6 +82,9 @@ func (a *app) turnProgress() {
 				ui.Icon(iconQuestion).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Warning))
 			}, func() { ui.Spinner().Style(s.Width(14), s.Height(14)) })
 			ui.Text(func() string { return activity.Get().label }).Style(smallStyle, s.Grow(1), s.MinWidth(0), s.SingleLine(true)).TooltipTruncated()
+			ui.Show(func() bool { return a.runningElapsed() != "" }, func() {
+				ui.Text(func() string { return a.runningElapsed() }).Style(tinyStyle, s.SingleLine(true)).Unselectable()
+			})
 			ui.Show(func() bool { return activity.Get().prompt != nil }, func() {
 				ui.Button("前往处理").Style(pickerStyle, softChipStyle).OnClick(func() {
 					if i := slices.Index(a.transcript.Peek(), activity.Peek().prompt); i >= 0 && a.chatList != nil {

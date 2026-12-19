@@ -131,6 +131,10 @@ pub trait Observer: Send {
     /// Token counts of a request: a finished one, or one that failed
     /// partway (counted as far as its stream got).
     fn on_usage(&mut self, _usage: &Usage) {}
+    /// How full the context window is now: tokens the next request would
+    /// carry (counted by the last response, plus what came since), and the
+    /// window's size.
+    fn on_context(&mut self, _used: u64, _window: u64) {}
     /// The response broke off and is requested again after `wait`: what
     /// streamed since the last `on_request_start` is void, and output
     /// starts over. `attempt` counts from 1 to `max`.
@@ -1000,6 +1004,7 @@ impl Agent {
             if let Some(tokens) = context {
                 self.context = Some((self.messages.len(), tokens));
             }
+            observer.on_context(self.context_tokens(), self.context_window());
 
             match stop_reason {
                 "tool_use" => {}

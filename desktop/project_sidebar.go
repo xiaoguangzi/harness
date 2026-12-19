@@ -138,8 +138,17 @@ func (a *app) projectConversationRow(p *project, c projectConversation) {
 	})).OnClick(open).Children(func() {
 		ui.Text(title).Style(s.FontSize(13), s.SingleLine(true), s.MinWidth(0), s.Grow(1)).TooltipTruncated()
 		if taskActive(t) {
+			ui.Show(func() bool { return a.elapsedSince(t.Started) != "" }, func() {
+				ui.Text(func() string { return a.elapsedSince(t.Started) }).Style(tinyStyle, s.SingleLine(true)).Unselectable()
+			})
 			ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(stateColor(t.Status))).
-				Tooltip(orDefault(taskPendingLabel(t), statusLabel(t.Status)))
+				Tooltip(func() string {
+					label := orDefault(taskPendingLabel(t), statusLabel(t.Status))
+					if elapsed := a.elapsedSince(t.Started); elapsed != "" {
+						label += " · " + elapsed
+					}
+					return label
+				})
 		}
 	})
 	if t.ID != 0 {

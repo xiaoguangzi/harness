@@ -28,11 +28,21 @@ type TaskSummary struct {
 	Status               string            `json:"status"`
 	Turns                int               `json:"turns"`
 	Created              int64             `json:"created"`
+	Started              int64             `json:"started"`
 	Active               bool              `json:"active"`
 	PendingTasks         int               `json:"pending_tasks"`
 	PermissionMode       string            `json:"permission_mode"`
 	SessionID            string            `json:"session_id"`
 	Worktree             *SubagentWorktree `json:"worktree"`
+	Context              ContextUsage      `json:"context"`
+}
+
+// ContextUsage is how full a task's context window is, as the server counts
+// it: tokens the next request would carry and the window's size.
+type ContextUsage struct {
+	UsedTokens        int64 `json:"used_tokens"`
+	ContextWindowSize int64 `json:"context_window_size"`
+	UsedPercentage    int   `json:"used_percentage"`
 }
 
 // SessionSummary is a saved conversation the harness can resume, listed the

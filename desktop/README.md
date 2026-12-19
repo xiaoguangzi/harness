@@ -72,7 +72,9 @@ just the code, and **放大** opens a read-only view with line numbers, wrapped
 lines and adjustable type size. Press Escape to return to the conversation.
 
 While a task runs, a status line above the composer reports reply generation,
-active tools and background waits. **前往处理** scrolls to an outstanding
+active tools and background waits, alongside how long the task has been
+running. The same elapsed time appears in the task header and the sidebar's
+task rows, updating once a second. **前往处理** scrolls to an outstanding
 permission or question without accepting it. Replayed question results are
 read-only, not requests for another answer.
 
@@ -97,6 +99,11 @@ The composer works like the CLI's input box:
   menu, choose an effort level, or set the subagent model. A running task
   switches at once; a new conversation carries the choice into its first
   message.
+- Beside the pickers, a context meter shows the task's context window usage
+  — tokens used of the window and percentage, with a small bar that turns
+  amber at 70% and red at 90%; its tooltip has the remaining tokens. It
+  updates after each model response and compaction from provider-reported
+  usage plus new content since.
 - A new conversation can be started in a git worktree of its own with the
   **worktree** checkbox beside the pickers; the task's subagents inherit
   that worktree, and an isolated subagent's card names its branch.

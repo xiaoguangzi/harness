@@ -30,6 +30,27 @@ const MAX_EVENT_RESULT_BYTES: usize = 20_000;
 /// that it does.
 const IDLE_NOTICE: Duration = Duration::from_secs(60);
 
+/// Seconds since the Unix epoch, for the UI's timestamps.
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// How full the context window is, as the UI shows it.
+fn context_json(used: u64, window: u64) -> Value {
+    let used_percentage = if window == 0 { 0 } else { used.saturating_mul(100) / window };
+    json!({
+        "used_tokens": used,
+        "context_window_size": window,
+        "used_percentage": used_percentage,
+    })
+}
+
+fn context_event(used: u64, window: u64) -> Value {
+    let mut event = context_json(used, window);
+    event["type"] = json!("context");
+    event
+}
+
 /// A serialized event with its sequence number in the task's log. Events
 /// are serialized once and shared by the log and every subscriber.
 pub type Sequenced = (usize, Arc<str>);
@@ -74,7 +95,15 @@ struct Meta {
     effort: Option<String>,
     /// The subagent model the task's client resolves to, as `/model` shows.
     subagent_model: Option<String>,
+    /// How full the context window is: the next request's tokens and the
+    /// window's size.
+    context_used: u64,
+    context_window: u64,
     turns: usize,
+    /// When the task's current active stretch began, as Unix seconds. It
+    /// stays set while waiting and is cleared when the task finishes,
+    /// fails or is cancelled.
+    started: Option<u64>,
     handle: Option<AbortHandle>,
 }
 
@@ -286,13 +315,17 @@ impl Task {
             agent.hooks().set_session(&rec.meta().id, Some(rec.file()));
             agent.file_history().set_dir(crate::session::checkpoint::session_dir(&rec.meta().id));
         }
-        let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let created = unix_now();
+        let (context_used, context_window) = (agent.context_tokens(), agent.context_window());
         let meta = Meta {
             status: Status::Idle,
             model: agent.model().to_string(),
             effort: agent.client().effort_override().map(|e| e.as_str().to_string()),
             subagent_model: agent.client().subagent_model().map(str::to_string),
+            context_used,
+            context_window,
             turns: 0,
+            started: None,
             handle: None,
         };
         Arc::new_cyclic(|task: &Weak<Task>| {
@@ -360,6 +393,7 @@ impl Task {
         for event in history_events(agent.messages()) {
             self.push(event);
         }
+        self.push_context(agent);
     }
 
     /// The prompts the conversation can go back to before, the most recent
@@ -458,11 +492,13 @@ impl Task {
             "pending_question_ids": pending_question_ids,
             "turns": meta.turns,
             "created": self.created,
+            "started": meta.started.unwrap_or(0),
             "active": meta.handle.is_some(),
             "pending_tasks": self.subagents.running_in_background() + self.shells.pending(),
             "permission_mode": self.permissions.mode().as_str(),
             "session_id": self.session_id(),
             "worktree": self.worktree.as_ref().map(Worktree::summary),
+            "context": context_json(meta.context_used, meta.context_window),
         })
     }
 
@@ -480,10 +516,13 @@ impl Task {
         let subagent_model = client.subagent_model().map(str::to_string);
         agent.set_client(client);
         self.push(json!({"type": "model", "model": model}));
-        let mut meta = self.meta.lock().unwrap();
-        meta.model = model;
-        meta.effort = effort;
-        meta.subagent_model = subagent_model;
+        {
+            let mut meta = self.meta.lock().unwrap();
+            meta.model = model;
+            meta.effort = effort;
+            meta.subagent_model = subagent_model;
+        }
+        self.push_context(agent);
     }
 
     /// Overrides the task's effort, or restores the configured one with
@@ -510,6 +549,20 @@ impl Task {
         Ok(())
     }
 
+    /// Records and broadcasts how full `agent`'s context window is.
+    fn push_context(&self, agent: &Agent) {
+        self.set_context(agent.context_tokens(), agent.context_window());
+    }
+
+    fn set_context(&self, used: u64, window: u64) {
+        {
+            let mut meta = self.meta.lock().unwrap();
+            meta.context_used = used;
+            meta.context_window = window;
+        }
+        self.push(context_event(used, window));
+    }
+
     /// Appends an event and broadcasts it with its sequence number.
     pub fn push(&self, event: Value) {
         let event: Arc<str> = event.to_string().into();
@@ -528,7 +581,13 @@ impl Task {
     }
 
     fn push_status(&self, meta: &Meta) {
-        self.push(json!({"type": "status", "status": meta.status.as_str(), "model": meta.model, "active": meta.handle.is_some()}));
+        self.push(json!({
+            "type": "status",
+            "status": meta.status.as_str(),
+            "model": meta.model,
+            "active": meta.handle.is_some(),
+            "started": meta.started.unwrap_or(0),
+        }));
     }
 
     /// Starts a turn in the background. `user` is the event describing the
@@ -559,6 +618,9 @@ impl Task {
         }
         meta.status = Status::Running;
         meta.turns += 1;
+        if meta.started.is_none() {
+            meta.started = Some(unix_now());
+        }
         // A `/command` as typed, for the checkpoints and hooks.
         let command = user["text"].as_str().filter(|t| t.starts_with('/')).map(String::from);
         self.push(user);
@@ -591,6 +653,7 @@ impl Task {
             };
             agent.finish_cancelled().await;
             task.save(&agent);
+            task.push_context(&agent);
             drop(agent);
             task.finish(result);
             // Reports that arrived as the turn ended get a turn of their own.
@@ -634,10 +697,14 @@ impl Task {
                 let pending = self.subagents.running_in_background() + self.shells.pending();
                 let waiting = pending > 0 || self.inbox.wants_turn();
                 meta.status = if waiting { Status::Waiting } else { Status::Idle };
+                if !waiting {
+                    meta.started = None;
+                }
                 self.push(json!({"type": if waiting { "waiting" } else { "done" }, "pending_tasks": pending}));
             }
             Err(e) => {
                 meta.status = Status::Error;
+                meta.started = None;
                 self.push(json!({"type": "error", "message": format!("{e:#}")}));
             }
         }
@@ -656,6 +723,7 @@ impl Task {
             self.subagents.stop_all();
         } else { return false; }
         meta.status = Status::Cancelled;
+        meta.started = None;
         self.push(json!({"type": "cancelled"}));
         self.push_status(&meta);
         true
@@ -710,6 +778,10 @@ impl Observer for WebObserver<'_> {
 
     fn on_compact_end(&mut self, before: u64, after: u64) {
         self.task.push(json!({"type": "compact", "before": before, "after": after}));
+    }
+
+    fn on_context(&mut self, used: u64, window: u64) {
+        self.task.set_context(used, window);
     }
 
     fn on_advisor_start(&mut self, model: &str) {
@@ -807,6 +879,59 @@ mod tests {
         task.set_subagent_model(&mut agent, None).unwrap();
         drop(agent);
         assert_eq!(task.summary()["subagent_model"], json!(null));
+    }
+
+    #[tokio::test]
+    async fn context_usage_is_in_the_summary_and_streamed() {
+        let (client, _requests) = crate::agent::mock::gateway(|_| {
+            (vec![json!({"type": "text", "text": "ok"})], "end_turn", 1234)
+        })
+        .await;
+        let agent = Agent::new(client, ToolRegistry::new(), "sys");
+        let task = test_task(1, "test", FileTracker::default(), agent, None);
+        assert_eq!(task.summary()["context"]["context_window_size"], json!(10_000));
+        let (_, mut events) = task.subscribe(0);
+        task.start_turn(vec![json!({"type": "text", "text": "hi"})], json!({"type": "user", "text": "hi"})).unwrap();
+        let mut seen = Vec::new();
+        while !seen.iter().any(|e: &String| e.contains(r#""type":"done""#) || e.contains(r#""type":"error""#)) {
+            let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            seen.push(event.to_string());
+        }
+        let context = seen.iter().find(|e| e.contains(r#""type":"context""#)).expect("context event");
+        assert!(context.contains(r#""used_tokens":1244"#), "{context}");
+        assert!(context.contains(r#""context_window_size":10000"#), "{context}");
+        assert!(context.contains(r#""used_percentage":12"#), "{context}");
+        assert_eq!(
+            task.summary()["context"],
+            json!({"used_tokens": 1244, "context_window_size": 10_000, "used_percentage": 12})
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_tracks_when_the_current_run_started_and_clears_it_when_idle() {
+        let (client, _requests) = crate::agent::mock::gateway(|_| {
+            (vec![json!({"type": "text", "text": "ok"})], "end_turn", 1)
+        })
+        .await;
+        let agent = Agent::new(client, ToolRegistry::new(), "sys");
+        let task = test_task(1, "test", FileTracker::default(), agent, None);
+        assert_eq!(task.summary()["started"], json!(0));
+        let (_, mut events) = task.subscribe(0);
+        task.start_turn(vec![json!({"type": "text", "text": "hi"})], json!({"type": "user", "text": "hi"})).unwrap();
+        let started = task.summary()["started"].as_u64().unwrap();
+        assert!(started > 0);
+        let backlog = task.subscribe(0).0;
+        let status = backlog.iter().find(|(_, e)| e.contains(r#""type":"status""#)).expect("status event");
+        let field = format!(r#""started":{started}"#);
+        assert!(status.1.contains(field.as_str()), "{}", status.1);
+
+        let mut seen = Vec::new();
+        while !seen.iter().any(|e: &String| e.contains(r#""status":"idle""#)) {
+            let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            seen.push(event.to_string());
+        }
+        assert_eq!(task.summary()["started"], json!(0));
+        assert!(seen.iter().any(|e| e.contains(r#""type":"status""#) && e.contains(r#""started":0"#)), "{seen:?}");
     }
 
     #[tokio::test]

@@ -38,7 +38,19 @@ func (a *app) configureMarkdown() {
 	}
 	a.md.ShareSelection = true
 	a.md.Reveal = &markdown.Reveal{Unit: markdown.ByWord, CatchUp: 140 * time.Millisecond, Fade: 120 * time.Millisecond}
-	a.md.CodeBlock = a.codeBlock
+	a.md.CodeBlock = func(block *markdown.CodeBlockView) { a.codeBlock(nil, block) }
+}
+
+// markdownFor gives one assistant row its own options, so a code block's
+// disclosure knows which transcript row it belongs to.
+func (a *app) markdownFor(it *chatItem) *markdown.Options {
+	return &markdown.Options{
+		Theme:          a.md.Theme,
+		Extensions:     a.md.Extensions,
+		ShareSelection: a.md.ShareSelection,
+		Reveal:         a.md.Reveal,
+		CodeBlock:      func(block *markdown.CodeBlockView) { a.codeBlock(it, block) },
+	}
 }
 
 func languageLabel(name string) string {
@@ -58,14 +70,14 @@ func codeLines(code string) string {
 
 // Keep MyGo's incremental syntax highlighting and native Markdown selection.
 // Only the toolbar and frame are custom; controls never become copied code.
-func (a *app) codeBlock(block *markdown.CodeBlockView) {
+func (a *app) codeBlock(it *chatItem, block *markdown.CodeBlockView) {
 	open := ui.NewSignal(true)
 	name := languageLabel(block.Language)
 	ui.Column().Role(ui.RoleGroup).Label("代码块 · "+name).Style(s.MinWidth(0), s.Radius(12),
 		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline), s.Overflow(s.Clip)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Padding(5, 10), s.Gap(6), s.Background(codeBg)).Children(func() {
 			ui.Button("").Label("展开或折叠代码").Tooltip("展开或折叠代码").Style(quietButtonStyle, s.Padding(4), s.Gap(6), s.MinWidth(0)).OnClick(func() {
-				a.holdTranscript()
+				a.holdTranscript(it)
 				open.Set(!open.Peek())
 			}).Children(func() {
 				ui.Icon(iconChevron).Style(s.Width(12), s.Height(12), mutedStyle, disclosureStyle(open))

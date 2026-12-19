@@ -119,7 +119,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 `harness --web`（或 `--web=ADDR`，默认 `127.0.0.1:8787`）启动浏览器 UI 而非 REPL：
 
 - **任务 (Tasks)**：把任务派发给主代理，或直接派发给某个子代理类型（`explore`、`general-purpose` 或自定义代理），也可指定模型，或让任务在独立的 git worktree 中运行（新任务表单中的 **worktree** 复选框；它的子代理继承同一个 worktree）。任务在后台运行，可以多个并发；每个任务都是独立的会话，流式展示文本、工具调用和结果。每个子代理有一张卡片，显示它的工具调用、状态、报告和停止按钮；任务空闲时，后台子代理的报告会自动开始新的一轮。可以用后续消息继续任务、切换模型、取消任务（运行中的 `bash` 命令和前台子代理会停止，后台子代理继续运行）或删除任务（其子代理也会停止）。`@路径` 提及、`/<skill> args`、`/init` 和 `/compact` 与 REPL 中一致。
-- 助手文本按 Markdown 流式渲染（代码块、列表、表格、链接）；工具调用的摘要行直接显示它的对象（`bash` 命令、文件路径、`grep` 模式）。切换模型和删除任务放在任务头部的 `⋯` 菜单里。
+- 助手文本按 Markdown 流式渲染（代码块、列表、表格、链接）；工具调用的摘要行直接显示它的对象（`bash` 命令、文件路径、`grep` 模式）。切换模型和删除任务放在任务头部的 `⋯` 菜单里。输入框旁的上下文用量指示显示任务的上下文窗口使用情况（已用 / 窗口 token 数与百分比，悬停可看剩余 token）；任务摘要包含 `context`，每次模型响应和压缩后事件流会发出 `context` 事件。运行中或等待中的任务会在任务头部和列表中显示已经持续的时间；任务摘要和 `status` 事件包含 `started`（Unix 秒，空闲时为 0）。
 - **工具 (Tools)**：列出所有已注册的工具（内置、技能、MCP、`agent`）及其描述和 schema；填入 JSON 输入即可直接调用。
 - **模型配置 (Models)**：当前生效的 provider 和模型，以及配置文件的表单或原始 JSON 编辑器。保存时会先结合环境变量校验，模型配置随即无需重启生效，空闲任务会切换过去（`mcpServers`、`sandbox`、`hooks` 和 `worktree` 的修改在下次启动时生效）。
 - **插件 (Plugins)**：像桌面端一样浏览和管理插件——已安装插件的启停、配置与卸载，市场的添加与移除，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置。改动写入配置文件，在服务器重启后生效。`/plugins` 这样的页面地址会直接打开这一页。
@@ -137,7 +137,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `GET /api/tasks/{id}/subagents`、`POST /api/tasks/{id}/subagents/{agent_id}/stop` | 列出 / 停止该任务的子代理 |
 | `POST /api/tasks/{id}/permissions/{question}` `{answer, message?}`、`/mode` `{mode}` | 回答 `permission` 事件（`allow`、`always`、`deny`），或设置该任务的[权限模式](#权限) |
 | `POST /api/tasks/{id}/questions/{question}` `{status, index?, text?}` | 回答 `user_question` 事件：`selected` 加从 0 开始的 index，`custom` 加 text，或 `cancelled`；结束后发出 `user_question_answered`，带 `status`（`selected`、`custom`、`cancelled`，调用已不在时为 `dropped`）和 `answer` |
-| `GET /api/tasks/{id}/events` | server-sent events：先回放该任务的日志，再实时推送（可通过 `Last-Event-ID` 恢复）；`reset` 事件表示之前的内容不再显示（回退之后） |
+| `GET /api/tasks/{id}/events` | server-sent events：先回放该任务的日志，再实时推送（可通过 `Last-Event-ID` 恢复）；`reset` 事件表示之前的内容不再显示（回退之后）；`context` 事件带 `used_tokens`、`context_window_size` 和 `used_percentage` |
 | `GET /api/tasks/{id}/checkpoints`、`POST /api/tasks/{id}/rewind` `{message, code, conversation}` | 任务可以回到的提示，以及执行回退 |
 | `GET /api/sessions`、`POST /api/sessions/{id}/resume`、`DELETE /api/sessions/{id}` | 这个目录下保存的会话——与 CLI 的 `/resume` 列出的是同一批——在任务中继续其中一个，以及删除其中一个 |
 | `GET /api/plugins`、`GET /api/plugins/details?id=…`、`GET /api/plugins/marketplaces`、`GET /api/plugins/available` | 已安装插件的详情（各自会加入什么或为何失败、它们的设置及是否已回答——敏感答案的值不会传出）、从市场取回的单个插件详情、已知市场、以及各市场提供的插件 |
@@ -145,7 +145,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 
 ## 桌面端
 
-`desktop/` 是用 Go 和 [MyGo](https://github.com/egoist/mygo) 写的原生桌面客户端，界面由 MyGo 自己绘制，不含 webview，也没有 JavaScript 前端。它可以同时打开多个项目，每个项目有自己的 `harness --web` 服务器（启动时带上 `--server` 的项目则连接到已运行的服务器）；切换项目会保留各自的任务、当前对话、草稿和模型选择，后台项目的任务继续运行。用 ⌘O 或侧栏的「+ 打开项目…」可一次添加多个文件夹。按回车发送后，即使项目仍显示「发送中」，也可以立即切换到其他项目发起并行对话。多个项目同时打开时，侧栏按项目列出最近五条对话，运行中和待处理的任务优先显示。点「展开显示」查看更多，点任意对话直接进入所属项目。右键项目可关闭，下次本地启动会恢复各项目的会话列表。桌面端流式显示任务的 Markdown 回复、可折叠的工具卡片、权限按钮和 `ask_user_question` 表单，并能在输入框中开始、继续和停止任务。应用保持单实例并带有原生菜单。
+`desktop/` 是用 Go 和 [MyGo](https://github.com/egoist/mygo) 写的原生桌面客户端，界面由 MyGo 自己绘制，不含 webview，也没有 JavaScript 前端。它可以同时打开多个项目，每个项目有自己的 `harness --web` 服务器（启动时带上 `--server` 的项目则连接到已运行的服务器）；切换项目会保留各自的任务、当前对话、草稿和模型选择，后台项目的任务继续运行。用 ⌘O 或侧栏的「+ 打开项目…」可一次添加多个文件夹。按回车发送后，即使项目仍显示「发送中」，也可以立即切换到其他项目发起并行对话。多个项目同时打开时，侧栏按项目列出最近五条对话，运行中和待处理的任务优先显示。点「展开显示」查看更多，点任意对话直接进入所属项目。右键项目可关闭，下次本地启动会恢复各项目的会话列表。桌面端流式显示任务的 Markdown 回复、可折叠的工具卡片、权限按钮和 `ask_user_question` 表单，在输入框的模型与权限选择旁显示上下文窗口用量，在输入框状态行、任务头部和侧栏显示运行中任务已经持续的时间，并能在输入框中开始、继续和停止任务。应用保持单实例并带有原生菜单。
 
 任务完成或出错时，应用会发送桌面通知；有操作待批准或问题待回答时，也会按任务归并提醒，所有已打开项目都适用。点击通知会切换到对应项目，打开该任务并定位到最新内容。macOS 需运行打包后的 `.app`，并在系统设置中允许 Harness 发送通知；系统通知不可用或被拒绝时，应用会改用界面提示并提醒窗口注意。**设置 → 通知** 可以开关桌面通知、查看系统权限状态、打开 macOS 通知设置并发送测试通知；偏好保存在本机（macOS 为 `~/Library/Application Support/Harness/preferences.json`），不写入 harness 的 `settings.json`，改动立即生效。
 
