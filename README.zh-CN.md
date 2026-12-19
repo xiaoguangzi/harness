@@ -133,6 +133,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `POST /api/config` `{text}` | 校验、保存并应用配置文件 |
 | `GET /api/tools`、`POST /api/tools/{name}` `{input}` | 列出 / 调用工具 |
 | `GET/POST /api/tasks` `{prompt, agent?, model?, effort?, subagent_model?, title?, worktree?}` | 列出 / 创建任务（`worktree: true` 为任务创建一个 worktree） |
+| `POST /api/tasks/{id}/fork`、`POST /api/sessions/{id}/fork` | 把一个空闲任务或一个已保存会话复制成新的空闲任务（同时保存为新会话），返回新任务摘要 |
 | `POST /api/tasks/{id}/messages` `{prompt}`、`/model` `{model}`、`/effort` `{effort}`、`/subagent-model` `{model}`、`/cancel`；`DELETE /api/tasks/{id}` | 驱动任务；`/effort` 与 `/subagent-model` 像 CLI 的 `/model` 一样设置本会话的思考强度和子代理模型（`null` 恢复配置默认）；删除任务时也会删除其已保存的对话 |
 | `GET /api/tasks/{id}/subagents`、`POST /api/tasks/{id}/subagents/{agent_id}/stop` | 列出 / 停止该任务的子代理 |
 | `POST /api/tasks/{id}/permissions/{question}` `{answer, message?}`、`/mode` `{mode}` | 回答 `permission` 事件（`allow`、`always`、`deny`），或设置该任务的[权限模式](#权限) |
@@ -306,6 +307,7 @@ macOS 通过 `osascript` 读取剪贴板（应用放入的任意图片格式均�
 | `/clear` | 开始新会话 |
 | `/compact [重点]` | 总结会话以腾出上下文（见[上下文压缩](#上下文压缩)）；`重点` 指定摘要要特别保留的内容 |
 | `/resume [id]` | 继续当前目录下之前的会话（见[恢复会话](#恢复会话)） |
+| `/fork [id]` | 把当前会话或指定已保存会话复制成一个新会话；不切换当前会话，打印新会话的 id（见面板外的说明） |
 | `/rewind` | 回到之前某条提示之前，恢复代码、对话或两者（见[回退](#回退)） |
 | `/init [说明]` | 让模型编写项目的 `AGENTS.md`，已有时改进它（见[项目说明](#项目说明)） |
 | `/usage` | 按模型显示 REPL 启动以来用掉的 token（请求数、输入、缓存读取与写入、输出；包括子代理和上下文压缩，`/clear` 和 `/resume` 后不清零）、已知[价格](#llm-网关)的模型大约花了多少钱，以及当前会话大约占用了多少上下文窗口 |
@@ -452,7 +454,7 @@ print(defined);
 - 脚本在 harness 内置的 QuickJS 解释器中运行，每个会话（以及每个子代理）一个持久的上下文，跑在单独的线程上，内存上限 256 MB。脚本顶层声明的变量和函数会留给下一次：顶层的 `let` 和 `const` 会变成 `var`，所以再次声明同名变量就是替换它。支持顶层 `await`。`/clear` 和 `/resume` 会换一个新的上下文；fork 出的子代理有自己的上下文。按旧写法写成 async 函数体、用 `return` 返回值的脚本仍然能运行，但它声明的东西不会保留。脚本按调用顺序逐个运行。
 - 没有 Node 或浏览器 API、文件系统、网络和定时器：脚本只能通过 `tools["name"](input)` 接触外部，入参与直接调用该工具相同，结果是直接调用时看到的文本（`bash` 是命令输出，`read` 带行号）。列表类结果例外，免得脚本自己解析：`glob` 给出路径数组；`grep` 给出路径数组、每个路径对应匹配数的对象（`count` 模式）或拼成一个字符串的匹配行（`content` 模式），没有匹配时为空，而不是 "No files found" 这样的提示。在脚本中调用时，`glob` 和 `grep` 没有默认的 `head_limit`：除非脚本自己限定数量，否则拿到全部匹配。如果 hook 改写或追加了输出，脚本拿到的是那段文本。调用失败则以 `Error` reject。`ALL_TOOLS` 列出每个可调用工具的 `{name, description, input_schema}`。`print` / `console.log` 向结果追加一行，脚本最后一个表达式的值放在最后（是 promise 则等它完成）。
 - 脚本发出的每个工具调用都和模型直接调用一样执行：规整入参、PreToolUse hook、[权限](#权限)（ask 规则照样询问）、工作区和文件锁、`/rewind` 检查点、PostToolUse hook。REPL 和 Web 界面会像显示直接调用那样逐个显示这些调用（改动的文件显示为 diff），排在 `code` 调用自己的结果之前；模型给出的 `description`（用几个词说明脚本做什么）作为 `code` 调用的标签。hook 要求停止回合时，脚本先停，随后回合也停止。`code` 调用本身不需要权限。同时发起的调用（`Promise.all`）并发执行。这些调用不进入会话历史，所以恢复的会话里只显示 `code` 调用。
-- 脚本不能调用 `agent`、`message_agent`、`stop_agent`、`wait_tasks`、`skill`、`tool_search`、`ask_user_question` 和 `code`。子代理的 `code` 只能调用该子代理拥有的工具；只读子代理只在它是只读工具时才会拿到它。
+- 脚本不能调用 `agent`、`message_agent`、`stop_agent`、`fork_session`、`wait_tasks`、`skill`、`tool_search`、`ask_user_question` 和 `code`。子代理的 `code` 只能调用该子代理拥有的工具；只读子代理只在它是只读工具时才会拿到它。
 - 工具输出完整地交给脚本（最多 8 MB），不像给模型的[大输出](#大输出)那样截断，脚本可以从中挑出需要的部分；内容与直接调用时相同，因此 `read` 仍带行号并对长文件分页。脚本自己的结果超过 12,000 字节时缩短。嵌套读取发现的目录指令会随筛选后的结果一起返回。脚本中的调用返回的图片和 PDF（用 `read` 读图片或 PDF）会随结果一起交给模型，最多 8 张图片和 4 个 PDF，超出的数量会在结果中注明。
 - `timeout_ms`（默认 120000，最大 600000）限制整个脚本的运行时间，包括其中的工具调用，以及排在前面的脚本占用的等待时间；脚本结束时未 await 的调用会被取消，与中断回合时相同。
 
@@ -476,6 +478,8 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 | `/resume`、`/resume <id>` | 在 REPL 内做同样的事 |
 
 它们可以与一次性模式组合：`harness -c "now run the tests"` 或 `harness -r <id> "..."`（一次性模式下 `--resume` 需要给出 id）。恢复的会话沿用原来的 id；若上次使用的模型仍在配置中，则切换回该模型；在 REPL 中会重新显示最后几轮。推理块会被保留，因此仍会发回给产生它的模型。恢复时会清空已读记录，精确的局部编辑仍可直接匹配。Web UI 的任务也以同样方式保存：新建任务时，web UI 会列出这个目录下保存的会话，可以在新任务中（主代理上）继续其中一个，并显示它之前的内容；已经在某个任务中打开的会话会直接打开那个任务。
+
+复制会话的方式：CLI 里输入 `/fork [id]`（不带 id 复制当前会话，带 id 复制已保存会话）会创建一个新会话并打印它的 id，当前会话不变；桌面端在任务或历史会话的右键菜单、对话操作菜单里有 **Fork**，也可以输入 `/fork`；Web UI 在任务的 `⋯` 菜单里有 **Fork 新会话**，历史会话列表里每项旁边有 **Fork** 按钮。后两者会直接打开一个新的空闲任务。主代理还可以用 `fork_session` 工具复制会话：不传 `session_id` 时复制当前会话，只包含这一轮开始之前已完成的对话；传入已保存会话的 id 或唯一前缀则复制那个会话（沿用它的工作目录；Web UI/桌面端的按钮则在当前工作目录复制）。新会话有自己的 id、标题后加 `(fork)`，沿用原消息和模型，不开始新一轮，也不改动原会话，可以照常用 `/resume <id>` 继续，也会出现在 Web UI 和桌面端的历史会话列表里。它不复制文件的回退检查点；正在运行的任务要先等它空闲才能通过按钮 Fork。
 
 ## 回退
 
@@ -886,6 +890,7 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
   - `question.rs` — `ask_user_question`：校验问题与回答，路由到会话前端
   - `progress.rs` — 交给 CLI 和 Web 的工具等待事件
   - `wait.rs` — 等待一个或多个后台命令、子代理
+  - `fork.rs` — `fork_session` 工具：把当前会话或一个已保存会话复制成新的独立会话
   - `snapshot.rs` — 登录 Shell 的环境，启动时为模型执行的命令采集一次
   - `shells.rs` — 后台命令（`bash` 的 `run_in_background`）：每个会话各自的一组，`bash_output` 和 `kill_shell` 工具，退出时通知收件箱
   - `todo.rs` — `todo_write` 工具：模型的待办清单，每次整体发送（未注册，保留以便重新启用）

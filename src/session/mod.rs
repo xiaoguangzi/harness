@@ -176,6 +176,17 @@ pub struct Autosave {
 }
 
 impl Autosave {
+    /// Where the conversation is saved.
+    pub fn store(&self) -> Store {
+        self.store.clone()
+    }
+
+    /// The header the next save will write, including a resumed or
+    /// restarted conversation's current id and title.
+    pub fn meta(&self) -> Meta {
+        self.meta.lock().unwrap().clone()
+    }
+
     /// Saves the conversation as it is now. Nothing is written until it
     /// has a message; one rewound to its start is no longer saved.
     pub fn save(&self, messages: &[Message], model: &str) -> Result<()> {
@@ -298,6 +309,32 @@ fn parse_message(v: Value) -> Result<Message> {
 /// Unix seconds now.
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// The header for a fork of `source`: a new id, a title marked `(fork)`
+/// within the header's 80 characters, `cwd`, the current time, no elapsed
+/// time, and the source's model.
+pub fn fork_meta(source: &Meta, cwd: String, messages: usize) -> Meta {
+    let now = now();
+    Meta {
+        id: new_id(),
+        cwd,
+        title: fork_title(&source.title),
+        model: source.model.clone(),
+        created: now,
+        updated: now,
+        messages,
+        elapsed: 0,
+    }
+}
+
+/// Marks a forked conversation apart from its source in the session list.
+pub fn fork_title(title: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() {
+        return String::new();
+    }
+    format!("{} (fork)", crate::util::ellipsize(title, 72))
 }
 
 /// A new session id: the UTC start time, sortable, plus a random suffix

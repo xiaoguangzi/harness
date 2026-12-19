@@ -208,7 +208,8 @@ details.tool.subagent { border-left: 3px solid var(--accent); }
 .sub { color: var(--muted); font: 12px var(--mono); padding-left: 12px; border-left: 2px solid var(--line-strong); }
 .note { color: var(--muted); font-size: 12px; margin: 0 0 12px; }
 .saved { margin-top: 14px; display: flex; flex-direction: column; gap: 4px; }
-.saved-item { text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; cursor: pointer; color: var(--text); font: inherit; }
+.saved-row { display: flex; gap: 4px; align-items: stretch; }
+.saved-item { flex: 1; min-width: 0; text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; cursor: pointer; color: var(--text); font: inherit; }
 .saved-item:hover { border-color: var(--line-strong); }
 .card.rewind { display: flex; flex-direction: column; gap: 10px; margin: 0 0 12px; }
 .rewind-item { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
@@ -687,11 +688,16 @@ function showNewTask() {
   api("GET", "/api/sessions").then(list => {
     if (!list.length) return;
     savedSessions.replaceChildren(h("label", {}, "继续之前的会话"),
-      ...list.slice(0, 8).map(s => h("button", { class: "saved-item", title: s.id, onclick: async () => {
-        try { const t = await api("POST", `/api/sessions/${encodeURIComponent(s.id)}/resume`); openTask(t.id); }
-        catch (e) { toast(e.message, true); } } },
-        h("span", {}, s.title || "(未命名)"),
-        h("span", { class: "muted" }, ` · ${s.messages} 条消息 · ${s.model}` + (s.task ? " · 已打开" : "")))));
+      ...list.slice(0, 8).map(s => h("div", { class: "saved-row" },
+        h("button", { class: "saved-item", title: s.id, onclick: async () => {
+          try { const t = await api("POST", `/api/sessions/${encodeURIComponent(s.id)}/resume`); openTask(t.id); }
+          catch (e) { toast(e.message, true); } } },
+          h("span", {}, s.title || "(未命名)"),
+          h("span", { class: "muted" }, ` · ${s.messages} 条消息 · ${s.model}` + (s.task ? " · 已打开" : ""))),
+        h("button", { class: "btn small", title: "复制成一个新会话，不开始新一轮", onclick: async e => {
+          e.stopPropagation();
+          try { const t = await api("POST", `/api/sessions/${encodeURIComponent(s.id)}/fork`); openTask(t.id); }
+          catch (err) { toast(err.message, true); } } }, "Fork"))));
   }).catch(() => {});
   document.getElementById("task-view").replaceChildren(h("div", { class: "col" },
     h("div", { class: "hero" },
@@ -754,6 +760,9 @@ function openTask(id) {
           try { await api("POST", `/api/tasks/${id}/model`, { model: model.value }); toast("已切换模型"); refreshTasks(); }
           catch (e) { toast(e.message, true); } } }, "切换模型"),
         h("button", { class: "btn", onclick: () => showRewind(id, input) }, "回退…"),
+        h("button", { class: "btn", onclick: async () => {
+          try { const t = await api("POST", `/api/tasks/${id}/fork`); openTask(t.id); }
+          catch (e) { toast(e.message, true); } } }, "Fork 新会话"),
         h("label", { style: "margin:0" }, "权限模式"), modeSelect,
         h("button", { class: "btn", onclick: async () => {
           try { await api("POST", `/api/tasks/${id}/mode`, { mode: modeSelect.value }); toast("已切换权限模式"); refreshTasks(); }

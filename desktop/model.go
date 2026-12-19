@@ -2043,6 +2043,54 @@ func (a *app) resumeSession(id string) {
 	}()
 }
 
+// forkSelectedTask copies the open conversation into a new idle task.
+func (a *app) forkSelectedTask() {
+	id := a.selected.Peek()
+	if id == 0 {
+		a.toast("先选择一个任务")
+		return
+	}
+	a.forkTask(id)
+}
+
+// forkTask copies task `id`'s conversation into a new idle task and opens it.
+func (a *app) forkTask(id int64) {
+	if id == 0 {
+		return
+	}
+	a.forkConversation(func(ctx context.Context, cl *client) (*TaskSummary, error) {
+		return cl.forkTask(ctx, id)
+	})
+}
+
+// forkSession copies saved conversation `id` into a new idle task and opens it.
+func (a *app) forkSession(id string) {
+	if id == "" {
+		return
+	}
+	a.forkConversation(func(ctx context.Context, cl *client) (*TaskSummary, error) {
+		return cl.forkSession(ctx, id)
+	})
+}
+
+func (a *app) forkConversation(call func(context.Context, *client) (*TaskSummary, error)) {
+	a.beginNavigation()
+	seq := a.navigateSeq
+	a.opening.Set(false)
+	cl := a.client()
+	if cl == nil {
+		a.toast("harness 服务尚未就绪")
+		return
+	}
+	a.opening.Set(true)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		t, err := call(ctx, cl)
+		a.post(func() { a.finishNavigation(cl, seq, 0, t, err) })
+	}()
+}
+
 func (a *app) answerPermission(it *chatItem, answer string) {
 	if it.Perm.Peek().Busy || it.Perm.Peek().Done {
 		return

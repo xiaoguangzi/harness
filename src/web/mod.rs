@@ -153,6 +153,7 @@ pub async fn serve(addr: &str, setup: Setup) -> Result<()> {
         .route("/api/tasks/{id}/effort", post(set_task_effort))
         .route("/api/tasks/{id}/subagent-model", post(set_task_subagent_model))
         .route("/api/tasks/{id}/cancel", post(cancel_task))
+        .route("/api/tasks/{id}/fork", post(fork_task))
         .route("/api/tasks/{id}/events", get(task_events))
         .route("/api/tasks/{id}/subagents", get(list_subagents))
         .route("/api/tasks/{id}/subagents/{agent_id}/stop", post(stop_subagent))
@@ -163,6 +164,7 @@ pub async fn serve(addr: &str, setup: Setup) -> Result<()> {
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/sessions/{id}/resume", post(resume_session))
+        .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/tasks/{id}/mode", post(set_mode))
         .route("/api/plugins", get(plugins::list_plugins))
         .route("/api/plugins/marketplaces", get(plugins::list_marketplaces))
@@ -209,6 +211,7 @@ fn build_live(
         tools.register_arc(agent_tool.clone());
         tools.register(MessageAgentTool);
         tools.register(StopAgentTool);
+        tools.register(crate::tools::fork::ForkSessionTool);
         (client, agent_tool)
     });
     Live { model, tools }
@@ -665,11 +668,15 @@ async fn list_sessions(State(state): State<Shared>) -> ApiResult<Json<Value>> {
 /// Goes on with a saved conversation in a new task, on the main agent; a
 /// task that has it open already is returned instead.
 async fn resume_session(State(state): State<Shared>, Path(session): Path<String>) -> ApiResult<Json<Value>> {
-    if let Some(task) = state.tasks.lock().unwrap().values().find(|t| t.session_id().as_deref() == Some(session.as_str())) {
+    resume_session_in(&state, &session).await
+}
+
+async fn resume_session_in(state: &Shared, session: &str) -> ApiResult<Json<Value>> {
+    if let Some(task) = state.tasks.lock().unwrap().values().find(|t| t.session_id().as_deref() == Some(session)) {
         return Ok(Json(task.summary()));
     }
     let store = crate::session::Store::default_location().ok_or_else(|| bad_request("no home directory to find saved sessions in"))?;
-    let (meta, messages) = store.load(&session).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    let (meta, messages) = store.load(session).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
     let files = FileTracker::default();
     let mut agent = {
         let live = state.live.read().unwrap();
@@ -701,6 +708,55 @@ async fn resume_session(State(state): State<Shared>, Path(session): Path<String>
     }
     state.tasks.lock().unwrap().insert(id, task.clone());
     Ok(Json(task.summary()))
+}
+
+/// Saves a fork of `meta` and `messages` as a new session, then opens it as
+/// an idle task on the main agent.
+async fn fork_into_task(
+    state: &Shared,
+    store: crate::session::Store,
+    meta: &crate::session::Meta,
+    messages: &[crate::llm::Message],
+) -> ApiResult<Json<Value>> {
+    if messages.is_empty() {
+        return Err(bad_request("nothing to fork: the conversation has no completed turns"));
+    }
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    let fork = crate::session::fork_meta(meta, cwd, messages.len());
+    store.save(&fork, messages).map_err(|e| bad_request(format!("saving the forked session: {e:#}")))?;
+    resume_session_in(state, &fork.id).await
+}
+
+/// Forks a saved conversation into a new idle task.
+async fn fork_session(State(state): State<Shared>, Path(session): Path<String>) -> ApiResult<Json<Value>> {
+    let store = crate::session::Store::default_location().ok_or_else(|| bad_request("no home directory to find saved sessions in"))?;
+    let (meta, messages) = store.load(&session).map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    fork_into_task(&state, store, &meta, &messages).await
+}
+
+/// Forks a task's conversation into a new idle task.
+async fn fork_task(State(state): State<Shared>, Path(id): Path<u64>) -> ApiResult<Json<Value>> {
+    let task = find_task(&state, id)?;
+    let (meta, messages) = {
+        let agent = task
+            .agent
+            .try_lock()
+            .map_err(|_| api_error(StatusCode::CONFLICT, "cannot fork while the task runs; wait until it is idle"))?;
+        let messages = agent.conversation();
+        let meta = crate::session::Meta {
+            id: task.session_id().unwrap_or_default(),
+            cwd: String::new(),
+            title: task.title.clone(),
+            model: agent.model().to_string(),
+            created: 0,
+            updated: 0,
+            messages: messages.len(),
+            elapsed: 0,
+        };
+        (meta, messages)
+    };
+    let store = crate::session::Store::default_location().ok_or_else(|| bad_request("no home directory to find saved sessions in"))?;
+    fork_into_task(&state, store, &meta, &messages).await
 }
 
 async fn list_checkpoints(State(state): State<Shared>, Path(id): Path<u64>) -> ApiResult<Json<Value>> {

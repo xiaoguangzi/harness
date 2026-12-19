@@ -454,6 +454,24 @@ func (c *client) resumeSession(ctx context.Context, id string) (*TaskSummary, er
 	return &out, nil
 }
 
+// forkTask copies a task's conversation into a new idle task.
+func (c *client) forkTask(ctx context.Context, id int64) (*TaskSummary, error) {
+	var out TaskSummary
+	if err := c.do(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/fork", id), map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// forkSession copies a saved conversation into a new idle task.
+func (c *client) forkSession(ctx context.Context, id string) (*TaskSummary, error) {
+	var out TaskSummary
+	if err := c.do(ctx, http.MethodPost, "/api/sessions/"+url.PathEscape(id)+"/fork", map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (c *client) answerPermission(ctx context.Context, taskID, questionID int64, answer, message string) error {
 	body := map[string]any{"answer": answer}
 	if message != "" {

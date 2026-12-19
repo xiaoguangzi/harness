@@ -29,8 +29,10 @@ pub const NAME: &str = "code";
 
 /// Tools a script cannot call: those that run other agents or tools, wait,
 /// or ask the user.
-const NOT_CALLABLE: [&str; 8] =
-    [NAME, "agent", "message_agent", "stop_agent", "wait_tasks", "skill", "tool_search", "ask_user_question"];
+const NOT_CALLABLE: [&str; 9] = [
+    NAME, "agent", "message_agent", "stop_agent", "fork_session", "wait_tasks", "skill", "tool_search",
+    "ask_user_question",
+];
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -71,7 +73,7 @@ gives an array of paths and `grep` an array of paths, an object mapping each pat
 JSON. A call that fails rejects with an Error whose message is the output. Bracket syntax works for every name, \
 including MCP tools whose names contain `-`.
 - `ALL_TOOLS` lists `{name, description, input_schema}` for each tool you can call. Not callable: agent, message_agent, \
-stop_agent, wait_tasks, skill, tool_search, ask_user_question and code itself.
+stop_agent, fork_session, wait_tasks, skill, tool_search, ask_user_question and code itself.
 - Calls started together (`Promise.all`) run concurrently. Each goes through the same hooks and permission checks as a \
 direct call, and the user sees each one. Their output reaches the script whole rather than shortened (up to 8 MB), so \
 filter large results there; it is the same text the direct call gives, so `read` still numbers lines and pages long \

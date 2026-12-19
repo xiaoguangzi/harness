@@ -718,6 +718,7 @@ func (a *app) taskRow(t TaskSummary) {
 func (a *app) taskMenu(row ui.Element, p *project, t TaskSummary) {
 	row.ContextMenu(func(m *ui.Menu) {
 		m.Item("打开").OnClick(a.inProject(p, func() { a.openTask(t.ID) }))
+		m.Item("Fork 为新会话").OnClick(a.inProject(p, func() { a.forkTask(t.ID) }))
 		m.Separator()
 		m.Item("删除").Danger().OnClick(a.inProject(p, func() { a.askDeleteTask(t) }))
 	})
@@ -823,6 +824,7 @@ func (a *app) sessionMenu(row ui.Element, p *project, x SessionSummary) {
 			return
 		}
 		m.Item("继续会话").OnClick(a.inProject(p, func() { a.resumeSession(x.ID) }))
+		m.Item("Fork 为新会话").OnClick(a.inProject(p, func() { a.forkSession(x.ID) }))
 		m.Item("多选").OnClick(a.inProject(p, func() {
 			a.enterSessionSelect()
 			a.toggleSessionPick(x.ID)
@@ -960,6 +962,7 @@ func (a *app) taskHeader() {
 						ui.Icon(iconMore).Style(s.Width(16), s.Height(16), mutedStyle)
 					}).
 					PopoverMenuButton(func(m *ui.Menu) {
+						m.Item("Fork 新会话").OnClick(a.forkSelectedTask)
 						m.Item("回退到检查点…").OnClick(a.openRewind)
 						m.Item("删除任务…").Danger().OnClick(a.askDeleteSelected)
 						m.Separator()

@@ -194,6 +194,7 @@ impl Env {
         registry.register_arc(agent_tool);
         registry.register(MessageAgentTool);
         registry.register(StopAgentTool);
+        registry.register(crate::tools::fork::ForkSessionTool);
         let system = prompt::main(&registry);
         (registry, system)
     }

@@ -16,7 +16,7 @@ const fn builtin(name: &'static str, args: &'static str, about: &'static str) ->
     Builtin { name, args, about }
 }
 
-pub(super) const BUILTINS: [Builtin; 27] = [
+pub(super) const BUILTINS: [Builtin; 28] = [
     builtin("/help", "", "Commands and keyboard shortcuts"),
     builtin("/model", "[provider/model]", "Choose the model, the subagents' model and the effort"),
     builtin("/effort", "[level|auto]", "Set the reasoning effort for this session"),
@@ -25,6 +25,7 @@ pub(super) const BUILTINS: [Builtin; 27] = [
     builtin("/clear", "", "Start a new conversation"),
     builtin("/compact", "[focus]", "Summarize the conversation to free context"),
     builtin("/resume", "[id]", "Continue an earlier conversation from this directory"),
+    builtin("/fork", "[id]", "Copy this or a saved conversation into a new session"),
     builtin("/rewind", "", "Go back to before an earlier prompt (Esc Esc)"),
     builtin("/init", "[notes]", "Have the model write AGENTS.md, or improve it"),
     builtin("/usage", "", "Tokens used and how full the context is"),
@@ -107,6 +108,9 @@ pub(super) enum Input {
     /// `/resume` lists saved conversations to pick from; `/resume <id>`
     /// resumes that one.
     Resume(Option<String>),
+    /// `/fork` copies this conversation into a new saved session;
+    /// `/fork <id>` copies a saved one.
+    Fork(Option<String>),
     /// `/rewind` goes back to before an earlier prompt.
     Rewind,
     /// `/provider …`, as `harness provider` takes it.
@@ -164,6 +168,7 @@ pub(super) fn parse_input(line: &str, skills: &[Skill]) -> Input {
         "clear" => Input::Clear,
         "compact" => Input::Compact(arg),
         "resume" => Input::Resume(arg),
+        "fork" => Input::Fork(arg),
         "rewind" => Input::Rewind,
         "init" => Input::Prompt(crate::prompt::init(args)),
         "skills" => Input::ListSkills,
@@ -244,6 +249,8 @@ mod tests {
         assert_eq!(parse_input("/stop a3f9c2", &skills), Input::Stop(Some("a3f9c2".into())));
         assert_eq!(parse_input("/resume", &skills), Input::Resume(None));
         assert_eq!(parse_input("/resume 2026 ", &skills), Input::Resume(Some("2026".into())));
+        assert_eq!(parse_input("/fork", &skills), Input::Fork(None));
+        assert_eq!(parse_input("/fork 2026 ", &skills), Input::Fork(Some("2026".into())));
         assert_eq!(parse_input("fix it", &skills), Input::Prompt("fix it".into()));
         assert!(matches!(parse_input("/nope", &skills), Input::Error(_)));
         assert_eq!(parse_input("/effort", &skills), Input::Effort(None));

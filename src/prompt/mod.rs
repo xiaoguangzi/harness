@@ -126,6 +126,13 @@ const GUIDANCE: &[(&str, &str)] = &[
          keeps its context, so prefer this to starting a new one on the same ground.",
     ),
     ("stop_agent", "stop a subagent whose work is no longer needed."),
+    (
+        "fork_session",
+        "fork a conversation into a new independent saved session without starting a turn in it. Call it \
+         only when the user asks to fork, branch or duplicate a conversation; omit `session_id` to fork \
+         this one (completed turns only) or pass a saved session's id or unique prefix. The user can \
+         continue the fork from /resume or the session list.",
+    ),
 ];
 
 /// Why and when to prefer `code` over separate tool calls; empty when the

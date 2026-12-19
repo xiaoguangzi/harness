@@ -51,6 +51,14 @@ impl Agent {
         let calls = calls.as_slice();
         // Left over from a round interrupted and not repaired: not this one's.
         self.finished.lock().unwrap().clear();
+        // `fork_session` copies the completed history before the running
+        // turn, so it cannot include this response's half-finished calls.
+        let fork = calls
+            .iter()
+            .any(|t| t["name"] == crate::tools::fork::NAME)
+            .then(|| self.fork_source())
+            .flatten()
+            .map(Arc::new);
         // A fork starts from the conversation as it is now.
         let forks = calls.iter().any(|t| t["name"] == "agent" && t["input"]["agent_type"] == crate::subagent::FORK);
         if forks {
@@ -87,6 +95,7 @@ impl Agent {
             .map(|(i, (call, check))| {
                 let id = call["id"].as_str().unwrap_or("").to_string();
                 let run = self.run_call(call, check, invalid, shown_tx.clone());
+                let run = crate::tools::fork::scope(fork.clone(), run);
                 let run = crate::tools::progress::scope(id, progress_tx.clone(), run);
                 async move { (i, run.await) }
             })
@@ -162,6 +171,20 @@ impl Agent {
         observer.on_hook(&format!("A hook stopped the turn{reason}"));
         results.push(json!({"type": "text", "text": format!("[Stopped by a hook{reason}]")}));
         (results, true)
+    }
+
+    /// What `fork_session` forks for this conversation: its saved session
+    /// and completed history (not the turn being answered).
+    fn fork_source(&self) -> Option<crate::tools::fork::Source> {
+        let autosave = self.autosave.as_ref()?;
+        let mut meta = autosave.meta();
+        meta.model = self.client.spec().to_string();
+        let end = self.turn_start.unwrap_or(self.messages.len()).min(self.messages.len());
+        Some(crate::tools::fork::Source {
+            store: autosave.store(),
+            meta,
+            messages: self.messages[..end].to_vec(),
+        })
     }
 
     /// Runs `call` unless its streamed input was not valid JSON, its

@@ -333,6 +333,7 @@ impl<'a> Repl<'a> {
             Input::Clear => self.clear().await,
             Input::Compact(focus) => self.compact(focus.as_deref()).await,
             Input::Resume(id) => self.resume(id).await,
+            Input::Fork(id) => self.fork(id),
             Input::Rewind => self.rewind().await,
             Input::ToolOutput => self.out.show_tool_output(self.boxed),
             Input::Plugins { update: false } => print::plugins(&self.out, &self.env.ext.plugins),
@@ -438,6 +439,46 @@ impl<'a> Repl<'a> {
         };
         if let Err(e) = resumed {
             self.out.error(format!("{e:#}"));
+        }
+    }
+
+    /// `/fork [id]`: copies this conversation, or the saved conversation
+    /// `id`, into a new saved session; the current conversation stays open.
+    fn fork(&mut self, id: Option<String>) {
+        let Some(rec) = self.recorder.as_ref() else {
+            self.out.error("no home directory to find saved sessions in");
+            return;
+        };
+        let store = rec.store().clone();
+        let cwd = rec.meta().cwd;
+        let (source, messages) = match id {
+            Some(id) => match store.load(&id) {
+                Ok((meta, messages)) => (meta, messages),
+                Err(e) => {
+                    self.out.error(format!("{e:#}"));
+                    return;
+                }
+            },
+            None => {
+                let mut meta = rec.meta();
+                meta.model = self.agent.model().to_string();
+                (meta, self.agent.conversation())
+            }
+        };
+        if messages.is_empty() {
+            self.out.error("Nothing to fork yet: the conversation has no completed turns");
+            return;
+        }
+        let fork = session::fork_meta(&source, cwd, messages.len());
+        match store.save(&fork, &messages) {
+            Ok(()) => {
+                let title = if fork.title.is_empty() { "(untitled)" } else { fork.title.as_str() };
+                print::done(&self.out, format!(
+                    "Forked into `{}` ({title}) — continue it with /resume {}",
+                    fork.id, fork.id
+                ));
+            }
+            Err(e) => self.out.error(format!("Could not save the forked session: {e:#}")),
         }
     }
 

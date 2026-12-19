@@ -47,6 +47,7 @@ func init() {
 		{Name: "/compact", Desc: "压缩当前会话", Send: true},
 		{Name: "/init", Desc: "生成 AGENTS.md", Send: true},
 		{Name: "/resume", Desc: "继续一个历史会话", Run: func(a *app) { a.openResumeList() }},
+		{Name: "/fork", Desc: "把当前会话复制成一个新会话", Run: (*app).forkSelectedTask},
 		{Name: "/rewind", Desc: "回退到检查点", Run: func(a *app) { a.openRewind() }},
 		{Name: "/tools", Desc: "查看可用工具", Run: func(a *app) { a.openToolsList() }},
 		{Name: "/skills", Desc: "使用技能", Run: func(a *app) { a.openSkillsList() }},

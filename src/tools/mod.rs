@@ -8,6 +8,7 @@
 pub mod bash;
 pub mod code;
 mod edit;
+pub mod fork;
 mod glob;
 mod grep;
 mod read;
