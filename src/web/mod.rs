@@ -653,7 +653,6 @@ async fn list_sessions(State(state): State<Shared>) -> ApiResult<Json<Value>> {
     let sessions: Vec<Value> = store
         .list(&cwd)
         .into_iter()
-        .take(50)
         .map(|m| json!({
             "id": m.id, "title": m.title, "model": m.model, "messages": m.messages,
             "created": m.created, "updated": m.updated, "cwd": m.cwd,
