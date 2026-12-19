@@ -956,6 +956,10 @@ func (a *app) taskHeader() {
 		ui.Show(func() bool { return !a.isWelcome() }, func() {
 			a.reviewButton()
 			ui.Show(func() bool { return a.selected.Get() != 0 }, func() {
+				ui.Button("").Label("Fork 新会话").Tooltip("把当前会话复制成一个新会话").Style(softChipStyle, s.Gap(5), s.Align(s.Center)).OnClick(a.forkSelectedTask).Children(func() {
+					ui.Icon(iconCopy).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+					ui.Text("Fork").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				})
 				ui.Button("").Label("对话操作").Tooltip("对话操作").
 					Style(quietButtonStyle, s.Width(30), s.Height(30), s.Padding(0), s.Radius(9), flexCenter).
 					Children(func() {

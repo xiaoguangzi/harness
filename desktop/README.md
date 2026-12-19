@@ -176,9 +176,10 @@ the effort is picked from the same meter chips the model menu uses. A JSON
 section edits the whole file; **保存并重启服务** applies MCP and sandbox changes,
 which only take effect on a restart.
 
-From a task's header menu you can **fork it into a new idle conversation**,
-**rewind to a checkpoint** or **delete** it; right-clicking a task or a
-history session in the sidebar offers **Fork 为新会话** too. With one project open or during multi-select, the sidebar shows two lists.
+From a task's header you can **Fork** it into a new idle conversation with
+the **Fork** button, or from its `⋯` menu **rewind to a checkpoint** or
+**delete** it; right-clicking a task or a history session in the sidebar
+offers **Fork 为新会话** too. With one project open or during multi-select, the sidebar shows two lists.
 **任务**
 holds the tasks still running or waiting, plus a finished one whose
 conversation was never saved at all — cancelled mid its first round, where
