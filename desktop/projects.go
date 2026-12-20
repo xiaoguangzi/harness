@@ -42,9 +42,10 @@ type projectState struct {
 // project is one open workspace. Each project runs its own harness server
 // and keeps its own window state, so switching never stops its tasks.
 type project struct {
-	id  int
-	key string // stable within this run; scopes notifications and watchers
-	be  *backend
+	id          int
+	key         string // stable within this run; scopes notifications and watchers
+	independent bool   // an isolated conversation workspace, not a user project
+	be          *backend
 
 	// Per-row bindings for the sidebar.
 	dirSig     *ui.Signal[string]

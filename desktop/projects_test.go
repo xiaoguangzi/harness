@@ -651,17 +651,42 @@ func TestProjectSidebarShowsAndSwitchesProjects(t *testing.T) {
 	}
 }
 
+func TestNewIndependentWorkspaceReusesOneDirectory(t *testing.T) {
+	a := testApp()
+	base := t.TempDir()
+	a.desktopPrefPath = filepath.Join(base, "preferences.json")
+
+	a.newIndependentWorkspace()
+	first := a.activeProject()
+	if first == nil {
+		t.Fatal("independent workspace did not become active")
+	}
+	firstDir := first.dirValue()
+	if firstDir != filepath.Join(base, "independent") {
+		t.Fatalf("independent workspace directory %q, want %q", firstDir, filepath.Join(base, "independent"))
+	}
+	if info, err := os.Stat(firstDir); err != nil || !info.IsDir() {
+		t.Fatalf("independent workspace directory missing or not a directory: %v", err)
+	}
+
+	a.newIndependentWorkspace()
+	second := a.activeProject()
+	if second != first || second.dirValue() != firstDir || len(a.allProjects()) != 1 {
+		t.Fatal("starting another independent session did not reuse the existing directory")
+	}
+}
+
 func TestProjectSidebarWelcomeWhenNoProjects(t *testing.T) {
 	a := testApp()
 	a.opts.Workspace = ""
 	a.phase.Set("empty")
 	a.workspace.Set("")
 	tt := ui.NewTester(a.view, 1100, 760)
-	if !tt.HasText("打开项目…") || !tt.HasText("没有打开的项目") {
+	if !tt.HasText("打开项目…") || !tt.HasText("独立会话") || !tt.HasText("没有打开的项目") {
 		t.Fatalf("empty project view texts %v", tt.Texts())
 	}
-	if tt.HasText("打开一个项目以开始") == false {
-		t.Fatalf("welcome missing open-project prompt; texts %v", tt.Texts())
+	if !tt.HasText("选择项目，或创建一个独立会话") {
+		t.Fatalf("welcome missing project-free session prompt; texts %v", tt.Texts())
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("signals read once, outside any binding, at %v", u)

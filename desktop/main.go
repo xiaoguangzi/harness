@@ -53,6 +53,37 @@ func secondInstanceDir(args []string, cwd string) string {
 	return f.dir
 }
 
+// independentWorkspaceDir is the persistent workspace for conversations
+// that should not use any of the user's existing project folders.
+func (a *app) independentWorkspaceDir() string {
+	base := os.TempDir()
+	if a.desktopPrefPath != "" {
+		base = filepath.Dir(a.desktopPrefPath)
+	}
+	return filepath.Join(base, "independent")
+}
+
+func (a *app) newIndependentWorkspace() {
+	dir := cleanProjectDir(a.independentWorkspaceDir())
+	for _, p := range a.allProjects() {
+		if p.independent || p.dirValue() == dir {
+			p.independent = true
+			a.sidebarOpen.Set(true)
+			a.switchProject(p)
+			return
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		a.toast("创建独立会话目录失败：" + err.Error())
+		return
+	}
+	p := a.newProject(dir)
+	p.independent = true
+	a.setProjects(append(a.allProjects(), p))
+	a.sidebarOpen.Set(true)
+	a.switchProject(p)
+}
+
 func (a *app) chooseWorkspace() {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{

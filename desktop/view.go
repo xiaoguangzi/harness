@@ -390,6 +390,12 @@ func (a *app) sidebarPane() {
 		})
 		ui.Row().Style(projectHeadStyle).Children(func() {
 			ui.Text("项目").Style(historyLabelStyle)
+			ui.Button("").Label("独立会话").Tooltip("在新建的独立目录中开始会话").
+				Style(sidebarLinkStyle, s.Gap(4), s.Align(s.Center)).
+				OnClick(a.newIndependentWorkspace).Children(func() {
+				ui.Icon(iconPencil).Style(s.Width(13), s.Height(13))
+				ui.Text("独立会话").Style(s.FontSize(12))
+			})
 			ui.Button("").Label("打开项目…").Tooltip("打开项目（"+shortcutLabel("O")+"）").
 				Style(sidebarLinkStyle, s.Gap(4), s.Align(s.Center)).
 				OnClick(a.chooseWorkspace).Children(func() {
@@ -542,6 +548,9 @@ func (a *app) projectRow(p *project) {
 			}))
 		})
 		ui.Text(func() string {
+			if p.independent {
+				return "独立会话"
+			}
 			dir := p.dirSig.Get()
 			if name := workspaceName(dir); name != "" {
 				return name
@@ -986,8 +995,11 @@ func (a *app) emptyState() {
 			ui.Text("今天想一起做什么？").Style(s.FontSize(32), s.FontWeight(s.Semibold),
 				s.TextAlign(s.Center), s.LetterSpacing(-0.4), s.MarginTop(22))
 			ui.Show(func() bool { return a.activeProjectKeySig.Get() == "" && a.workspace.Get() == "" }, func() {
-				ui.Text("打开一个项目以开始").Style(mutedStyle, s.FontSize(14), s.MarginTop(6))
-				ui.PrimaryButton("打开项目…").Style(s.MarginTop(12)).OnClick(a.chooseWorkspace)
+				ui.Text("选择项目，或创建一个独立会话").Style(mutedStyle, s.FontSize(14), s.MarginTop(6))
+				ui.Row().Style(s.Gap(8), s.MarginTop(12)).Children(func() {
+					ui.PrimaryButton("独立会话").OnClick(a.newIndependentWorkspace)
+					ui.Button("打开项目…").OnClick(a.chooseWorkspace)
+				})
 			}, func() {
 				ui.Text(func() string {
 					return "你的编程代理 · " + orDefault(workspaceName(a.workspace.Get()), "当前工作区")

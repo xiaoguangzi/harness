@@ -24,7 +24,10 @@ saved locally in `preferences.json` under the app's user data directory
 `settings.json`, and applies immediately.
 
 Use **文件 → 打开项目…** (⌘O) or **+ 打开项目…** in the sidebar to add one
-or more folders. Each project has its own server, conversation, drafts and
+or more folders. Choose **独立会话** to start a conversation in a dedicated,
+persistent directory under the app's user data folder, without using an existing
+project folder. Each project has its
+own server, conversation, drafts and
 composer choices. After pressing Enter, you can immediately switch to another
 project and send there, even while the first project still shows **发送中**.
 The conversations run concurrently. Each project keeps its own replies and
