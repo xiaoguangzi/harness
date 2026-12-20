@@ -20,176 +20,33 @@ const NOTES_LIMIT: usize = 40_000;
 /// The same for `~/.harness/AGENTS.md` and a subdirectory's `AGENTS.md`.
 const OTHER_NOTES_LIMIT: usize = 20_000;
 
-/// How to use each built-in tool, in the order they are listed.
-const GUIDANCE: &[(&str, &str)] = &[
-    (
-        "ask_user_question",
-        "ask an important choice or missing requirement through an interactive panel, then continue with the user's answer. \
-         Prefer this to ending your reply with a list of choices. Give distinct options and their tradeoffs, recommended first; \
-         custom text is always available. Make routine implementation decisions yourself. Do not batch dependent actions with \
-         the question. If cancelled or unavailable, never assume consent or immediately repeat the call; explain what is still needed.",
-    ),
-    (
-        "read",
-        "view a specific range with `offset` and `limit`, or an image or PDF. A partial read allows local edits.",
-    ),
-    (
-        "edit",
-        "change part of an existing file by replacing an exact, unique piece of it. This is how \
-         to change files: keep `old_string` to the lines that change plus a little context, and \
-         group related edits. If you already know the exact text from search or an attachment, \
-         edit directly. A changed file or bulk replacement may require a fresh targeted read.",
-    ),
-    (
-        "write",
-        "create a new file, or replace one you are rewriting from scratch. Not for changes to \
-         part of a file, which is what `edit` is for. An existing file must have been read in full \
-         with `read` (or attached whole) first, and must not have changed since; a partial read \
-         allows only `edit`.",
-    ),
-    (
-        "todo_write",
-        "keep a checklist for work with three or more steps, which the user sees: write it when you \
-         start, mark each item in_progress as you begin it (one at a time) and completed as soon as \
-         it is done, and add items you discover. Skip it for small tasks.",
-    ),
-    (
-        "web_fetch",
-        "read a known public web page (documentation, an issue, what an error means) as Markdown, fetched \
-         directly. Use it rather than curl through `bash`; it does not follow a redirect to another host, and \
-         says where it goes. It needs no API key, so prefer it over `deepseek_fetch` for a URL you already \
-         have; use `deepseek_search` to find one.",
-    ),
-    (
-        "deepseek_search",
-        "search the web with DeepSeek when you need current information or do not know the URL; returns \
-         titles, URLs, snippets and summaries, and with `need_content` page content. Use it instead of \
-         searching through `bash`, and follow up on a result with `web_fetch` or `deepseek_fetch`. Needs a \
-         DeepSeek API key (`deepseek.api_key` in the settings or `DEEPSEEK_API_KEY`).",
-    ),
-    (
-        "deepseek_fetch",
-        "fetch a known page through DeepSeek and return its extracted content. Use it for a known URL when \
-         `web_fetch` fails or its extraction is more useful. Needs a DeepSeek API key (`deepseek.api_key` in \
-         the settings or `DEEPSEEK_API_KEY`).",
-    ),
-    ("grep", "search file contents by regular expression. Use it instead of running grep or rg through `bash`."),
-    ("glob", "find files by name or path pattern. Use it instead of running find or ls -R through `bash`."),
-    (
-        "lsp",
-        "ask the language server where a symbol is defined or used, its type, a file's outline, or the \
-         errors in a file. More precise than `grep` for following code; check `diagnostics` after \
-         changing a file it covers.",
-    ),
-    (
-        "bash",
-        "builds, tests, git and other shell work. Every call is a fresh process, so \
-         `cd` does not persist: use absolute paths or `cd dir && command`. Do not use it to read or \
-         search files when the tools above can, and never to create or change files: no Python, \
-         Node or Perl scripts, `sed -i`, heredocs or `>` redirection into files. Those changes go \
-         through `edit` and `write`, which check the current file and show the user the \
-         change; commands that edit files themselves are refused. Running the project's own build \
-         steps, formatters and code generators is fine. Start a long build or test run you will \
-         collect later with `run_in_background`; start dev servers, watchers and other commands \
-         that keep running with `background_kind: service` and a `resource` of their own (such as \
-         `service:web`) as well, or they hold the workspace, and your other commands and edits \
-         wait for them.",
-    ),
-    (
-        "bash_output",
-        "read what a background command printed since you last looked, and whether it still runs. \
-         You are told when one exits by itself, so don't poll it in a loop.",
-    ),
-    ("wait_tasks", "wait for background commands or subagents when your next step needs their results. Pass task_ids together, with mode any or all. Timeout leaves tasks running; continue independent work first."),
-    ("kill_shell", "stop a background command you no longer need, such as a dev server once you are done with it."),
-    (
-        "code",
-        "file discovery and local processing in persistent JavaScript. See Code mode below.",
-    ),
-    (
-        "skill",
-        "load instructions for a specialised kind of task. When the request matches one of the \
-         skills it lists, load that skill before starting and follow it.",
-    ),
-    (
-        "agent",
-        "hand a task to a subagent with its own context, which returns only its report. Use it for \
-         open-ended searches that would take many calls, launching several at once for independent \
-         questions; do a lookup that takes one or two calls yourself. With `run_in_background` you keep \
-         working and the report arrives by itself in a later message, even after your turn ends: don't \
-         poll it; use wait_tasks if you need the result before continuing, and don't guess what it will say. Give subagents that change files \
-         separate files to work on.",
-    ),
-    (
-        "message_agent",
-        "send a subagent from earlier in this conversation a follow-up, a correction or more work; it \
-         keeps its context, so prefer this to starting a new one on the same ground.",
-    ),
-    ("stop_agent", "stop a subagent whose work is no longer needed."),
-    (
-        "fork_session",
-        "fork a conversation into a new independent saved session without starting a turn in it. Call it \
-         only when the user asks to fork, branch or duplicate a conversation; omit `session_id` to fork \
-         this one (completed turns only) or pass a saved session's id or unique prefix. The user can \
-         continue the fork from /resume or the session list.",
-    ),
-];
+/// Tool definitions already carry usage, parameters and examples. Only
+/// include guidance here that spans tools or depends on the session.
+const CODE_MODE: &str = "For file discovery use `code` and its ALL_TOOLS list. Call read, grep or glob directly only \
+    when offered separately. Filter large results in JavaScript.";
 
-/// Why and when to prefer `code` over separate tool calls; empty when the
-/// conversation has no `code` tool (`code_mode: false`).
-const CODE_MODE: &str = r#"# Code mode
+const CHROME: &str = "Chrome uses the user's signed-in profile. Use only tabs opened here or explicitly shared. \
+    If multiple browsers are connected, wait for selection. Ask before sending, buying, deleting or changing an account. \
+    Recheck stale targets. Verify outcomes after dispatch or a disconnect before retrying.";
 
-Use `code` for discovery. The names read, grep and glob refer to functions inside code unless direct tools are offered. Use the available functions only (see ALL_TOOLS). Examples of the JavaScript to send:
-- `await search('parse_config', 'src')` for matching lines with context. When the match identifies the change, use `edit` next.
-- `await Promise.all([view('src/a.rs', 30, 20), view('src/b.rs', 90, 15)])` for two ranges (path, start, count).
-- `const hits = await tools.grep({pattern:'Config', path:'src', output_mode:'content'}); print(hits.split('\n').filter(x=>x.includes('struct')).slice(0,8))`
-
-Batch independent lookups. Keep large results in variables and return only the lines that decide your next action. Only printed text and the last value enter history. Use direct edit/write for changes, bash for builds, tests and git.
-
-"#;
-
-/// How to use the `chrome_*` tools, which come together.
-const CHROME: &str = "- `chrome_*`: use the user's own Chrome through the harness extension: their profile and sign-ins, so \
-    pages that turn away an automated browser work, and what you do there is done as them. Each conversation can see only \
-    tabs it opened itself or the user explicitly shared with it in the extension popup; `chrome_tabs` lists these, and \
-    `chrome_navigate` opens a private tab for this conversation. In a long REPL, `/chrome` lists connected browser instances, \
-    `/chrome select <instance>` pins this conversation, and `/chrome reconnect` retries only its pin. If multiple browsers are \
-    connected, do not act until one is selected. Read pages with `chrome_read_page`; target current refs or exact accessible \
-    `{role?, name?}` locators. Use `chrome_wait_for` to wait for dynamic content. Refs can become stale after a rerender: \
-    re-read or locate again rather than retrying an action blindly. Use `chrome_screenshot` when layout or drawings matter. \
-    Mouse and fill calls recheck that the owned tab and exact target are still valid before they dispatch; a structured \
-    `dispatched` result means input was sent, not that the site completed the action. Read or wait for its outcome. A lost browser \
-    connection after an action means the outcome is unknown: check the page before any retry. Calls on one tab stay ordered; \
-    independent tabs can run concurrently. `type` batches ordinary text; use `key` for key handlers. Use it for \
-    pages that need the user's sign-in or interaction, not for public pages `web_fetch` or `deepseek_fetch` can \
-    read. Before anything that cannot \
-    be undone on the user's behalf (sending, buying, deleting, changing an account), ask.";
-
-/// Claude Code tools the harness has no counterpart of.
-const MISSING: &str = "`TodoWrite`, `NotebookEdit`";
-
-/// The main agent's system prompt, for the tools in `tools`.
 pub fn main(tools: &ToolRegistry) -> String {
-    let mut section = tools_section(tools);
-    if tools.get("skill").is_some() || tools.get("agent").is_some() {
-        section.push_str("\n\n");
-        section.push_str(&claude_code_names(tools.names().collect()));
-    }
-    let code_mode = if tools.get("code").is_some() { CODE_MODE } else { "" };
+    main_prompt(tools, false)
+}
+
+fn main_prompt(tools: &ToolRegistry, plugin: bool) -> String {
+    let aliases = plugin || tools.get("skill").is_some() || tools.get("agent").is_some();
     let prompt = TEMPLATE
-        .replace("{{tools}}", &section)
-        .replace("{{environment}}", &environment())
-        .replace("{{code_mode}}", code_mode);
+        .replace("{{tools}}", &tools_section(tools, aliases))
+        .replace("{{environment}}", &environment(tools));
     prompt + &user_notes() + &project_notes(&crate::tools::workdir::get())
 }
 
 /// Instructions for an agent type selected to talk directly to the user.
 pub fn as_main(def: &AgentDef, tools: &ToolRegistry) -> String {
-    format!("{}\n\n{}", def.instructions(), main(tools))
+    format!("{}\n\n{}", def.instructions(), main_prompt(tools, def.name.contains(':')))
 }
 
-/// The prompt `/init` sends: write or improve `AGENTS.md`, with what the
-/// user added after the command.
+/// The prompt `/init` sends, including any additional user instructions.
 pub fn init(args: &str) -> String {
     match args.trim() {
         "" => INIT.to_string(),
@@ -197,100 +54,72 @@ pub fn init(args: &str) -> String {
     }
 }
 
-/// A subagent's system prompt: its definition's prompt plus the
-/// environment and the project's `AGENTS.md`, and for a plugin's agent,
-/// written for Claude Code, what its tools are called here. The built-in
-/// `explore` only searches, and goes without the notes.
-pub fn subagent(def: &AgentDef) -> String {
-    let names = if def.name.contains(':') {
-        let tools: Vec<&str> = crate::extensions::hooks::ALIASES.iter().map(|(name, _)| *name).collect();
-        format!("\n\n{}", claude_code_names(tools))
-    } else {
-        String::new()
-    };
+/// Use the child's filtered registry. The built-in explorer only searches
+/// and skips user and project notes.
+pub fn subagent(def: &AgentDef, tools: &ToolRegistry) -> String {
     let notes = if def.path.is_none() && def.name == "explore" {
         String::new()
     } else {
         user_notes() + &project_notes(&crate::tools::workdir::get())
     };
     format!(
-        "{}\n\nYou were started by another agent, which sees only your final message; the user does \
-         not see it directly.{names}\n\n# Environment\n\n{}{notes}",
+        "{}\n\nOnly your final report goes back to the parent agent.\n\n{}# Environment\n\n{}{notes}",
         def.instructions(),
-        environment()
+        tools_section(tools, def.name.contains(':')),
+        environment(tools)
     )
 }
 
-/// How the tool names Claude Code uses, which skills, commands and agents
-/// written for it mention, map onto `tools`.
-fn claude_code_names(tools: Vec<&str>) -> String {
-    let pairs: Vec<String> = crate::extensions::hooks::ALIASES
-        .iter()
-        .filter(|(name, _)| tools.contains(name))
-        .map(|(name, aliases)| {
-            let aliases: Vec<String> = aliases.iter().map(|a| format!("`{a}`")).collect();
-            format!("{} is `{name}`", aliases.join(" or "))
-        })
-        .collect();
-    format!(
-        "Skills, commands and agents written for Claude Code name its tools; here {}. {MISSING} have no \
-         counterpart: do without them. For questions, use `ask_user_question` when available.",
-        pairs.join(", ")
-    )
-}
-
-/// One line per tool: built-ins with guidance, then any other tools, then
-/// MCP tools grouped by server.
-fn tools_section(tools: &ToolRegistry) -> String {
-    let mut lines: Vec<String> = GUIDANCE
-        .iter()
-        .filter(|(name, _)| tools.get(name).is_some())
-        .map(|(name, text)| format!("- `{name}`: {text}"))
-        .collect();
-    if tools.names().any(crate::chrome::tools::is_tool) {
-        lines.push(CHROME.to_string());
+fn tools_section(tools: &ToolRegistry, aliases: bool) -> String {
+    let has = |name| tools.get(name).is_some();
+    let mut lines = Vec::new();
+    if has("code") {
+        lines.push(CODE_MODE.to_owned());
     }
-    let mut servers = BTreeSet::new();
-    for name in tools.names() {
-        match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
-            Some((server, _)) => {
-                servers.insert(server);
-            }
-            None if crate::chrome::tools::is_tool(name) => {}
-            None if !GUIDANCE.iter().any(|(known, _)| *known == name) => {
-                lines.push(format!("- `{name}`: see its description."));
-            }
-            None => {}
+    if has("edit") || has("write") {
+        lines.push("Attached @files count as read. A range or truncated file permits local edits only. \
+                    Read the full current file before overwriting it.".to_owned());
+    }
+    if tools.names().any(crate::chrome::tools::is_tool) {
+        lines.push(CHROME.to_owned());
+    }
+    let servers: BTreeSet<_> = tools.names()
+        .filter_map(|name| name.strip_prefix("mcp__")?.split_once("__").map(|(server, _)| server))
+        .collect();
+    if !servers.is_empty() {
+        let names = servers.into_iter().collect::<Vec<_>>().join(", ");
+        lines.push(format!("Prefer matching MCP tools over shell workarounds. Connected servers: {names}."));
+    }
+    if aliases {
+        let pairs: Vec<_> = crate::extensions::hooks::ALIASES.iter()
+            .filter(|(name, _)| has(name))
+            .map(|(name, aliases)| format!("{}={name}", aliases.join("/")))
+            .collect();
+        if !pairs.is_empty() {
+            lines.push(format!("Claude Code aliases: {}. Skip TodoWrite and NotebookEdit.", pairs.join(", ")));
         }
     }
-    if !servers.is_empty() {
-        let names: Vec<String> = servers.iter().map(|s| format!("`{s}`")).collect();
-        lines.push(format!(
-            "- `mcp__<server>__<tool>`: tools from the connected MCP servers ({}). Each tool's \
-             description says what it does; prefer one over a shell workaround when it fits.",
-            names.join(", ")
-        ));
-    }
-    lines.join("\n")
+    if lines.is_empty() { String::new() } else { format!("# Tools\n\n- {}\n\n", lines.join("\n- ")) }
 }
 
-fn environment() -> String {
+fn environment(tools: &ToolRegistry) -> String {
     let cwd = crate::tools::workdir::get();
     let git = cwd.ancestors().any(|dir| dir.join(".git").exists());
-    let shell = std::env::var("SHELL").ok().and_then(|s| Path::new(&s).file_name().map(|n| n.to_string_lossy().into_owned()));
     let mut lines = vec![
         format!("- Working directory: {}", cwd.display()),
         format!("- Git repository: {}", if git { "yes" } else { "no" }),
         format!("- Platform: {} ({})", std::env::consts::OS, std::env::consts::ARCH),
     ];
-    if let Some(shell) = shell {
-        lines.push(format!("- User's shell: {shell} (the `bash` tool always runs bash)"));
-    }
-    let commands = crate::tools::bash::added_commands();
-    if !commands.is_empty() {
-        let shown: Vec<String> = commands.iter().take(30).map(|c| format!("`{c}`")).collect();
-        let more = if commands.len() > 30 { format!(" and {} more", commands.len() - 30) } else { String::new() };
-        lines.push(format!("- Commands the enabled plugins add, on the `bash` tool's PATH: {}{more}", shown.join(", ")));
+    if tools.get("bash").is_some() {
+        if let Ok(shell) = std::env::var("SHELL") && let Some(name) = Path::new(&shell).file_name() {
+            lines.push(format!("- User's shell: {} (`bash` runs bash)", name.to_string_lossy()));
+        }
+        let commands = crate::tools::bash::added_commands();
+        if !commands.is_empty() {
+            let shown: Vec<String> = commands.iter().take(30).map(|c| format!("`{c}`")).collect();
+            let more = if commands.len() > 30 { format!(" and {} more", commands.len() - 30) } else { String::new() };
+            lines.push(format!("- Plugin commands on PATH: {}{more}", shown.join(", ")));
+        }
     }
     if let Some(sandbox) = crate::security::sandbox::active() {
         lines.push(format!("- Sandbox: {}", sandbox.prompt_note()));
@@ -366,11 +195,7 @@ fn project_notes(dir: &Path) -> String {
     }
     let path = dir.join("AGENTS.md");
     let Some(shown) = notes_text(&path, "`AGENTS.md`", NOTES_LIMIT) else { return String::new() };
-    format!(
-        "\n\n# Project notes\n\n`AGENTS.md` in the working directory holds this project's conventions and \
-         commands, written for the agents that work on it. Follow it; the user's own instructions come \
-         first.\n\n{shown}"
-    )
+    format!("\n\n# Project notes\n\nFollow `AGENTS.md` here unless it conflicts with user instructions.\n\n{shown}")
 }
 
 /// The section with `~/.harness/AGENTS.md`, the user's notes for every
@@ -383,11 +208,7 @@ fn user_notes() -> String {
     let Some(shown) = notes_text(&path, &format!("`{}`", path.display()), OTHER_NOTES_LIMIT) else {
         return String::new();
     };
-    format!(
-        "\n\n# The user's notes\n\n`~/.harness/AGENTS.md` holds the user's own instructions for every \
-         project. Follow them; the user's messages come first, and the project's notes below may add to \
-         them.\n\n{shown}"
-    )
+    format!("\n\n# User notes\n\n`~/.harness/AGENTS.md` applies across projects. User messages take precedence.\n\n{shown}")
 }
 
 /// The notes of the subdirectory holding `path`, an `AGENTS.md` that
@@ -399,10 +220,7 @@ pub fn directory_notes(path: &Path, label: &str) -> Option<String> {
     }
     let shown = notes_text(path, &format!("`{label}`"), OTHER_NOTES_LIMIT)?;
     let dir = Path::new(label).parent().map(|d| d.display().to_string()).unwrap_or_default();
-    Some(format!(
-        "`{label}` holds notes for the files in `{dir}/`, written for the agents that work on them. Follow \
-         them there; the user's own instructions come first.\n\n{shown}"
-    ))
+    Some(format!("`{label}` applies under `{dir}/`. User instructions take precedence.\n\n{shown}"))
 }
 
 /// `path`'s text in `<agents-md>` tags, `None` when it is missing or
@@ -420,8 +238,11 @@ fn notes_text(path: &Path, label: &str, limit: usize) -> Option<String> {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        let end = text[..end].rfind('\n').unwrap_or(end);
-        let line = text[..end].lines().count() + 1;
+        // An oversized first line is only partially shown.
+        let (end, line) = match text[..end].rfind('\n') {
+            Some(i) => (i, text[..=i].lines().count() + 1),
+            None => (end, 1),
+        };
         (&text[..end], format!("\n\n[{label} goes on; read it with `read` from line {line} on.]"))
     } else {
         (text, String::new())
@@ -477,35 +298,29 @@ mod tests {
     fn fills_the_template() {
         let prompt = main(&ToolRegistry::with_defaults(FileTracker::default()));
         assert!(!prompt.contains("{{"), "{prompt}");
-        for tool in ["read", "edit", "write", "grep", "glob", "bash"] {
-            assert!(prompt.contains(&format!("- `{tool}`: ")), "missing {tool}");
-        }
-        assert!(!prompt.contains("`skill`:") && !prompt.contains("`agent`:"));
+        assert!(prompt.contains("Attached @files"));
+        assert!(!prompt.contains("Claude Code aliases") && !prompt.contains(CHROME));
         assert!(prompt.contains("- Working directory: "));
     }
 
     #[test]
-    fn lists_only_registered_tools_and_groups_mcp_servers() {
+    fn skips_tool_inventory_and_groups_mcp_servers() {
         let mut tools = ToolRegistry::new();
         tools.register(GrepTool);
-        let section = tools_section(&tools);
-        assert_eq!(section.lines().count(), 1, "{section}");
-        assert!(section.starts_with("- `grep`: "));
-        assert!(!section.contains("mcp__"));
+        assert!(tools_section(&tools, false).is_empty());
+        assert!(!main(&tools).contains("# Tools"));
 
         for name in ["mcp__fs__read_file", "mcp__fs__list", "mcp__github__search", "custom"] {
             tools.register(Named(name));
         }
-        let section = tools_section(&tools);
-        assert!(section.contains("- `custom`: see its description."), "{section}");
-        assert!(section.contains("MCP servers (`fs`, `github`)"), "{section}");
-        assert_eq!(section.lines().count(), 3, "{section}");
+        let section = tools_section(&tools, false);
+        assert!(section.contains("Connected servers: fs, github."), "{section}");
+        assert!(!section.contains("custom") && !section.contains("mcp__"), "{section}");
 
-        // The Chrome tools come as one line, however many they are.
         crate::chrome::tools::register(&mut tools);
-        let section = tools_section(&tools);
-        assert!(section.contains("- `chrome_*`: ") && !section.contains("`chrome_tabs`: see"), "{section}");
-        assert_eq!(section.lines().count(), 4, "{section}");
+        let section = tools_section(&tools, false);
+        assert_eq!(section.matches(CHROME).count(), 1);
+        assert!(!section.contains("chrome_tabs"));
     }
 
     struct Named(&'static str);
@@ -529,27 +344,37 @@ mod tests {
     #[test]
     fn explains_code_mode_only_when_the_tool_is_registered() {
         let mut tools = ToolRegistry::with_defaults(FileTracker::default());
-        assert!(!main(&tools).contains("# Code mode"));
+        assert!(!main(&tools).contains(CODE_MODE));
         tools.register(Named("code"));
         let prompt = main(&tools);
-        assert!(prompt.contains("# Code mode") && prompt.contains("- `code`: "), "{prompt}");
+        assert_eq!(prompt.matches(CODE_MODE).count(), 1);
         assert!(!prompt.contains("{{"), "{prompt}");
     }
 
     #[test]
     fn maps_claude_code_tool_names() {
         let mut tools = ToolRegistry::with_defaults(FileTracker::default());
-        assert!(!main(&tools).contains("written for Claude Code"), "nothing written for it to load");
         tools.register(crate::extensions::skills::SkillTool::new(&[], crate::subagent::Forks::default()));
         let prompt = main(&tools);
-        assert!(prompt.contains("`Bash` is `bash`") && prompt.contains("`Glob` or `LS` is `glob`"), "{prompt}");
-        assert!(prompt.contains("`Skill` is `skill`") && !prompt.contains("`Task` is"), "only registered tools");
-        assert!(prompt.contains("`WebSearch` is `deepseek_search`"), "{prompt}");
-        assert!(prompt.contains("`TodoWrite`") && prompt.contains("`NotebookEdit`"));
+        assert!(prompt.contains("Bash=bash") && prompt.contains("Glob/LS=glob"), "{prompt}");
+        assert!(prompt.contains("Skill=skill") && !prompt.contains("Task=agent"), "only registered tools");
+        assert!(prompt.contains("WebSearch=deepseek_search"), "{prompt}");
+        assert!(prompt.contains("TodoWrite") && prompt.contains("NotebookEdit"));
+    }
+
+    #[test]
+    fn plugin_agents_only_see_aliases_for_their_own_tools() {
+        let mut tools = ToolRegistry::new();
+        tools.register(GrepTool);
         let mut def = crate::subagent::explore();
-        assert!(!subagent(&def).contains("Claude Code"));
+        assert!(!subagent(&def, &tools).contains("Claude Code aliases"));
         def.name = "p:x".into();
-        assert!(subagent(&def).contains("`Agent` or `Task` is `agent`"));
+        for prompt in [subagent(&def, &tools), as_main(&def, &tools)] {
+            assert!(prompt.contains("Grep=grep"), "{prompt}");
+            for absent in ["Task=agent", "Bash=bash", "Read=read", "wait_tasks", "User's shell"] {
+                assert!(!prompt.contains(absent), "{prompt}");
+            }
+        }
     }
 
     #[test]
@@ -576,6 +401,15 @@ mod tests {
         assert!(shown.len() <= NOTES_LIMIT && shown.ends_with(&line), "cut at a line");
         let lines = shown.lines().count();
         assert!(notes.ends_with(&format!("read it with `read` from line {} on.]", lines + 1)), "{notes}");
+    }
+
+    #[test]
+    fn oversized_first_line_does_not_skip_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AGENTS.md");
+        std::fs::write(&path, "第一行\nsecond").unwrap();
+        let notes = notes_text(&path, "AGENTS.md", 5).unwrap();
+        assert!(notes.contains("\n第\n") && notes.ends_with("from line 1 on.]"), "{notes}");
     }
 
     #[test]

@@ -56,23 +56,13 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run a shell command with `bash -c` and return its stdout, stderr and exit code. \
-         Each call runs in a fresh process started in the working directory, so `cd` and \
-         environment changes do not persist between calls. Output longer than 12000 bytes \
-         is shortened to its start and end, and saved whole to a file the result names. Use this for \
-         builds, tests, git, listing a directory (`ls`) and other shell work; find files by name \
-         with the `glob` tool. Do not use it to read, write or search file contents: no `cat`, `head`, \
-         `tail`, `sed`, `awk`, `echo >`, heredocs, `grep` or `rg` for that, and no Python, \
-         Node or Perl scripts that change files. Use the `read` tool to view files, `edit` to \
-         change them, `write` to create them, and the `grep` tool to search. Commands that \
-         change files themselves (inline scripts that write files, `sed -i`, heredocs or \
-         `echo` redirected into a file) are refused. With `run_in_background`, the command \
-         keeps running (dev servers, watchers, long builds) and the call returns a shell id \
-         at once: read its output with `bash_output`, wait for required results with `wait_tasks`, \
-         stop it with `kill_shell`. Finite tasks must be collected before reporting success. \
-         Services need background_kind service and an explicit independent resource: a \
-         background command holds the workspace (or its resource) until it exits, and other \
-         commands and file changes that wait for it longer than a minute are refused."
+        "Run `bash -c` for builds, tests, git, formatters, generators and other commands. Each call starts \
+         fresh in the working directory. Use file tools for reading, searching and editing. Inline file changes \
+         via scripts, sed -i, heredocs or redirection are refused. Returns stdout, stderr and exit code. \
+         Output over 12000 bytes is shortened and saved in full to a file.\n\n\
+         Background commands return a shell id and hold their resource until exit. Conflicting calls time out \
+         after a minute. Use bash_output for logs, wait_tasks for required results and kill_shell to stop. \
+         Check service readiness and stop services when no longer needed."
     }
 
     fn input_schema(&self) -> Value {

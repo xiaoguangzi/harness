@@ -1666,11 +1666,13 @@ pub(crate) mod tests {
         }).await;
         let mut tools = ToolRegistry::with_defaults(Default::default());
         tools.register(crate::tools::code::CodeTool::new(&tools));
-        let mut a = Agent::new(client, tools, "sys");
+        let system = crate::prompt::main(&tools);
+        let mut a = Agent::new(client, tools, system.clone());
         a.run_turn(vec![text("look")], &mut Notices::default()).await.unwrap();
         a.run_turn(vec![text("again")], &mut Notices::default()).await.unwrap();
         for direct in [false, true, false] {
             let request = requests.recv().await.unwrap();
+            assert_eq!(compact::tests::system(&request), system, "fallback keeps the cached prefix");
             for name in ["read", "grep", "glob"] {
                 assert_eq!(request["tools"].as_array().unwrap().iter().any(|t| t["name"] == name), direct);
             }

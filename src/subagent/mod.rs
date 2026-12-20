@@ -189,24 +189,10 @@ pub fn explore() -> AgentDef {
     AgentDef {
         profile: Profile::default(),
         name: "explore".into(),
-        description: "Codebase search agent with only the `grep` and `glob` tools. Use it for open-ended \
-                      questions that need many searches (where is X implemented, which files use Y, how \
-                      is Z wired up) when you only need the conclusion, not the search output. It cannot \
-                      modify anything."
-            .into(),
-        prompt: "You are an exploration agent: a code search specialist working for another agent. You \
-                 get one question about the codebase; answer it by searching.\n\n\
-                 Your tools are `grep` and `glob`:\n\
-                 - Find candidate files with `glob` when you know their names or paths (`**/*_test.go`), \
-                 and with `grep`'s default `files_with_matches` mode when you know what they contain, \
-                 narrowing with its `glob` and `path`.\n\
-                 - Then look at the code with `output_mode: \"content\"` and `context` lines around a \
-                 match (for example the definition of a function), rather than broad patterns that \
-                 return everything.\n\
-                 - Run independent searches in parallel, and stop once you can answer.\n\n\
-                 Your final message is the only thing the caller sees. Make it a concise report: the \
-                 answer first, then the key locations as `path:line` with a phrase on each, then anything \
-                 you could not determine. Quote code only when a few lines are essential."
+        description: "Answer codebase questions that need many searches using only `grep` and `glob`.".into(),
+        prompt: "Search with `glob` for paths and `grep` for content. Narrow results by path and inspect matches \
+                 with context. Run independent searches together. Report the answer, key `path:line` references \
+                 and any uncertainties. Quote only essential lines."
             .into(),
         permission: Permission::ReadOnly,
         tools: Some(vec!["grep".into(), "glob".into()]),
@@ -224,18 +210,10 @@ pub fn general_purpose() -> AgentDef {
     AgentDef {
         profile: Profile::default(),
         name: "general-purpose".into(),
-        description: "General-purpose agent for multi-step work: researching a question that needs \
-                      reading files and running commands, or making a well-scoped change and testing \
-                      it. It has the same tools as you. When several change files at once, give each \
-                      its own files."
-            .into(),
-        prompt: "You are a subagent: another agent delegated a task to you. Complete it with your tools. \
-                 Read the code you change, keep unrelated work intact, and check your changes with \
-                 relevant tests or builds. Other agents may be working in the same directory: change \
-                 only the files your task is about, and never revert changes you did not make. Do not \
-                 commit, push or publish anything unless the task says to.\n\n\
-                 Your final message is the only thing the caller sees. Make it a concise report: what \
-                 you found or did, the files you changed, how you verified it, and anything left open."
+        description: "Research with file reads and commands, or implement and verify a scoped change.".into(),
+        prompt: "Inspect the relevant code, change only assigned files and preserve others' work. \
+                 Verify changes with relevant tests or builds. Only commit, push or publish if explicitly asked. \
+                 Report findings, changed files, checks and remaining issues."
             .into(),
         permission: Permission::Write,
         tools: None,
@@ -513,20 +491,12 @@ pub struct AgentTool {
 impl AgentTool {
     pub fn new(defs: Arc<Vec<AgentDef>>, base: ToolRegistry, client: Client, reporter: Reporter) -> Self {
         let mut description = String::from(
-            "Delegate a task to a subagent that works in its own separate context and returns only its \
-             final report. Use it to keep long searches and file reading out of this conversation. \
-             The subagent cannot see this conversation, so `prompt` must be self-contained: state the \
-             goal, what you already know, and what the report should contain. For independent \
-             questions, launch several subagents in parallel in one response.\n\n\
-             By default the call waits for the report. With `run_in_background: true` it returns at \
-             once and you keep working; the report arrives by itself in a later message when the \
-             subagent is done, even after your turn has ended. Use wait_tasks if you need the result before continuing; do not poll, and never \
-             guess what it will find. Every subagent gets an `agent_id`: `message_agent` continues \
-             it with its context intact, `stop_agent` stops it. The report comes to you, not the \
-             user; relay what matters. `effort` (low to max) sets how hard it thinks: lower for \
-             simple searches, higher for hard problems. With `isolation: \"worktree\"` (an agent definition's \
-             default too) a subagent that changes files works in a git worktree of its own, from the \
-             configured base commit; its report says where its changes are, for you to review and merge.\n\nAvailable agents:",
+            "Delegate substantial independent work. Handle simple lookups yourself. Each agent gets a fresh context \
+             unless forked. Specify the goal, relevant facts and expected report. Run independent tasks together, \
+             assigning disjoint files to concurrent editors. Review and merge worktree changes yourself.\n\n\
+             Only you receive the report. Relay relevant findings to the user. Background reports arrive automatically, \
+             even after your turn. Use `wait_tasks` when you need results, never poll. Use the agent_id with \
+             `message_agent` for follow-ups or `stop_agent` to cancel.\n\nAvailable agents:",
         );
         let mut tool = Self { defs, base, client, reporter, description: String::new() };
         for d in tool.defs.iter() {
@@ -535,10 +505,8 @@ impl AgentTool {
             description.push_str(&format!("\n- {} ({access}): {text}", d.name));
         }
         description.push_str(&format!(
-            "\n- {FORK} (can modify files): a copy of you that starts with this whole conversation, your \
-             tools and your model, for a side task that needs what you already know; it reuses the \
-             prompt cache, so it starts cheaply. Its `prompt` only needs to say what to do now. It \
-             cannot start subagents."
+            "\n- {FORK} (can modify files): shares your conversation prefix and model. Give just the new task. \
+             It cannot start subagents."
         ));
         tool.description = description;
         tool
@@ -754,7 +722,9 @@ impl AgentTool {
             client.set_effort(def.effort);
         }
         // Its environment says where it works.
-        let system = crate::tools::workdir::sync(worktree.as_ref().map(|w| w.workdir.clone()), || crate::prompt::subagent(def));
+        let system = crate::tools::workdir::sync(worktree.as_ref().map(|w| w.workdir.clone()), || {
+            crate::prompt::subagent(def, &tools)
+        });
         let mut agent = Agent::new(client, tools, system);
         agent.set_profile(def);
         self.start(&subagents, agent, &def.name, description, prompt, background, worktree).await

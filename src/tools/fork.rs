@@ -60,13 +60,9 @@ impl Tool for ForkSessionTool {
     fn name(&self) -> &str { NAME }
 
     fn description(&self) -> &str {
-        "Fork a conversation into a new independent saved session without starting a turn in it, so it \
-         can be continued separately later. Call it only when the user asks to fork, branch or duplicate \
-         a conversation. Omit session_id to fork this conversation: its completed turns before this \
-         one are copied, not the turn being answered now. Pass a saved session's id or unique prefix to \
-         fork that saved conversation instead (it keeps the source's working directory). The copy keeps \
-         the source's messages and model, gets its own id and a `(fork)` title, and appears in /resume \
-         and the saved-session list; the source is left untouched."
+        "Only when the user asks to fork, branch or duplicate a conversation, save an independent copy \
+         without starting a turn. The current conversation contributes only completed turns. The copy keeps \
+         the source's messages, model and working directory and appears in /resume with a new id and (fork) title."
     }
 
     fn input_schema(&self) -> Value {
@@ -211,7 +207,10 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         let sessions = store.list("/other");
         assert_eq!(sessions.len(), 2);
-        let fork = sessions.iter().find(|m| m.id.starts_with("20261219") && m.id != "20261219-100000-aaaa").unwrap();
+        let result = out.value.unwrap();
+        assert_eq!(result["source_session_id"], "20261219-100000-aaaa");
+        let fork = sessions.iter().find(|m| result["session_id"] == m.id).unwrap();
+        assert_ne!(fork.id, "20261219-100000-aaaa");
         assert_eq!((fork.title.as_str(), fork.model.as_str(), fork.messages), ("old task (fork)", "gw/old", 2));
         assert_eq!(store.load(&fork.id).unwrap().1.len(), 2);
     }

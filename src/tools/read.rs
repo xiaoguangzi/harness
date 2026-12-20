@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(files.new_notes(root, &file).len(), 2, "again after a compaction");
 
         let notes = crate::prompt::directory_notes(&root.join("crates/core/AGENTS.md"), "crates/core/AGENTS.md").unwrap();
-        assert!(notes.starts_with("`crates/core/AGENTS.md` holds notes for the files in `crates/core/`"), "{notes}");
+        assert!(notes.starts_with("`crates/core/AGENTS.md` applies under `crates/core/`"), "{notes}");
         assert!(notes.ends_with("<agents-md>\ncore\n</agents-md>"), "{notes}");
     }
 

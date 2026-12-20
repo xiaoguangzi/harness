@@ -54,37 +54,21 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-const DESCRIPTION: &str = "Inspect files, search, and process results locally in persistent JavaScript. \
-Use this for file discovery instead of shell commands. Shortcuts when available:\n\
-- await search('symbol', 'src') returns matching lines with context (pattern, path='.', context=2, head_limit=40).\n\
-- await view('src/main.rs', 80, 30) reads numbered lines (path, offset=1, limit=60).\n\
-- await tools.glob({pattern:'**/*.rs'}) returns paths. Use Promise.all for independent queries.\n\
-- Keep large results in variables, print only relevant snippets. Output over 12000 bytes is saved separately.
+const DESCRIPTION: &str = "Run JavaScript in persistent QuickJS. Top-level await works. Variables and functions \
+persist across calls and can be redeclared. Explicit return uses a function scope that does not persist. \
+No Node, browser, filesystem, network or timers. Access tools through `await tools['name'](input)`. \
+ALL_TOOLS lists the available names, descriptions and input schemas. Hooks and permissions still apply.
 
-Scripts run in one persistent QuickJS context: what a script defines at its top level (variables, functions) is there \
-in the next call, so keep results you may need again in variables instead of reading a file or running a command \
-again. Declaring a name again replaces it. Top-level `await` works. It is plain modern JavaScript with no Node or \
-browser APIs (no file system, network, `require`, `fetch` or timers); it reaches the outside only through the tools:
-- `await tools[\"name\"](input)` calls the tool `name` with the same input object as calling it directly. It resolves \
-to the text the direct call shows (`bash` the command's output, `read` numbered lines), except for listings: `glob` \
-gives an array of paths and `grep` an array of paths, an object mapping each path to its count (`output_mode: \
-\"count\"`) or its lines as one string (`\"content\"`); empty when nothing matches. In a script they have no default \
-`head_limit`: you get every match unless you ask for fewer. Parse text as JSON only where the tool says it returns \
-JSON. A call that fails rejects with an Error whose message is the output. Bracket syntax works for every name, \
-including MCP tools whose names contain `-`.
-- `ALL_TOOLS` lists `{name, description, input_schema}` for each tool you can call. Not callable: agent, message_agent, \
-stop_agent, fork_session, wait_tasks, skill, tool_search, ask_user_question and code itself.
-- Calls started together (`Promise.all`) run concurrently. Each goes through the same hooks and permission checks as a \
-direct call, and the user sees each one. Their output reaches the script whole rather than shortened (up to 8 MB), so \
-filter large results there; it is the same text the direct call gives, so `read` still numbers lines and pages long \
-files. Images and PDFs that `read` gives come back to you with the script's output (8 images and 4 PDFs at most).
-- What comes back to you: the lines `print(...)` / `console.log(...)` add, then the value of the script's last \
-expression (a string as it is, anything else as JSON; a promise is awaited). Print or end with what you need, not \
-whole tool outputs. A script written as a function body that `return`s a value works too, but what it declares does \
-not persist.
-- `description` is a few words on what the script does, shown to the user in its place.
-- `timeout_ms` (default 120000, at most 600000) bounds the whole script, its tool calls included. Calls it did not \
-await are cancelled when it ends. Scripts run one at a time, in the order they were called.";
+File discovery when available:
+- await search('symbol', 'src') finds lines (pattern, path='.', context=2, head_limit=40).
+- await view('src/main.rs', 80, 30) reads numbered lines (path, offset=1, limit=60).
+- await tools.glob({pattern:'**/*.rs'}) returns paths. tools.grep returns paths, a path-to-count object \
+(output_mode:'count') or one string ('content'). Both listings have no default head_limit inside scripts.
+- Other tools return text. Errors reject with the tool output. Scripts run serially. Use Promise.all for \
+independent calls and await them before exit to avoid cancellation.
+
+Keep large results in variables (up to 8 MB per tool result). Only print/console.log output and the last \
+expression come back, plus up to 8 images and 4 PDFs. Output over 12000 bytes spills to a file.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
