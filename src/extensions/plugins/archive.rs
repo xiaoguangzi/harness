@@ -143,6 +143,18 @@ pub(super) fn hosted(dir: &Path, url: &str, checksum: Option<&str>, catalog: boo
     Ok((root, hash))
 }
 
+/// Downloads a public archive using the same SSRF and byte-limit checks as
+/// plugin installation.
+pub(crate) fn hosted_bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
+    fetch(url, limit)
+}
+
+/// Extracts a GitHub ZIP using the same traversal, link, and unpacked-size
+/// protections as plugin installation.
+pub(crate) fn unpack_github(data: &[u8], root: &Path) -> Result<()> {
+    unpack_zip(data, root)
+}
+
 fn plugin_root(root: &Path) -> Result<PathBuf> {
     let entries = fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?;
     ensure!(!entries.is_empty(), "empty ZIP");

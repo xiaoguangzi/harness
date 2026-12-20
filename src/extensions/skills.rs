@@ -770,6 +770,13 @@ fn load_skill(dir: &Path, prefix: Option<&str>, plugin: Option<&PluginDirs>) -> 
     Ok(skill)
 }
 
+/// Validates the selected source before an installer makes it visible.
+pub(crate) fn validate_skill_dir(dir: &Path) -> Result<(), String> {
+    let file = dir.join("SKILL.md");
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    parse_skill(&text, dir).map(|_| ()).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 fn parse_skill(text: &str, dir: &Path) -> Result<Skill, String> {
     let (front, _) = split_frontmatter(text).ok_or("missing `---` frontmatter")?;
     let fields = parse_frontmatter(front);

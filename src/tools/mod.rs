@@ -25,6 +25,7 @@ pub mod todo;
 pub mod tool_search;
 pub mod web_fetch;
 pub mod deepseek;
+pub mod install_skill;
 mod write;
 
 pub use bash::BashTool;
@@ -199,6 +200,7 @@ impl ToolRegistry {
         registry.register(web_fetch::WebFetchTool::new());
         registry.register(deepseek::DeepSeekSearch);
         registry.register(deepseek::DeepSeekFetch);
+        registry.register(install_skill::InstallSkillTool);
         registry.files = Some(files);
         registry
     }

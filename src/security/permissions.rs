@@ -318,7 +318,7 @@ impl Permissions {
         if let Some(rule) = matching(&self.config.ask) {
             return Decision::Ask(format!("the rule `{rule}` asks for it"));
         }
-        let network = matches!(name, crate::tools::web_fetch::NAME | "deepseek_search" | "deepseek_fetch" | "chrome_navigate");
+        let network = matches!(name, crate::tools::web_fetch::NAME | "deepseek_search" | "deepseek_fetch" | "chrome_navigate" | "install_skill");
         let reads = tool.is_some_and(|t| t.read_only()) && !network;
         let approval = tool.map(|t| t.approval()).unwrap_or_default();
         if approval == Approval::Prompt || (approval == Approval::Writes && !reads) {

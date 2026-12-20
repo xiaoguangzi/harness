@@ -26,7 +26,7 @@
 //! Only the settings and the command line enable plugins, never the
 //! project: a plugin's hooks and MCP servers run commands.
 
-mod archive;
+pub(crate) mod archive;
 mod fetch;
 pub mod manage;
 
