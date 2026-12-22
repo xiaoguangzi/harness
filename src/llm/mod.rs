@@ -69,6 +69,10 @@ pub(crate) fn omit_media(blocks: &[Value]) -> Vec<Value> {
 
 /// Incremental output surfaced while a response streams in.
 pub enum StreamEvent<'a> {
+    /// A new HTTP attempt, including retries and protocol fallbacks.
+    RequestStart,
+    /// Bytes of the SSE response body before parsing, including keepalives.
+    ResponseBytes(usize),
     TextDelta(&'a str),
     TextEnd,
     /// A fragment of the model's reasoning; empty when a reasoning block

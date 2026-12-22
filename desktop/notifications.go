@@ -777,7 +777,7 @@ func (a *app) notificationStatusText() string {
 	}
 	if !a.systemNotificationsSupported() {
 		if runtime.GOOS == "darwin" {
-			return "系统通知不可用：当前不是打包后的 Harness.app。请运行 Harness.app；在此之前会改用窗口内提示并闪烁 Dock。"
+			return "系统通知不可用：当前不是打包后的 Harness.app。请运行 Harness.app；在此之前会改用窗口内提示。"
 		}
 		return "系统通知不可用：当前运行环境不支持系统通知，会改用窗口内提示。"
 	}

@@ -54,6 +54,7 @@ pub(super) async fn create(
     let resp = loop {
         let body = build_body(&target, system, tools, messages, defer);
         let headers = request_headers(&target, &body);
+        on_event(StreamEvent::RequestStart);
         match http::post(http_client, &url, &headers, &body, target.gzip()).await {
             // The API refused the advisor: without it, now and, if that
             // works, from now on for this model.
@@ -79,7 +80,7 @@ pub(super) async fn create(
     }
 
     let mut acc = Accumulator { provider: target.provider.to_string(), advisor: target.advisor.map(String::from), ..Default::default() };
-    let result = http::read_sse(resp, "message_stop", |event| acc.apply(&event, on_event)).await;
+    let result = http::read_sse(resp, "message_stop", on_event, |event, emit| acc.apply(event, emit)).await;
     if result.is_err() {
         // The request still used tokens: report what message_start told us.
         if let Some(usage) = acc.response.usage.filter(|u| u.input_tokens > 0) {

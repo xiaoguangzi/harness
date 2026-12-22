@@ -23,25 +23,21 @@ var (
 
 	quietButtonStyle = s.Of(s.Background(s.RGBA(0, 0, 0, 0)), s.BorderWidth(0),
 		s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.SurfaceHover)))
-	keycapStyle = s.Of(tinyStyle, s.Padding(2, 5), s.Radius(6),
-		s.BorderWidth(1), s.BorderColor(hairline), s.SingleLine(true))
+	keycapStyle = s.Of(tinyStyle, s.Padding(2, 5), s.SingleLine(true))
 
 	// pillStyle is a tag on a card: quietly tinted, never a second border.
 	pillStyle = s.Of(s.Padding(2, 7), s.Radius(6), s.Background(s.Palette.SurfaceHover))
 
-	// brandMarkStyle and heroMarkStyle are the logo tile: a warm gradient
-	// square carrying the monogram, small in the sidebar and large on the
-	// welcome screen, where it also glows.
+	// brandMarkStyle is the logo tile: a warm gradient square carrying the
+	// monogram in the sidebar. The welcome screen keeps only the quiet
+	// monogram itself, so the hero reads as one page rather than a tile
+	// sitting on it.
 	brandMarkStyle = s.Of(
 		s.Width(28), s.Height(28), s.Radius(9), flexCenter,
 		ui.GradientFill(brandGradient),
-		s.Shadow(s.BoxShadow{Y: 2, Blur: 7, Color: emberGlow}),
+		s.Shadow(s.BoxShadow{Y: 2, Blur: 6, Color: emberGlow}),
 	)
-	heroMarkStyle = s.Of(
-		s.Width(60), s.Height(60), s.Radius(18), flexCenter,
-		ui.GradientFill(brandGradient),
-		s.Shadow(s.BoxShadow{Y: 10, Blur: 30, Color: emberGlow}),
-	)
+	heroMarkStyle = s.Of(s.Width(36), s.Height(36), flexCenter)
 
 	sidebarHeadStyle = s.Of(s.Direction(s.Horizontal), s.Gap(9), s.Align(s.Center), s.Padding(0, 10, 0, 14), s.MinHeight(56))
 
@@ -130,17 +126,17 @@ var (
 	)
 
 	// composerCardStyle is the message box: one raised card around the
-	// textarea and its controls, lifting off the page with a shadow, and
-	// ringing in the accent while typed in.
+	// textarea and its controls, barely lifted off the page, and ringing in
+	// the accent while typed in.
 	composerCardStyle = s.Of(
 		s.Width(s.Fill), s.MaxWidth(chatMaxWidth), s.Gap(8),
 		s.Padding(14, 14, 10, 14), s.Radius(16),
 		s.Background(s.Palette.Surface),
 		s.BorderWidth(1), s.BorderColor(hairline),
-		s.Shadow(s.BoxShadow{Y: 3, Blur: 16, Color: shadowSmall}),
+		s.Shadow(s.BoxShadow{Y: 2, Blur: 12, Color: shadowSmall}),
 		s.FocusWithin(
-			s.Shadow(s.BoxShadow{Y: 5, Blur: 20, Color: shadowMedium}),
-			s.BorderColor(s.Palette.Accent.Alpha(0.5)),
+			s.Shadow(s.BoxShadow{Y: 4, Blur: 16, Color: shadowMedium}),
+			s.BorderColor(s.Palette.Accent.Alpha(0.35)),
 		),
 	)
 
@@ -197,6 +193,17 @@ var (
 		s.Padding(5, 11), s.Radius(999), s.BorderWidth(1), s.BorderColor(hairline),
 		s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.SurfaceHover)),
 		s.FontSize(12), s.TextColor(s.Palette.TextMuted),
+	)
+
+	// deliverableStyle is a delivered file's card under an assistant
+	// reply: a quiet file chip that previews the file when clicked.
+	deliverableStyle = s.Of(
+		s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center), s.Justify(s.Start),
+		s.Padding(7, 10), s.Radius(10), s.MinWidth(0),
+		s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(hairline),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent.Alpha(0.45))),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
 	)
 
 	pickerStyle = s.Of(
@@ -263,15 +270,16 @@ var (
 	// flexCenter centers what is inside a small tile.
 	flexCenter = s.Of(s.Align(s.Center), s.Justify(s.Center))
 
+	// suggestionStyle keeps the welcome screen's prompts as quiet inline
+	// actions rather than a row of cards.
 	suggestionStyle = s.Of(quietButtonStyle,
-		s.Padding(9, 12), s.Radius(12), s.Gap(9), s.Justify(s.Start), s.Align(s.Center),
-		s.BorderWidth(1), s.BorderColor(hairline), s.Background(s.Palette.Surface),
+		s.Padding(8, 10), s.Radius(10), s.Gap(8), s.Justify(s.Start), s.Align(s.Center),
 	)
 
-	// softChipStyle is a quiet bordered button in a header or a card.
+	// softChipStyle is a quiet text action in a header or a card.
 	softChipStyle = s.Of(
-		s.Padding(5, 10), s.Radius(999), s.BorderWidth(1), s.BorderColor(hairline),
-		s.Background(s.Palette.Surface), s.Cursor(s.CursorPointer),
+		s.Padding(5, 10), s.Radius(999),
+		s.Background(s.Transparent), s.BorderWidth(0), s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(s.Palette.SurfaceHover)), s.SingleLine(true),
 	)
 
@@ -315,6 +323,7 @@ func (a *app) view() {
 				ui.Split(a.sidebarWidth, a.sidebarPane, a.mainPane).
 					Limits(ui.SplitLimits{FirstMin: 220, FirstMax: 420, SecondMin: 420}).
 					Reset(272).
+					Gap(0).
 					Style(s.Grow(1), s.MinHeight(0))
 			},
 			func() { a.mainPane() })
@@ -373,16 +382,18 @@ func (a *app) sidebarPane() {
 		})
 		ui.Column().Style(sidebarPadStyle).Children(func() {
 			ui.Button("").Label("新对话").Style(s.Width(s.Fill), s.MinHeight(36), s.Padding(6, 10),
-				s.Radius(10), s.Justify(s.Start), s.Gap(8), s.Background(accentSoft),
-				s.Cursor(s.CursorPointer), s.Hover(s.Background(s.Palette.Accent.Alpha(0.16)))).
+				s.Radius(10), s.Justify(s.Start), s.Gap(8), s.Background(s.Transparent),
+				s.BorderWidth(0), s.Cursor(s.CursorPointer), s.Hover(s.Background(sidebarHover))).
 				OnClick(a.startConversation).Children(func() {
-				ui.Icon(iconPencil).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
-				ui.Text("新对话").Style(s.Grow(1), s.FontSize(13), s.FontWeight(s.Semibold))
+				ui.Icon(iconPencil).Style(s.Width(14), s.Height(14), mutedStyle)
+				ui.Text("新对话").Style(s.Grow(1), s.FontSize(13), s.FontWeight(s.Medium))
 				ui.Text(shortcutLabel("N")).Style(keycapStyle)
 			})
 			a.searchEl = ui.SearchField(a.query).Placeholder("搜索任务与会话").Label("搜索").
 				Tooltip("搜索会话（"+shortcutLabel("K")+"）").
-				Style(s.FontSize(12.5), s.MinHeight(34), s.Background(s.Palette.Surface), s.BorderColor(hairline))
+				Style(s.FontSize(12.5), s.MinHeight(34), s.Background(s.Palette.Surface),
+					s.BorderColor(s.Transparent), s.Hover(s.BorderColor(hairline)),
+					s.Focused(s.BorderColor(s.Palette.Accent.Alpha(0.45))))
 			if a.focusSearchOnMount {
 				a.focusSearchOnMount = false
 				a.searchEl.AutoFocus()
@@ -390,12 +401,6 @@ func (a *app) sidebarPane() {
 		})
 		ui.Row().Style(projectHeadStyle).Children(func() {
 			ui.Text("项目").Style(historyLabelStyle)
-			ui.Button("").Label("独立会话").Tooltip("在新建的独立目录中开始会话").
-				Style(sidebarLinkStyle, s.Gap(4), s.Align(s.Center)).
-				OnClick(a.newIndependentWorkspace).Children(func() {
-				ui.Icon(iconPencil).Style(s.Width(13), s.Height(13))
-				ui.Text("独立会话").Style(s.FontSize(12))
-			})
 			ui.Button("").Label("打开项目…").Tooltip("打开项目（"+shortcutLabel("O")+"）").
 				Style(sidebarLinkStyle, s.Gap(4), s.Align(s.Center)).
 				OnClick(a.chooseWorkspace).Children(func() {
@@ -547,22 +552,14 @@ func (a *app) projectRow(p *project) {
 				return s.TextColor(s.Palette.TextMuted)
 			}))
 		})
-		ui.Text(func() string {
-			if p.independent {
-				return "独立会话"
-			}
-			dir := p.dirSig.Get()
-			if name := workspaceName(dir); name != "" {
-				return name
-			}
-			return dir
-		}).Style(s.FontSize(12.5), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-			s.Dynamic(func() s.Attr {
-				if active() {
-					return s.FontWeight(s.Medium)
-				}
-				return s.Of()
-			})).TooltipTruncated()
+		ui.Text(func() string { return projectLabel(p, p.dirSig.Get()) }).
+			Style(s.FontSize(12.5), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+				s.Dynamic(func() s.Attr {
+					if active() {
+						return s.FontWeight(s.Medium)
+					}
+					return s.Of()
+				})).TooltipTruncated()
 		ui.Show(func() bool { return p.waitingSig.Get() > 0 }, func() {
 			ui.Text(func() string { return fmt.Sprintf("%d 待处理", p.waitingSig.Get()) }).
 				Style(tinyStyle, s.TextColor(s.Palette.Accent), s.SingleLine(true))
@@ -577,6 +574,14 @@ func (a *app) projectRow(p *project) {
 		})
 		ui.Show(func() bool { return p.phaseSig.Get() == "error" }, func() {
 			ui.Icon(iconWarning).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Danger))
+		})
+		ui.Button("").Label(func() string {
+			return "在 " + projectLabel(p, p.dirSig.Get()) + " 中新对话"
+		}).Tooltip(func() string {
+			return "在 " + projectLabel(p, p.dirSig.Get()) + " 中开始新对话"
+		}).Style(quietButtonStyle, s.Width(24), s.Height(24), s.Padding(0), s.Radius(7), flexCenter).
+			OnClick(a.inProject(p, a.startConversation)).Children(func() {
+			ui.Icon(iconPencil).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
 		})
 		ui.Show(func() bool {
 			return p.expanded.Get() && !a.projectCollapsed(p) &&
@@ -605,8 +610,7 @@ func (a *app) sessionSelectionBar() {
 	selected := func() int {
 		return len(pickedSessions(a.sessionPicked.Get(), a.sessions.Get(), a.tasks.Get()))
 	}
-	ui.Row().Style(s.Padding(8, 10, 8, 14), s.Align(s.Center), s.Gap(6),
-		s.BorderWidth(1, 0, 0, 0), s.BorderColor(hairline)).Children(func() {
+	ui.Row().Style(s.Padding(8, 10, 8, 14), s.Align(s.Center), s.Gap(6)).Children(func() {
 		ui.Text(func() string {
 			if n := selected(); n > 0 {
 				return fmt.Sprintf("已选 %d 个会话", n)
@@ -636,8 +640,7 @@ func (a *app) sessionSelectionBar() {
 }
 
 func (a *app) sidebarFooter() {
-	ui.Row().Style(s.Padding(8, 10, 8, 14), s.Align(s.Center), s.Gap(7),
-		s.BorderWidth(1, 0, 0, 0), s.BorderColor(hairline)).Children(func() {
+	ui.Row().Style(s.Padding(8, 10, 8, 14), s.Align(s.Center), s.Gap(7)).Children(func() {
 		ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(func() s.Color {
 			switch a.phase.Get() {
 			case "ready":
@@ -990,7 +993,7 @@ func (a *app) emptyState() {
 	ui.Column().Style(s.Align(s.Center), s.Padding(6, chatGutter, 0, chatGutter)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(560), s.Align(s.Center)).Children(func() {
 			ui.Row().Style(heroMarkStyle).Children(func() {
-				ui.Icon(iconBrand).Style(s.Width(30), s.Height(30), s.TextColor(s.Palette.AccentText))
+				ui.Icon(iconBrand).Style(s.Width(32), s.Height(32), s.TextColor(s.Palette.TextMuted))
 			})
 			ui.Text("今天想一起做什么？").Style(s.FontSize(32), s.FontWeight(s.Semibold),
 				s.TextAlign(s.Center), s.LetterSpacing(-0.4), s.MarginTop(22))
@@ -1029,8 +1032,8 @@ func (a *app) suggestions() {
 				}
 				a.focusComposer()
 			}).Children(func() {
-				ui.Row().Style(s.Width(28), s.Height(28), s.Radius(9), s.Background(accentSoft), flexCenter).Children(func() {
-					ui.Icon(suggestion.Icon).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent))
+				ui.Row().Style(s.Width(24), s.Height(24), flexCenter).Children(func() {
+					ui.Icon(suggestion.Icon).Style(s.Width(15), s.Height(15), mutedStyle)
 				})
 				ui.Column().Style(s.Gap(1), s.Align(s.Start)).Children(func() {
 					ui.Text(suggestion.Title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.SingleLine(true))

@@ -270,6 +270,48 @@ func TestTranscriptCanJumpToLatest(t *testing.T) {
 	}
 }
 
+// TestComposerControlsFitSmallestWindow keeps the project, model, mode,
+// context, worktree and send controls inside the composer at the app's
+// smallest window size, even with the sidebar open and a task selected.
+func TestComposerControlsFitSmallestWindow(t *testing.T) {
+	a := testApp()
+	p := readyTestProject(t, a, t.TempDir())
+	a.setProjects([]*project{p})
+	a.switchProject(p)
+	defer a.cancelStream()
+	a.phase.Set("ready")
+	a.selected.Set(1)
+	a.status.Set(statusInfo{
+		ID: 1, Title: "任务", Status: "idle", Model: "openai/gpt-5-codex",
+		ContextUsed: 120000, ContextWindow: 200000,
+	})
+	a.modelChoice.Set("openai/gpt-5-codex")
+
+	const width, height = 880, 560
+	tt := ui.NewTester(a.view, width, height)
+	tt.Frame()
+	inside := func(label string) {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Errorf("composer missing %q; have %v", label, tt.Texts())
+			return
+		}
+		if r.X < -1 || r.Y < -1 || r.X+r.W > width+1 || r.Y+r.H > height+1 {
+			t.Errorf("%q at %+v runs outside the %dx%d window", label, r, width, height)
+		}
+	}
+	for _, label := range []string{"当前项目", "模型与思考强度", "权限模式", "上下文用量", "发送"} {
+		inside(label)
+	}
+	a.selected.Set(0)
+	a.status.Set(statusInfo{})
+	tt.Frame()
+	for _, label := range []string{"当前项目", "模型与思考强度", "权限模式", "worktree", "发送"} {
+		inside(label)
+	}
+}
+
 // TestViewEmptyState renders the empty new-conversation state with its
 // suggestion chips.
 func TestViewEmptyState(t *testing.T) {

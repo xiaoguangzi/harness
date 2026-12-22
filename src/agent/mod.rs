@@ -111,6 +111,7 @@ pub trait Observer: Send {
     fn on_text_end(&mut self);
     /// A request to the model is about to be sent.
     fn on_request_start(&mut self) {}
+    fn on_response_bytes(&mut self, _bytes: usize) {}
     /// A fragment of the model's reasoning; empty when reasoning starts
     /// without visible text.
     fn on_thinking_delta(&mut self, _text: &str) {}
@@ -268,7 +269,8 @@ impl crate::llm::Attempts for Attempt<'_> {
 }
 
 impl Agent {
-    pub fn new(client: Client, tools: ToolRegistry, system: impl Into<String>) -> Self {
+    pub fn new(client: Client, mut tools: ToolRegistry, system: impl Into<String>) -> Self {
+        tools.set_multimodal(client.multimodal());
         let inbox = Arc::new(Inbox::default());
         let usage = Arc::new(UsageLog::default());
         let history = Arc::new(FileHistory::default());
@@ -441,8 +443,10 @@ impl Agent {
 
     /// Switches models; the conversation continues on the new one.
     pub fn set_client(&mut self, client: Client) {
+        let multimodal = client.multimodal();
         self.hooks.set_client(client.clone());
         self.client = client;
+        self.tools.set_multimodal(multimodal);
     }
 
     /// Where a model chosen while a turn runs waits for the next turn.
@@ -1059,9 +1063,10 @@ impl Agent {
     /// Sends the conversation, streaming what comes back to `observer`, and
     /// counts the tokens it took.
     async fn request(&self, definitions: &[ToolDef], observer: &mut dyn Observer) -> Result<Response> {
-        observer.on_request_start();
         let (log, model) = (&self.usage, self.client.spec());
         let mut on_event = |event: StreamEvent| match event {
+            StreamEvent::RequestStart => observer.on_request_start(),
+            StreamEvent::ResponseBytes(bytes) => observer.on_response_bytes(bytes),
             StreamEvent::TextDelta(text) => {
                 if let Some(partial) = self.streaming.lock().unwrap().as_mut() { partial.push_str(text); }
                 observer.on_text_delta(text);

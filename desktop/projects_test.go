@@ -651,6 +651,134 @@ func TestProjectSidebarShowsAndSwitchesProjects(t *testing.T) {
 	}
 }
 
+// TestSidebarProjectRowNewChatButton checks every project row starts a new
+// conversation in its own project, without folding the row it sits on.
+func TestSidebarProjectRowNewChatButton(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	p1 := readyTestProject(t, a, filepath.Join(root, "alpha"))
+	p2 := readyTestProject(t, a, filepath.Join(root, "beta"))
+	a.setProjects([]*project{p1, p2})
+	a.switchProject(p1)
+	defer a.cancelStream()
+	a.selected.Set(1)
+	a.status.Set(statusInfo{ID: 1, Title: "alpha task", Status: "idle"})
+
+	tt := ui.NewTester(a.view, 1200, 800)
+	if !tt.HasText("在 beta 中新对话") || !tt.HasText("在 alpha 中新对话") {
+		t.Fatalf("project rows missing new-chat buttons: %v", tt.Texts())
+	}
+	if err := tt.Click("在 beta 中新对话"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.activeProject() != p2 || a.activeProjectKeySig.Peek() != p2.key {
+		t.Fatalf("new chat in beta left active project %v", a.activeProject())
+	}
+	if a.selected.Peek() != 0 || a.draft.Peek() != "" {
+		t.Fatalf("new chat in beta selected %d draft %q", a.selected.Peek(), a.draft.Peek())
+	}
+	if p1.collapsed.Peek() {
+		t.Fatal("new-chat button folded the source project row")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", u)
+	}
+}
+
+// TestComposerProjectPickerStartsNewChatAndCarriesDraft checks the project
+// picker beside the composer's model menu: a new conversation lands on a new
+// chat in the picked project with the unsent draft, not its saved task.
+func TestComposerProjectPickerStartsNewChatAndCarriesDraft(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	p1 := readyTestProject(t, a, filepath.Join(root, "alpha"))
+	p2 := readyTestProject(t, a, filepath.Join(root, "beta"))
+	a.setProjects([]*project{p1, p2})
+	a.switchProject(p1)
+	defer a.cancelStream()
+	a.phase.Set("ready")
+	a.selected.Set(0)
+	a.draft.Set("检查这个仓库")
+	p2.state = projectState{
+		selected: 5,
+		status:   statusInfo{ID: 5, Title: "beta old task"},
+	}
+
+	tt := ui.NewTester(a.view, 1200, 800)
+	if !tt.HasText("当前项目") {
+		t.Fatalf("composer missing project picker: %v", tt.Texts())
+	}
+	if err := tt.Click("当前项目"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	for _, want := range []string{"alpha", "beta", "打开项目…", "独立会话"} {
+		if !tt.HasText(want) {
+			t.Fatalf("project menu missing %q: %v", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("beta"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.activeProject() != p2 || a.activeProjectKeySig.Peek() != p2.key {
+		t.Fatalf("picking beta left active project %v", a.activeProject())
+	}
+	if a.selected.Peek() != 0 || a.status.Peek().ID != 0 {
+		t.Fatalf("picking beta resumed task %d instead of a new chat", a.selected.Peek())
+	}
+	if got := a.draft.Peek(); got != "检查这个仓库" {
+		t.Fatalf("picked project lost the draft: %q", got)
+	}
+	if err := tt.Click("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.activeProject() != p1 || a.draft.Peek() != "" {
+		t.Fatalf("carried draft left a copy in alpha: %q", a.draft.Peek())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", u)
+	}
+}
+
+// TestComposerProjectPickerKeepsTargetDraft checks a project's own
+// new-conversation draft is not overwritten when picked from another project.
+func TestComposerProjectPickerKeepsTargetDraft(t *testing.T) {
+	a := testApp()
+	root := t.TempDir()
+	p1 := readyTestProject(t, a, filepath.Join(root, "alpha"))
+	p2 := readyTestProject(t, a, filepath.Join(root, "beta"))
+	a.setProjects([]*project{p1, p2})
+	a.switchProject(p1)
+	defer a.cancelStream()
+	a.phase.Set("ready")
+	a.selected.Set(0)
+	a.draft.Set("alpha draft")
+	p2.state = projectState{drafts: map[int64]conversationDraft{0: {text: "beta draft"}}}
+
+	tt := ui.NewTester(a.view, 1200, 800)
+	if err := tt.Click("当前项目"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("beta"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.activeProject() != p2 || a.selected.Peek() != 0 || a.draft.Peek() != "beta draft" {
+		t.Fatalf("beta draft %q, active %v", a.draft.Peek(), a.activeProject())
+	}
+	if err := tt.Click("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.activeProject() != p1 || a.draft.Peek() != "alpha draft" {
+		t.Fatalf("alpha draft %q, active %v", a.draft.Peek(), a.activeProject())
+	}
+}
+
 func TestNewIndependentWorkspaceReusesOneDirectory(t *testing.T) {
 	a := testApp()
 	base := t.TempDir()

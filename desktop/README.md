@@ -5,6 +5,12 @@ A native desktop client for [harness](../README.md), written in Go with
 webview and no TypeScript frontend — and talks to the harness web API over
 loopback HTTP and server-sent events.
 
+The composer shows the current request phase and the number of response bytes
+received by Harness, including SSE framing and keepalives. After 10 seconds
+without new data it shows how long the stream has been quiet. Progress events
+carry no reasoning text or partial tool arguments. Older servers keep the
+generic progress label.
+
 When a task finishes or errors while you are away from its conversation, the
 app sends a grouped desktop notification. A waiting permission request or
 `ask_user_question` is shown as a single reminder per task and request type,
@@ -15,27 +21,29 @@ suppresses notifications for the
 conversation currently visible in a focused window and clears notifications
 when the app returns to the foreground. macOS notifications require running
 the packaged `.app` and allowing Harness in System Settings. If system
-notifications are unavailable or denied, Harness shows an in-app toast and
-asks the window manager for attention instead. **设置 → 通知** turns desktop
-notifications on or off, explains the system permission state, opens macOS
+notifications are unavailable or denied, Harness shows an in-app toast.
+**设置 → 通知** turns desktop notifications on or off, explains the system
+permission state, opens macOS
 notification settings and sends a test notification. That preference is
 saved locally in `preferences.json` under the app's user data directory
 (`~/Library/Application Support/Harness` on macOS), not in the server's
 `settings.json`, and applies immediately.
 
 Use **文件 → 打开项目…** (⌘O) or **+ 打开项目…** in the sidebar to add one
-or more folders. Choose **独立会话** to start a conversation in a dedicated,
-persistent directory under the app's user data folder, without using an existing
-project folder. Each project has its
+or more folders. Choose **独立会话** in the composer's project menu to start
+a conversation in a dedicated, persistent directory under the app's user data
+folder, without using an existing project folder. Each project has its
 own server, conversation, drafts and
 composer choices. After pressing Enter, you can immediately switch to another
 project and send there, even while the first project still shows **发送中**.
 The conversations run concurrently. Each project keeps its own replies and
 any drafts that failed to send.
 With several projects open, each folder shows five conversations, with
-live tasks first. Click **展开显示** to see more, click a conversation to go
-straight to it, or click the active folder to fold its list. Search includes
-hidden rows across all open projects. Multi-select applies to one project.
+live tasks first. Every project row has its own **新对话** button that
+switches to that project and starts a new conversation there. Click
+**展开显示** to see more, click a conversation to go straight to it, or
+click the active folder to fold its list. Search includes hidden rows across
+all open projects. Multi-select applies to one project.
 
 Close a project from its context menu or **文件 → 关闭当前项目**. On the next
 local launch, the app restores the folders and active project from
@@ -49,11 +57,12 @@ native traffic lights. The sidebar opens with ⌘B; ⌘K opens it and focuses
 session search, and ⌘N returns to the new-chat composer. The welcome screen
 centers the input and offers prompts that fill it without sending.
 
-The app's own look is warm paper with a single ember accent, in light and
-dark alike: the sidebar sits on its own paper, the Harness mark is a gradient
-monogram, secondary actions are quiet text buttons, and the welcome screen
-drops the conversation header in favor of a centered hero with the three
-prompts as small cards. The sidebar's open row carries an accent rail.
+The app's own look is warm paper by day and neutral ink at night, with a
+single ember accent: the sidebar sits only a shade from the canvas, the
+Harness mark is a gradient monogram in the sidebar, and the welcome hero keeps
+just the quiet monogram. Secondary actions are quiet text buttons, and the
+welcome screen's three prompts are quiet inline actions rather than cards.
+The sidebar's open row carries an accent rail.
 
 The transcript and composer share a centered reading column in both light
 and dark mode. Consecutive tool calls collapse into **执行记录**, which shows
@@ -98,8 +107,27 @@ numbers and counts refer to the supplied snippet, not the whole file.
 Writes show the submitted content. This is a record of operations, not a
 Git diff; changes made via shell commands or other tools are not included.
 
+File paths in assistant replies can be viewed without leaving the app: an
+existing file named in inline code or a Markdown link becomes a link, and a
+finished reply also lists its document deliverables under **交付文件** —
+existing Office documents (Word, Excel, PowerPoint and their legacy or
+OpenDocument forms), PDFs and Markdown files it names in inline code, links,
+bare absolute or `~/` paths, or workspace-relative paths. Source code,
+configuration and data files such as `go.mod` or `main.go` stay ordinary
+links and are not listed as delivered files. Clicking a file link or card
+shows the file in Quick Look on macOS, or opens it with its default
+application where Quick Look is unavailable; its context menu opens it in
+the default application, reveals it in Finder, or copies its path.
+Successful write and edit cards also offer **预览** and **在访达中显示** for
+the file they changed.
+
 The composer works like the CLI's input box:
 
+- The **current project** button names the active project and opens a
+  menu of the open projects plus **打开项目…** and **独立会话**. Picking
+  another project in a new conversation starts a new chat there and carries
+  the unsent draft along (unless that project already has a new-conversation
+  draft of its own); in an open conversation it switches to that project.
 - The **model** button shows the model and a five-bar effort meter. Its
   tooltip includes the subagent model. Click to open the searchable model
   menu, choose an effort level, or set the subagent model. A running task
@@ -302,7 +330,10 @@ keeps the server's stdout and stderr in a ring buffer for the error banner.
 
 ## What is not here yet
 
-- Documents such as PDFs and unsupported image formats have no preview.
+- Document attachments embedded in a tool result (such as a PDF returned
+  by `read`) still show as a note rather than inline; files on disk,
+  including PDFs and Office documents, preview in Quick Look from a reply's
+  file links and **交付文件** cards.
 - Sessions can be deleted one at a time or in a batch picked from 历史会话
   (right-click one → 删除 / 多选), and deleting a task deletes its saved
   conversation too; renaming a session is still not here.

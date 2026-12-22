@@ -6,7 +6,7 @@
 //! replay a task from any point and then follow it.
 
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -640,7 +640,7 @@ impl Task {
         let task = self.clone();
         let run = async move {
             let mut agent = task.agent.lock().await;
-            let observer = &mut WebObserver { task: &task };
+            let observer = &mut WebObserver::new(&task);
             let turn = Box::pin(async {
                 match work {
                     Work::Turn(content) => {
@@ -764,9 +764,54 @@ impl Task {
 
 struct WebObserver<'a> {
     task: &'a Task,
+    phase: &'static str,
+    received: usize,
+    last_update: Instant,
+}
+
+impl<'a> WebObserver<'a> {
+    fn new(task: &'a Task) -> Self {
+        Self { task, phase: "", received: 0, last_update: Instant::now() }
+    }
+
+    // The replay log only needs phase changes and occasional byte counts.
+    // Never include reasoning or unfinished tool arguments.
+    fn progress(&mut self, phase: &'static str) {
+        if phase == self.phase && self.last_update.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.phase = phase;
+        self.last_update = Instant::now();
+        self.task.push(json!({
+            "type": "request_progress", "phase": phase, "received_bytes": self.received, "at": unix_now(),
+        }));
+    }
 }
 
 impl Observer for WebObserver<'_> {
+    fn on_request_start(&mut self) {
+        self.received = 0;
+        self.phase = "";
+        self.progress("waiting");
+    }
+
+    fn on_response_bytes(&mut self, bytes: usize) {
+        self.received += bytes;
+        self.progress(if self.phase == "waiting" { "receiving" } else { self.phase });
+    }
+
+    fn on_thinking_delta(&mut self, _: &str) {
+        self.progress("thinking");
+    }
+
+    fn on_tool_input_start(&mut self, _: &str) {
+        self.progress("tool_input");
+    }
+
+    fn on_tool_input_delta(&mut self, _: &str) {
+        self.progress("tool_input");
+    }
+
     fn on_waiting(&mut self, tasks: &[String]) {
         let mut meta = self.task.meta.lock().unwrap();
         meta.status = if tasks.is_empty() { Status::Running } else { Status::Waiting };
@@ -775,6 +820,7 @@ impl Observer for WebObserver<'_> {
     }
 
     fn on_text_delta(&mut self, text: &str) {
+        self.progress("text");
         self.task.push(json!({"type": "text", "text": text}));
     }
 
@@ -854,6 +900,36 @@ mod tests {
     /// conversations, and must not need a HOME to run at all.
     fn test_task(id: u64, title: &str, files: FileTracker, agent: Agent, worktree: Option<Worktree>) -> Arc<Task> {
         Task::recording(id, title.into(), None, files, agent, Forks::default(), None, worktree)
+    }
+
+    #[tokio::test]
+    async fn stream_progress_is_private_throttled_and_resets_each_attempt() {
+        let (client, _) = crate::agent::mock::gateway(|_| (vec![], "end_turn", 1)).await;
+        let agent = Agent::new(client, ToolRegistry::new(), "sys");
+        let task = test_task(1, "test", FileTracker::default(), agent, None);
+        let mut observer = WebObserver::new(&task);
+        observer.on_request_start();
+        observer.on_response_bytes(12);
+        observer.on_thinking_delta("private reasoning");
+        observer.on_response_bytes(21);
+        observer.on_thinking_delta("more private reasoning");
+        observer.on_tool_input_start("write");
+        observer.on_tool_input_delta("private argument");
+        observer.last_update -= Duration::from_secs(1);
+        observer.on_response_bytes(100);
+        observer.on_request_start();
+        let (events, _) = task.subscribe(0);
+        let stages: Vec<_> = events.iter().map(|(_, raw)| {
+            assert!(!raw.contains("private"));
+            let event: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(event["type"], "request_progress");
+            assert!(event["at"].as_u64().unwrap() > 0);
+            json!([event["phase"], event["received_bytes"]])
+        }).collect();
+        assert_eq!(json!(stages), json!([
+            ["waiting", 0], ["receiving", 12], ["thinking", 12],
+            ["tool_input", 33], ["tool_input", 133], ["waiting", 0]
+        ]));
     }
 
     #[tokio::test]

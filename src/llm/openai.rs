@@ -32,10 +32,11 @@ pub(super) async fn create(
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
 ) -> Result<Response> {
     let body = build_body(target, system, tools, messages);
+    on_event(StreamEvent::RequestStart);
     let resp = http::post(http_client, &target.url("responses"), &target.headers(), &body, target.gzip()).await?;
 
     let mut acc = Accumulator::default();
-    http::read_sse(resp, "response.completed", |event| acc.apply(&event, on_event)).await?;
+    http::read_sse(resp, "response.completed", on_event, |event, emit| acc.apply(event, emit)).await?;
     Ok(acc.finish())
 }
 

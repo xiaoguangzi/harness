@@ -11,6 +11,8 @@ use futures::StreamExt;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
+use super::StreamEvent;
+
 /// How many times a request that failed in passing is sent again.
 pub const MAX_RETRIES: u32 = 3;
 /// How many times, when the API is overloaded or rate-limited: those are
@@ -182,7 +184,12 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// returns true. Non-JSON payloads such as `[DONE]` are skipped. A stream
 /// that breaks off, or ends before `on_data` is done, is a [`Transient`]
 /// error saying how far it got; `last` names the event that should end it.
-pub async fn read_sse(resp: reqwest::Response, last: &str, mut on_data: impl FnMut(Value) -> Result<bool>) -> Result<()> {
+pub async fn read_sse(
+    resp: reqwest::Response,
+    last: &str,
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+    mut on_data: impl FnMut(&Value, &mut (dyn FnMut(StreamEvent) + Send)) -> Result<bool>,
+) -> Result<()> {
     // Buffer raw bytes: a chunk boundary can split a multi-byte UTF-8
     // character, so only decode once a whole event has arrived.
     let mut buf: Vec<u8> = Vec::new();
@@ -191,6 +198,7 @@ pub async fn read_sse(resp: reqwest::Response, last: &str, mut on_data: impl FnM
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.with_context(|| Transient::new(format!("reading response stream {progress}")))?;
         progress.last_data = Instant::now();
+        on_event(StreamEvent::ResponseBytes(chunk.len()));
         buf.extend(chunk.iter().filter(|&&b| b != b'\r'));
         // An SSE event ends with a blank line.
         while let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
@@ -204,7 +212,7 @@ pub async fn read_sse(resp: reqwest::Response, last: &str, mut on_data: impl FnM
                 let value: Value =
                     serde_json::from_str(data).with_context(|| format!("parsing stream event: {data}"))?;
                 progress.saw(&value);
-                if on_data(value)? {
+                if on_data(&value, on_event)? {
                     return Ok(());
                 }
             }

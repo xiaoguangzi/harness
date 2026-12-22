@@ -483,6 +483,67 @@ func (a *app) switchProject(p *project) bool {
 	return true
 }
 
+// pickProject switches to the project chosen in the composer. A new
+// conversation lands on a new chat in that project rather than its saved
+// task, carrying the unsent draft along when the target has none of its own.
+func (a *app) pickProject(p *project) {
+	if p == nil || p == a.activeProject() || a.findProject(p.key) != p {
+		return
+	}
+	composingNew := a.selected.Peek() == 0
+	carried, hasCarried := conversationDraft{}, false
+	if composingNew {
+		carried, hasCarried = a.takeNewChatDraftFor(p)
+	}
+	if !a.switchProject(p) {
+		return
+	}
+	if !composingNew {
+		return
+	}
+	a.startConversation()
+	a.focusDraftOnMount = true
+	if hasCarried {
+		a.placeNewChatDraft(carried)
+	}
+}
+
+// takeNewChatDraftFor moves the composer's unsent new-conversation draft to
+// a project picked from the composer. It leaves the draft on the outgoing
+// project when the target has a new-conversation draft of its own, and a
+// draft being sent always stays with the server it is going to.
+func (a *app) takeNewChatDraftFor(p *project) (conversationDraft, bool) {
+	if a.selected.Peek() != 0 || a.busy.Peek() {
+		return conversationDraft{}, false
+	}
+	d := conversationDraft{text: a.draft.Peek(), seq: a.imgSeq, images: a.imgData, err: a.sendError.Peek()}
+	if d.text == "" && d.seq == 0 && d.err == "" {
+		return conversationDraft{}, false
+	}
+	if td, ok := p.state.drafts[0]; ok && (td.text != "" || td.seq != 0 || td.err != "" || td.busy) {
+		return conversationDraft{}, false
+	}
+	// Clear the outgoing draft so saving that project does not keep a copy.
+	a.draft.Set("")
+	a.imgSeq = 0
+	a.imgData = map[int]pastedImage{}
+	a.sendError.Set("")
+	return d, true
+}
+
+// placeNewChatDraft puts a carried draft into the target project's
+// new-conversation composer and remounts the editor for its undo history.
+func (a *app) placeNewChatDraft(d conversationDraft) {
+	a.imgSeq, a.imgData = d.seq, d.images
+	if a.imgData == nil {
+		a.imgData = map[int]pastedImage{}
+	}
+	a.draft.Set(d.text)
+	a.sendError.Set(d.err)
+	a.draftEditor.Update(func(key uint64) uint64 { return key + 1 })
+	a.focusDraftOnMount = true
+}
+
 // startProject launches the project's harness server and, when it is
 // active, applies its info and reopens the saved conversation.
 func (a *app) startProject(p *project) {

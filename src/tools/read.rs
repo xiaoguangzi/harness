@@ -17,11 +17,17 @@ const MAX_OUTPUT_BYTES: usize = 256_000;
 /// Reads a text file and returns it with line numbers (`cat -n` style).
 pub struct ReadTool {
     files: FileTracker,
+    /// Whether the model reads PDFs natively (else PDFs are extracted to text).
+    multimodal: bool,
 }
 
 impl ReadTool {
     pub fn new(files: FileTracker) -> Self {
-        Self { files }
+        Self::new_with(files, true)
+    }
+
+    pub fn new_with(files: FileTracker, multimodal: bool) -> Self {
+        Self { files, multimodal }
     }
 
     /// The notes of the subdirectories `path` is in, below the working
@@ -62,8 +68,13 @@ impl Tool for ReadTool {
          Lines longer than 2000 characters are truncated. \
          Reading only part of a file allows `edit` of the lines shown, but not replacing it \
          with `write`: read all of it before overwriting it. \
+         Office files (docx/xlsx/pptx, plus doc/xls/ppt/odt/ods/odp/rtf converted with \
+         LibreOffice when available) are extracted to line-numbered Markdown-ish text: \
+         headings, paragraphs, tables, spreadsheet cells with formulas and cached values, \
+         slides with charts and speaker notes; `offset` and `limit` page through the extraction. \
          Images (png, jpg, gif, webp, up to 3.75 MB) and PDFs (up to 20 MB) are returned \
-         for you to view; `offset` and `limit` do not apply to them. \
+         for you to view; a PDF above the limit, or on a model without PDF input, is \
+         extracted to text with `pdftotext`. `offset` and `limit` do not apply to them. \
          Relative paths resolve against the working directory."
     }
 
@@ -110,18 +121,39 @@ impl Tool for ReadTool {
             return ToolOutput::error(e);
         }
         let path: &std::path::Path = input.path.as_ref();
-        if let Ok(meta) = std::fs::metadata(path)
-            && let Some(media) = crate::mentions::media_block(path, &input.path, meta.len())
-        {
-            return match media {
-                Ok((label, block)) => ToolOutput { images: vec![block], ..ToolOutput::ok(label) },
-                Err(e) => ToolOutput::error(format!("{}: {e}", input.path)),
-            };
-        }
         let offset = input.offset.unwrap_or(1).max(1);
         let script = super::spill::for_script();
         let limit = input.limit.unwrap_or(if script { SCRIPT_LIMIT } else { DEFAULT_LIMIT }).clamp(1, MAX_OUTPUT_BYTES);
         let budget = if script || input.limit.is_some() { MAX_OUTPUT_BYTES } else { PREVIEW_BYTES };
+        if let Ok(meta) = std::fs::metadata(path) {
+            if super::office::is_office(path) {
+                let path_buf = path.to_path_buf();
+                let extracted = match tokio::task::spawn_blocking(move || super::office::extract(&path_buf)).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(e)) => return ToolOutput::error(format!("{}: {e}", input.path)),
+                    Err(e) => return ToolOutput::error(format!("{}: Office extraction failed: {e}", input.path)),
+                };
+                let page = ExtractedPage { offset, limit, budget, script };
+                return self.extracted_output(path, &input.path, extracted, &page);
+            }
+            let is_pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            if is_pdf && (!self.multimodal || meta.len() > crate::mentions::MAX_PDF_BYTES) {
+                let path_buf = path.to_path_buf();
+                let extracted = match tokio::task::spawn_blocking(move || super::office::extract_pdf_text(&path_buf)).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(e)) => return ToolOutput::error(format!("{}: {e}", input.path)),
+                    Err(e) => return ToolOutput::error(format!("{}: PDF text extraction failed: {e}", input.path)),
+                };
+                let page = ExtractedPage { offset, limit, budget, script };
+                return self.extracted_output(path, &input.path, extracted, &page);
+            }
+            if let Some(media) = crate::mentions::media_block(path, &input.path, meta.len()) {
+                return match media {
+                    Ok((label, block)) => ToolOutput { images: vec![block], ..ToolOutput::ok(label) },
+                    Err(e) => ToolOutput::error(format!("{}: {e}", input.path)),
+                };
+            }
+        }
         let window = match read_window(&input.path, offset, limit, budget).await {
             Ok(w) => w,
             Err(e) => return ToolOutput::error(e),
@@ -146,6 +178,38 @@ impl Tool for ReadTool {
                 }
             }
             Err(e) => ToolOutput::error(format!("{}: {e}", input.path)),
+        }
+    }
+}
+
+/// How much of an extracted document to render.
+struct ExtractedPage {
+    offset: usize,
+    limit: usize,
+    budget: usize,
+    script: bool,
+}
+
+impl ReadTool {
+    /// Formats text extracted from a binary document (Office or PDF) like a
+    /// text read, with line numbers and paging, without marking the binary
+    /// file as editable by `edit`/`write`.
+    fn extracted_output(&self, path: &std::path::Path, input_path: &str, text: String, page: &ExtractedPage) -> ToolOutput {
+        if text.trim().is_empty() {
+            return ToolOutput::ok(format!("({input_path} has no extractable text)"));
+        }
+        let total = text.lines().count();
+        let lines = text.lines().skip(page.offset - 1).take(page.limit);
+        match render(lines, page.offset, page.limit, total, page.budget) {
+            Ok((out, _)) => {
+                let notes = self.directory_notes(path);
+                if page.script && !notes.is_empty() {
+                    ToolOutput { notes: Some(notes), ..ToolOutput::ok(out) }
+                } else {
+                    ToolOutput::ok(out + &notes)
+                }
+            }
+            Err(e) => ToolOutput::error(format!("{input_path}: {e}")),
         }
     }
 }
@@ -427,5 +491,63 @@ mod tests {
     async fn missing_file_is_error() {
         let out = read_tool().run(json!({"path": "/definitely/not/here"})).await;
         assert!(out.is_error);
+    }
+
+    #[tokio::test]
+    async fn extracts_office_documents_with_line_numbers() {
+        use std::io::Cursor;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", options).unwrap();
+        zip.write_all(
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                <w:p><w:r><w:t>Summary</w:t></w:r></w:p>
+                <w:p><w:r><w:t>Second line</w:t></w:r></w:p>
+                <w:p><w:r><w:t>Third line</w:t></w:r></w:p>
+            </w:body></w:document>"#,
+        )
+        .unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let mut f = tempfile::Builder::new().suffix(".docx").tempfile().unwrap();
+        f.write_all(&bytes).unwrap();
+        let path = f.path().to_str().unwrap().to_string();
+
+        let out = read_tool().run(json!({"path": path})).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.starts_with("     1\tSummary\n     2\tSecond line\n     3\tThird line\n"), "{}", out.content);
+
+        let out = read_tool().run(json!({"path": path, "offset": 2, "limit": 1})).await;
+        assert!(out.content.starts_with("     2\tSecond line\n"), "{}", out.content);
+        assert!(out.content.contains("use offset=3 to continue"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn pdf_fallback_extracts_text_for_text_only_models() {
+        if crate::tools::office::extract_pdf_text(std::path::Path::new("/nonexistent")).is_err()
+            && !std::path::Path::new("/opt/homebrew/bin/pdftotext").exists()
+            && !std::path::Path::new("/usr/bin/pdftotext").exists()
+        {
+            return; // Poppler is not installed on this machine.
+        }
+        // Minimal one-page PDF with text "Hello Office" in Helvetica.
+        let pdf = "%PDF-1.4\n\
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 144]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n\
+4 0 obj<</Length 44>>stream\nBT /F1 18 Tf 20 80 Td (Hello Office) Tj ET\nendstream endobj\n\
+5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n\
+trailer<</Root 1 0 R>>\n%%EOF\n";
+        let mut f = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
+        f.write_all(pdf.as_bytes()).unwrap();
+        let path = f.path().to_str().unwrap().to_string();
+        let tool = ReadTool::new_with(FileTracker::default(), false);
+        let out = tool.run(json!({"path": path})).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("Hello Office"), "{}", out.content);
+        // Multimodal models still get the PDF block instead of text.
+        let out = read_tool().run(json!({"path": path})).await;
+        assert!(!out.is_error);
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0]["type"], "document");
     }
 }

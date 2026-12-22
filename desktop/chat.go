@@ -106,7 +106,12 @@ func (a *app) assistantRow(it *chatItem) {
 		if it.md == nil {
 			it.md = a.markdownFor(it)
 		}
-		markdown.Stream(it.Text, it.Done, it.md).Style(s.MinWidth(0))
+		view := markdown.Stream(it.Text, it.Done, it.md)
+		view.Style(s.MinWidth(0))
+		it.mdView = view
+		ui.Show(func() bool { return len(it.Files.Get()) > 0 }, func() {
+			ui.Dynamic(func() { a.deliveredFilesRow(it) })
+		})
 	})
 }
 
@@ -123,9 +128,7 @@ func (a *app) activityRow(it *chatItem) {
 	chatRowWrap(4, 4, func() {
 		ui.Column().Style(s.MinWidth(0), s.Gap(4)).Children(func() {
 			ui.Button("").Label("执行记录").Style(quietButtonStyle, s.Width(s.Fill),
-				s.Justify(s.Start), s.Align(s.Center), s.Gap(8), s.Padding(5, 8), s.Radius(8),
-				s.BorderWidth(1), s.BorderColor(hairline), s.Background(s.Palette.Surface),
-				s.Hover(s.Background(s.Palette.SurfaceHover))).
+				s.Justify(s.Start), s.Align(s.Center), s.Gap(8), s.Padding(5, 8), s.Radius(8)).
 				OnClick(func() {
 					a.holdTranscript(it)
 					it.ActivityOpen.Update(func(open bool) bool { return !open })
@@ -281,7 +284,11 @@ func (a *app) toolCard(it *chatItem) {
 						ui.DynamicOn(it.ToolState.Get, func(state string) {
 							a.fileDiffBody(it)
 							if state == "done" && it.FilePath != "" {
-								ui.Row().Style(s.Justify(s.End)).Children(func() {
+								ui.Row().Style(s.Justify(s.End), s.Gap(4), s.Align(s.Center)).Children(func() {
+									if path, _, ok := existingFile(a.workspace.Peek(), it.FilePath); ok {
+										ui.Button("预览").Tooltip("预览文件").Style(pickerStyle).OnClick(func() { a.previewLocalFile(path) })
+										ui.Button("在访达中显示").Tooltip("在访达中显示").Style(pickerStyle).OnClick(func() { a.revealLocalFile(path) })
+									}
 									ui.Button("审阅此改动").Style(pickerStyle).OnClick(func() { a.review.Set(it) })
 								})
 							}

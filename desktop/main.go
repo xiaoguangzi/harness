@@ -282,7 +282,6 @@ func main() {
 		a.notificationSink = func(notice notificationNotice) {
 			if !a.systemNotificationsSupported() {
 				a.notifyAttention(notice)
-				a.win.FlashFrame(true)
 				return
 			}
 			id := notificationID(notice)
@@ -317,7 +316,6 @@ func main() {
 						log.Printf("show desktop notification: %v", err)
 					}
 					a.notifyAttention(notice)
-					a.post(func() { a.win.FlashFrame(true) })
 				}
 			}()
 		}

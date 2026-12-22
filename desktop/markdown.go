@@ -42,7 +42,8 @@ func (a *app) configureMarkdown() {
 }
 
 // markdownFor gives one assistant row its own options, so a code block's
-// disclosure knows which transcript row it belongs to.
+// disclosure and a file path's link know which transcript row they belong
+// to.
 func (a *app) markdownFor(it *chatItem) *markdown.Options {
 	return &markdown.Options{
 		Theme:          a.md.Theme,
@@ -50,6 +51,10 @@ func (a *app) markdownFor(it *chatItem) *markdown.Options {
 		ShareSelection: a.md.ShareSelection,
 		Reveal:         a.md.Reveal,
 		CodeBlock:      func(block *markdown.CodeBlockView) { a.codeBlock(it, block) },
+		CodeLink:       func(code string) (string, bool) { return a.codeLink(code) },
+		OnLink:         func(dest string) { a.openLink(it, dest) },
+		LinkMenu:       func(m *ui.Menu, dest string) { a.linkMenu(m, dest) },
+		Preview:        func(dest string) func(ui.Element) { return a.linkPreview(dest) },
 	}
 }
 

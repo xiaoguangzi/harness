@@ -1,5 +1,9 @@
 /target
 
+# Python runtime/evaluation artifacts
+**/__pycache__/
+*.py[cod]
+
 # Local model gateway config; holds API keys
 /.harness/providers.json
 

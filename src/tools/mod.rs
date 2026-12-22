@@ -11,6 +11,7 @@ mod edit;
 pub mod fork;
 mod glob;
 mod grep;
+pub mod office;
 mod read;
 pub mod shells;
 pub mod snapshot;
@@ -168,11 +169,20 @@ pub trait Tool: Send + Sync {
 
 /// Name-keyed set of tools. A `BTreeMap` keeps the tool list order stable
 /// across requests, which keeps the prompt-cache prefix stable.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     /// The tracker the file tools share, if they are registered.
     files: Option<FileTracker>,
+    /// Whether the conversation's model accepts images and PDFs; `read`
+    /// extracts PDF text instead of returning a document block when false.
+    multimodal: bool,
+}
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self { tools: BTreeMap::new(), files: None, multimodal: true }
+    }
 }
 
 impl ToolRegistry {
@@ -205,11 +215,28 @@ impl ToolRegistry {
         registry
     }
 
+    /// Tells `read` whether the conversation's model accepts images and PDFs.
+    /// When false, `read` extracts PDF text instead of returning a document
+    /// block. Rebuilds `code` when the flag changes, so its `read` matches.
+    pub fn set_multimodal(&mut self, on: bool) {
+        if self.multimodal == on {
+            return;
+        }
+        self.multimodal = on;
+        let files = self.files.clone().unwrap_or_default();
+        if self.get("read").is_some() {
+            self.register(ReadTool::new_with(files, on));
+        }
+        if self.get(code::NAME).is_some() {
+            self.register(code::CodeTool::new(self));
+        }
+    }
+
     /// Gives the file tools present (`read`, `edit`, `write`) the tracker
     /// `files`, e.g. a subagent's own.
     pub fn track_files(&mut self, files: &FileTracker) {
         if self.get("read").is_some() {
-            self.register(ReadTool::new(files.clone()));
+            self.register(ReadTool::new_with(files.clone(), self.multimodal));
         }
         if self.get("edit").is_some() {
             self.register(EditTool::new(files.clone()));

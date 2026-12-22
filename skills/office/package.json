@@ -1,0 +1,13 @@
+{
+  "name": "harness-office-runtime",
+  "private": true,
+  "description": "Node dependencies for the user-level harness Office skills",
+  "dependencies": {
+    "docx": "^9.5.1",
+    "pptxgenjs": "^4.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-icons": "^5.0.0",
+    "sharp": "^0.34.0"
+  }
+}

@@ -182,6 +182,7 @@ func TestConcurrentHarnessConversations(t *testing.T) {
 	}
 	arrived := make(chan string, 4)
 	release := make(chan struct{})
+	finish := make(chan struct{})
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Messages json.RawMessage }
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -205,13 +206,26 @@ func TestConcurrentHarnessConversations(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, `data: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":5,"output_tokens":0}}}
+		fmt.Fprint(w, `data: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":5,"output_tokens":0}}}
 
-data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
 
-data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"reply-%s"}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private"}}
 
-data: {"type":"content_block_stop","index":0}
+`)
+		w.(http.Flusher).Flush()
+		select {
+		case <-finish:
+		case <-r.Context().Done():
+			return
+		}
+		fmt.Fprintf(w, `data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"reply-%s"}}
+
+data: {"type":"content_block_stop","index":1}
 
 data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
 
@@ -254,7 +268,14 @@ data: {"type":"message_stop"}
 			t.Fatalf("concurrent model requests from %v, expected both projects", seen)
 		}
 	}
+	pump(func() bool { return a.status.Peek().Progress.phase == "waiting" })
 	close(release)
+	// No visible text yet. The desktop must update before the model finishes.
+	pump(func() bool { return a.status.Peek().Progress.phase == "thinking" })
+	if a.status.Peek().Progress.received == 0 || a.assistant != nil {
+		t.Fatal("missing byte count or premature assistant message")
+	}
+	close(finish)
 	for i, name := range []string{"beta", "alpha"} {
 		a.switchProject(list[1-i])
 		pump(func() bool {

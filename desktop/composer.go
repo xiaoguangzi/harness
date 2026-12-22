@@ -29,6 +29,7 @@ func (a *app) composer() {
 			})
 			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 				a.iconButton(iconAttach, "引用文件…", a.attachFiles)
+				a.projectPicker()
 				a.modelPicker()
 				a.modePicker()
 				a.contextMeter()
@@ -235,6 +236,50 @@ func (a *app) previewDraftImage(n int) {
 	if start >= 0 {
 		a.gallery.Set(&imageGallery{images: items, start: start})
 	}
+}
+
+// projectPicker names the active project and lets the composer switch to
+// another open project, or open a new one, without leaving the message box.
+func (a *app) projectPicker() ui.Element {
+	name := func() string {
+		a.activeProjectKeySig.Get()
+		if p := a.activeProject(); p != nil {
+			return projectLabel(p, p.dirSig.Get())
+		}
+		return "项目"
+	}
+	btn := ui.Button("").Label("当前项目").
+		Tooltip(func() string {
+			a.activeProjectKeySig.Get()
+			if p := a.activeProject(); p != nil {
+				return "当前项目：" + p.dirValue() + "（点击切换）"
+			}
+			return "选择项目"
+		}).
+		Style(pickerStyle, quietButtonStyle, s.Gap(5), s.MaxWidth(170), s.MinWidth(0)).
+		Children(func() {
+			ui.Icon(iconFolder).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+			ui.Text(name).Style(s.FontSize(12), s.SingleLine(true), s.MinWidth(0)).TooltipTruncated()
+			ui.Icon(iconChevronDown).Style(s.Width(11), s.Height(11), mutedStyle)
+		})
+	return btn.PopoverMenuButton(func(m *ui.Menu) {
+		projects := a.allProjects()
+		active := a.activeProject()
+		for _, p := range projects {
+			p := p
+			dir := p.dirSig.Peek()
+			item := m.Item(projectLabel(p, dir)).Checked(active == p).
+				OnClick(func() { a.pickProject(p) })
+			if !p.independent {
+				item.Subtitle(dir)
+			}
+		}
+		if len(projects) > 0 {
+			m.Separator()
+		}
+		m.Item("打开项目…").Subtitle("添加已有的项目文件夹").OnClick(a.chooseWorkspace)
+		m.Item("独立会话").Subtitle("在独立的目录中开始会话").OnClick(a.newIndependentWorkspace)
+	}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideTop}})
 }
 
 func (a *app) openModelPicker() {

@@ -22,6 +22,7 @@ import (
 // statusInfo is the selected task's head: what it is called, how it runs,
 // and whether it is waiting.
 type statusInfo struct {
+	Progress           requestProgress
 	ID                 int64
 	Title              string
 	Agent              string
@@ -94,6 +95,7 @@ type chatItem struct {
 	CallID      string
 	FilePath    string // workspace-relative review key for a valid edit or write
 	Attachments *ui.Signal[[]toolAttachment]
+	Files       *ui.Signal[[]deliveredFile] // existing files named in an assistant reply
 
 	// Only the first grouped tool in a consecutive run owns the activity row.
 	Activity     *ui.Signal[[]*chatItem]
@@ -121,7 +123,8 @@ type chatItem struct {
 	Custom    *ui.Signal[string]
 	Sub       *ui.Signal[subagentState]
 
-	md *markdown.Options // assistant row's options, kept so images stay cached
+	md     *markdown.Options     // assistant row's options, kept so images stay cached
+	mdView *markdown.ViewElement // assistant row's view, for heading anchors
 }
 
 func newChatItem(kind string) *chatItem {
@@ -131,6 +134,7 @@ func newChatItem(kind string) *chatItem {
 		Done:        ui.NewSignal(false),
 		Result:      ui.NewSignal(""),
 		Attachments: ui.NewSignalFunc[[]toolAttachment](nil, nil),
+		Files:       ui.NewSignalFunc[[]deliveredFile](nil, deliveredFilesEqual),
 		ToolState:   ui.NewSignal("pending"),
 		Open:        ui.NewSignal(false),
 		Perm:        ui.NewSignal(permState{}),
@@ -364,6 +368,10 @@ type app struct {
 	notificationDenied         *ui.Signal[bool]
 	notificationSupportCheck   func() bool
 	openSystemSettings         func() error
+	previewFileHook            func(string) error
+	openFileHook               func(string) error
+	revealFileHook             func(string)
+	openExternalHook           func(string) error
 	desktopPrefPath            string
 	notificationSink           func(notificationNotice)
 	notificationFallbackSink   func(notificationNotice)
@@ -423,7 +431,7 @@ func newApp(opts backendOptions) *app {
 		tasks:                ui.NewSignalFunc[[]TaskSummary](nil, nil),
 		sessions:             ui.NewSignalFunc[[]SessionSummary](nil, nil),
 		selected:             ui.NewSignal(int64(0)),
-		status:               ui.NewSignalFunc(statusInfo{}, statusInfoEqual),
+		status:               ui.NewSignal(statusInfo{}),
 		clock:                ui.NewSignal(int64(0)),
 		items:                ui.NewSignalFunc[[]*chatItem](nil, nil),
 		review:               ui.NewSignal[*chatItem](nil),
@@ -560,6 +568,10 @@ func newApp(opts backendOptions) *app {
 	}
 	a.notificationsEnabled.Store(true)
 	a.pendingNotificationProject.Store("")
+	a.previewFileHook = mygo.Shell.PreviewItem
+	a.openFileHook = mygo.Shell.OpenPath
+	a.revealFileHook = mygo.Shell.ShowItemInFolder
+	a.openExternalHook = mygo.Shell.OpenExternal
 	a.changes = ui.NewMemoFunc(func() []*chatItem {
 		var changes []*chatItem
 		for _, it := range a.items.Get() {
@@ -669,10 +681,6 @@ func newApp(opts backendOptions) *app {
 	}, slices.Equal[[]statusItem])
 	a.configureMarkdown()
 	return a
-}
-
-func statusInfoEqual(x, y statusInfo) bool {
-	return x.ID == y.ID && x.Title == y.Title && x.Agent == y.Agent && x.Model == y.Model && x.Effort == y.Effort && x.SubagentModel == y.SubagentModel && x.Status == y.Status && x.Mode == y.Mode && x.SessionID == y.SessionID && x.Active == y.Active && x.Pending == y.Pending && x.PendingPermissions == y.PendingPermissions && x.PendingQuestions == y.PendingQuestions && x.Turns == y.Turns && x.Started == y.Started && x.LastElapsed == y.LastElapsed && x.ContextUsed == y.ContextUsed && x.ContextWindow == y.ContextWindow
 }
 
 // agentItemsEqual compares the agent list by name, as AgentInfo is not
@@ -1213,7 +1221,30 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		return
 	}
 	a.loadingChat.Set(false)
-	switch asString(ev["type"]) {
+	kind := asString(ev["type"])
+	switch kind {
+	case "request_progress":
+		st := a.status.Peek()
+		st.Progress = requestProgress{
+			phase: asString(ev["phase"]), received: asInt64(ev["received_bytes"]), at: asInt64(ev["at"]),
+		}
+		a.status.Set(st)
+		return
+	case "retry":
+		a.finishAssistant()
+		st := a.status.Peek()
+		if st.Progress.phase != "" {
+			st.Progress = requestProgress{phase: "retry"}
+			a.status.Set(st)
+		}
+	case "user", "wake", "tool_call", "done", "error", "cancelled", "reset", "waiting", "compact_start":
+		st := a.status.Peek()
+		if st.Progress.phase != "" {
+			st.Progress = requestProgress{}
+			a.status.Set(st)
+		}
+	}
+	switch kind {
 	case "user":
 		a.finishAssistant()
 		it := newChatItem("user")
@@ -1448,7 +1479,11 @@ func (a *app) ensureAssistant() {
 
 func (a *app) finishAssistant() {
 	if a.assistant != nil {
-		a.assistant.Done.Set(true)
+		it := a.assistant
+		it.Done.Set(true)
+		if text := it.Text.Peek(); strings.TrimSpace(text) != "" {
+			it.Files.Set(deliveredFiles(a.workspace.Peek(), text))
+		}
 		a.assistant = nil
 		a.replyText.Reset()
 	}

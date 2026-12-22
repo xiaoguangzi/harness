@@ -30,3 +30,4 @@ serde_yaml_ng = "0.10"
 zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 tar = "0.4"
 fs2 = "0.4"
+roxmltree = "0.21.3"

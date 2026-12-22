@@ -45,6 +45,21 @@ func (l projectLists) conversations(query string) []projectConversation {
 	return rows
 }
 
+// projectLabel names a project in the sidebar and the composer: the folder
+// name (or the path when it has none), and 独立会话 for the isolated one.
+func projectLabel(p *project, dir string) string {
+	if p == nil {
+		return ""
+	}
+	if p.independent {
+		return "独立会话"
+	}
+	if name := workspaceName(dir); name != "" {
+		return name
+	}
+	return dir
+}
+
 // Every sidebar action belongs to its source project, even when several
 // servers have a task numbered 1. A refused switch cancels the action.
 func (a *app) inProject(p *project, action func()) func() {

@@ -146,11 +146,13 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 
 ## 桌面端
 
-`desktop/` 是用 Go 和 [MyGo](https://github.com/egoist/mygo) 写的原生桌面客户端，界面由 MyGo 自己绘制，不含 webview，也没有 JavaScript 前端。它可以同时打开多个项目，每个项目有自己的 `harness --web` 服务器（启动时带上 `--server` 的项目则连接到已运行的服务器）；切换项目会保留各自的任务、当前对话、草稿和模型选择，后台项目的任务继续运行。用 ⌘O 或侧栏的「+ 打开项目…」可一次添加多个文件夹。按回车发送后，即使项目仍显示「发送中」，也可以立即切换到其他项目发起并行对话。多个项目同时打开时，侧栏按项目列出最近五条对话，运行中和待处理的任务优先显示。点「展开显示」查看更多，点任意对话直接进入所属项目。右键项目可关闭，下次本地启动会恢复各项目的会话列表。桌面端流式显示任务的 Markdown 回复、可折叠的工具卡片、权限按钮和 `ask_user_question` 表单，在输入框的模型与权限选择旁显示上下文窗口用量，在输入框状态行、任务头部和侧栏显示运行中任务已经持续的时间，并在对话记录和历史会话列表中保留完成后的耗时，还能在输入框中开始、继续和停止任务。应用保持单实例并带有原生菜单。
+`desktop/` 是用 Go 和 [MyGo](https://github.com/egoist/mygo) 写的原生桌面客户端，界面由 MyGo 自己绘制，不含 webview，也没有 JavaScript 前端。它可以同时打开多个项目，每个项目有自己的 `harness --web` 服务器（启动时带上 `--server` 的项目则连接到已运行的服务器）；切换项目会保留各自的任务、当前对话、草稿和模型选择，后台项目的任务继续运行。用 ⌘O 或侧栏的「+ 打开项目…」可一次添加多个文件夹。按回车发送后，即使项目仍显示「发送中」，也可以立即切换到其他项目发起并行对话。多个项目同时打开时，侧栏按项目列出最近五条对话，运行中和待处理的任务优先显示，每个项目行都有自己的「新对话」按钮。点「展开显示」查看更多，点任意对话直接进入所属项目；输入框里的项目选择器可以切换或打开项目，新对话的草稿会随之进入所选项目。右键项目可关闭，下次本地启动会恢复各项目的会话列表。桌面端流式显示任务的 Markdown 回复、可折叠的工具卡片、权限按钮和 `ask_user_question` 表单，把回复中存在的文件路径变成可点击的 Quick Look 预览入口，并在回复下方以 **交付文件** 列出交付的 Office、PDF 和 Markdown 文档，在输入框的模型与权限选择旁显示上下文窗口用量，在输入框状态行、任务头部和侧栏显示运行中任务已经持续的时间，并在对话记录和历史会话列表中保留完成后的耗时，还能在输入框中开始、继续和停止任务。应用保持单实例并带有原生菜单。
+
+输入框上方的状态行会显示等待首包、接收响应、模型思考、生成工具参数、生成回复和等待重试等阶段。已接收的字节数包含响应流中的保活消息，每次请求或重试会重新计数。连续 10 秒没有新数据时，状态行会显示已等待的时间。
 
 任务完成或出错时，应用会发送桌面通知；有操作待批准或问题待回答时，也会按任务归并提醒，所有已打开项目都适用。点击通知会切换到对应项目，打开该任务并定位到最新内容。macOS 需运行打包后的 `.app`，并在系统设置中允许 Harness 发送通知；系统通知不可用或被拒绝时，应用会改用界面提示并提醒窗口注意。**设置 → 通知** 可以开关桌面通知、查看系统权限状态、打开 macOS 通知设置并发送测试通知；偏好保存在本机（macOS 为 `~/Library/Application Support/Harness/preferences.json`），不写入 harness 的 `settings.json`，改动立即生效。
 
-窗口在浅色和深色下都使用暖纸色底配单一的余烬色强调色；侧栏另有一层自己的纸色背景，Harness 标记是渐变的字母徽标，次要操作使用安静的文字按钮。
+窗口在浅色下使用暖纸色底、深色下使用中性墨色底，配单一的余烬色强调色；侧栏与主画布只有很轻的层次差别，Harness 标记是渐变的字母徽标，次要操作使用安静的文字按钮。
 
 终端和浏览器控制台能做的，桌面端都能做：输入框可以选择**模型**、**思考强度**和**子代理模型**（与 CLI 的 `/model` 一致），并可用 **worktree** 复选框让新会话在独立的 worktree 中运行；`/` 打开命令菜单——内置命令、技能、`/model <模型>` 和 `/effort <级别>`；`@` 按 git 索引补全项目文件——两者都与 CLI 的菜单对齐；**Ctrl+V** 把剪贴板中的图片粘贴进草稿，与 REPL 一致：图片以 `[Image #n]` 占位，随消息发送，只要占位符还在；输入框和发送后的用户消息都会显示可点击的缩略图，点开即可查看大图，回放历史会话时也会显示。**文件 → 设置…**（⌘,）打开两栏设置对话框——左侧分组导航，右侧每节的设置以卡片排列，底部固定保存栏显示配置文件路径——在应用内编辑配置文件：供应商与模型、MCP 服务（表单或粘贴 JSON 均可）、插件浏览器——已安装插件的启停、配置与卸载，市场管理，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置——还有服务器报告的 skills、agents 和工具。
 
@@ -275,9 +277,10 @@ harness --advisor opus                  # 仅本次运行
 | `@src/` | 目录列表 |
 | `@screenshot.png`（png/jpg/gif/webp） | 图片 |
 | `@spec.pdf` | PDF 作为文档 |
+| `@report.docx` / `@budget.xlsx` / `@deck.pptx` | 带行号的提取文本（标题、段落、表格、含公式与缓存值的单元格、幻灯片及图表和备注） |
 | `@"name with spaces.txt"` | 带引号的路径 |
 
-提及可以出现在句中且无需空格（`看看@src/main.rs的代码`）；尾部标点会被忽略。只有真实存在的路径才会被附加，紧跟在电子邮件风格字符之后的 `@` 会被原样保留，因此 `me@example.com` 仍是普通文本。在 REPL 中，输入 `@` 会在提示符下方打开文件菜单：先列出当前目录，然后随输入搜索项目文件（git 仓库中是 `git ls-files` 的输出，仓库外则遍历目录），最佳匹配优先（路径前缀、文件名、子串，然后模糊匹配）。↑/↓ 选择，Tab 或 Enter 填入路径，目录会保持打开以列出其中条目。被 git 忽略的条目默认隐藏，除非你输入到该目录里（`@target/`）。附加的文本文件会计入已读，满足 `edit` 和 `write` 工具的要求（只附加部分内容时，即按行范围或超过行数上限，只满足 `edit`）。REPL 还会在 `~/.harness/history` 中保存行编辑历史。
+Office 文件（Word、Excel、PowerPoint，以及旧格式/OpenDocument 的 `.doc`/`.xls`/`.ppt`/`.odt`/`.ods`/`.odp`/`.rtf`；在安装了 LibreOffice 且沙箱关闭时先转换，开启沙箱时先用 `bash` 转换）同样由 `read` 的原生提取器读取，带行号并支持 `offset`/`limit` 分页；不会把它们标记为已读以便 `edit`/`write` 改写。超过 20 MB 的 PDF，或在 `multimodal` 关闭的模型上读取的 PDF，会退回到用 `pdftotext` 提取文本，而不是发送文档块。提及可以出现在句中且无需空格（`看看@src/main.rs的代码`）；尾部标点会被忽略。只有真实存在的路径才会被附加，紧跟在电子邮件风格字符之后的 `@` 会被原样保留，因此 `me@example.com` 仍是普通文本。在 REPL 中，输入 `@` 会在提示符下方打开文件菜单：先列出当前目录，然后随输入搜索项目文件（git 仓库中是 `git ls-files` 的输出，仓库外则遍历目录），最佳匹配优先（路径前缀、文件名、子串，然后模糊匹配）。↑/↓ 选择，Tab 或 Enter 填入路径，目录会保持打开以列出其中条目。被 git 忽略的条目默认隐藏，除非你输入到该目录里（`@target/`）。附加的文本文件会计入已读，满足 `edit` 和 `write` 工具的要求（只附加部分内容时，即按行范围或超过行数上限，只满足 `edit`）。REPL 还会在 `~/.harness/history` 中保存行编辑历史。
 
 ### 粘贴图片
 
@@ -677,6 +680,17 @@ description: Draft release notes from the git log. Use when asked for a changelo
 
 Claude Code 的命令（技能的旧形式）同样可用：`.harness/commands/`、`.claude/commands/` 或 `~` 下同名目录（靠前的优先）中的每个 Markdown 文件都以 `/<文件名>` 运行，子目录会多一段（`frontend/component.md` 是 `/frontend:component`）。它们支持相同的 frontmatter（没有 `description` 时用第一行作为说明）和占位符；除非设置 `disable-model-invocation`，模型也能通过 `skill` 工具加载它们。技能与命令重名时技能优先。
 
+### Office 文档
+
+Word、Excel、PowerPoint 和 PDF 能力以四个用户级技能的形式放在 `~/.harness/skills/{docx,xlsx,pptx,pdf}`，所有项目都能用。它们的源码（改编自 [anthropics/skills](https://github.com/anthropics/skills)，Apache-2.0）在本仓库的 `skills/office/`；请在**沙箱外**安装或更新：
+
+```bash
+python3 skills/office/install.py            # Python venv、Node 模块、辅助脚本和技能
+python3 skills/office/install.py --system   # 同时 brew install poppler、pandoc 和 LibreOffice
+```
+
+安装脚本可重复运行。它创建 `~/.harness/office/venv`（Python 3.12，含 `python-docx`、`openpyxl`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`pypdfium2` 和 `markitdown`）、`~/.harness/office/node`（`docx`、`pptxgenjs`、`react-icons`、`sharp`），以及 `env.sh`、`doctor.py` 和 `render.py`。每个技能在 bash 命令开头执行 `source "$HOME/.harness/office/env.sh"`，因此依赖全部预装，沙箱关闭网络时也能用；`render.py` 把任意 Office 文件或 PDF 转成逐页 JPEG（LibreOffice + pypdfium2）交给模型的 `read` 做视觉检查，`doctor.py` 报告缺失依赖。脚本通过 `${CLAUDE_SKILL_DIR}` 调用，模型先用 `write` 写生成脚本再运行。`python3 skills/office/eval.py` 运行端到端评测（每种格式一个真实产物、schema 校验、公式重算、中文文本提取、非空白页面渲染且符合 read 图片大小限制），`--keep DIR` 保留产物。上游版本、本地改动和 OfficeCLI 评估见 `skills/office/README.md`。
+
 ## 子代理（Subagents）
 
 用 `harness --agent NAME` 或在 Web 界面选择代理。定义可设置 `maxTurns`、`background`、`color`、`skills`（预加载说明）及 `memory`（`.harness` 下的 `user`、`project` 或 `local` 范围）。自定义主代理可用 `initialPrompt` 追加初始提示，插件代理忽略该项。未带提供商前缀的 Claude 模型名沿用已配置的模型。取消流式请求后保留已显示的回答。
@@ -883,7 +897,8 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
 - `src/tools/` — `Tool` trait、注册表和 `FileTracker`（共享的读/改/写状态）
   - `bash.rs` — 通过 `bash -c` 运行命令（超时、大输出经 `spill.rs` 保存）；拒绝自行修改文件的命令（写文件的内联 Python/Node/Perl 脚本、`sed -i`、写入文件的 heredoc 或 `echo`），这些修改应走 `edit` / `write`
   - `code/` — `code` 工具（code mode）：工具本身与可调用的工具、超时、带上调用所返回图片的结果（`mod.rs`）；单独线程上持久的 QuickJS 上下文，带 `tools`、`print` 和 `ALL_TOOLS`（`engine.rs`）
-  - `read.rs` — 读取文本文件并带行号（`offset` / `limit` 分页），或读取图片、PDF 供模型查看
+  - `read.rs` — 读取文本文件并带行号（`offset` / `limit` 分页）、提取 Office 文档文本，或读取图片、PDF 供模型查看（PDF 可用 `pdftotext` 回退提取文本）
+  - `office.rs` — 原生 OOXML 提取（docx/xlsx/pptx 的表格、公式与缓存值、日期、图表、备注、批注）、经 LibreOffice 的旧格式/OpenDocument 转换，以及 PDF 文本提取
   - `edit.rs` — 把文件中一段精确且唯一的文本替换掉（`replace_all` 则替换全部出现），修改的开销只取决于改动本身；唯一的局部匹配可直接编辑，同一次回复中对同一文件的多个修改按顺序生效
   - `write.rs` — 原子地创建或覆盖文件（写临时文件再重命名）；已存在的文件必须先被完整读取且此后未被修改
   - `scheduling.rs` — 共享工作区、文件及显式资源的执行锁

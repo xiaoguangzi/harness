@@ -8,6 +8,41 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// Each HTTP attempt has its own byte count. Use the server timestamp so
+// reconnecting and replaying old events cannot make a stalled stream look live.
+type requestProgress struct {
+	phase    string
+	received int64
+	at       int64
+}
+
+func (p requestProgress) label(now int64) string {
+	var label string
+	switch p.phase {
+	case "waiting":
+		return "正在等待首包"
+	case "retry":
+		return "等待重试"
+	case "receiving":
+		label = "正在接收响应"
+	case "thinking":
+		label = "模型正在思考"
+	case "tool_input":
+		label = "正在生成工具参数"
+	case "text":
+		label = "正在生成回复"
+	default:
+		return "正在处理请求"
+	}
+	if p.received > 0 {
+		label += " · 已接收 " + formatFileSize(p.received)
+	}
+	if idle := now - p.at; p.at > 0 && idle >= 10 {
+		label += " · " + formatElapsed(idle) + "未收到新数据"
+	}
+	return label
+}
+
 type turnActivity struct {
 	label  string
 	prompt *chatItem
@@ -52,7 +87,7 @@ func (a *app) currentActivity() turnActivity {
 		return turnActivity{label: fmt.Sprintf("等待 %d 个后台任务", st.Pending)}
 	case st.Status == "waiting":
 		return turnActivity{label: "等待任务继续"}
-	case writing:
+	case writing && st.Progress.phase == "":
 		return turnActivity{label: "正在生成回复"}
 	case running > 1:
 		return turnActivity{label: fmt.Sprintf("正在执行 %d 项工具调用", running)}
@@ -63,7 +98,7 @@ func (a *app) currentActivity() turnActivity {
 		}
 		return turnActivity{label: label}
 	default:
-		return turnActivity{label: "正在处理请求"}
+		return turnActivity{label: st.Progress.label(a.clock.Get())}
 	}
 }
 

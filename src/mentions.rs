@@ -31,7 +31,7 @@ const MAX_TEXT_LINES: usize = 2000;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 /// The API takes images up to 5 MB in base64.
 pub const MAX_IMAGE_BYTES: u64 = 3_932_160;
-const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 500;
 const TRAILING_PUNCTUATION: &[char] = &[',', '.', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '，', '。', '；', '：', '！', '？', '）'];
 
@@ -198,7 +198,39 @@ fn attach(mention: &Mention, files: &FileTracker) -> Result<Attachment, String> 
         blocks.push(block);
         return Ok(Attachment { label, blocks });
     }
+    if let Some(kind) = crate::tools::office::kind_for(path) {
+        return attach_office(mention, kind);
+    }
     attach_text(mention, meta.len(), files)
+}
+
+/// An Office document's extracted text as an attachment block, like
+/// [`attach_text`] but without marking the binary file as read for writing.
+fn attach_office(mention: &Mention, kind: crate::tools::office::Kind) -> Result<Attachment, String> {
+    let path = Path::new(&mention.path);
+    let text = crate::tools::office::extract(path)?;
+    let total = text.lines().count();
+    let (body, label, attr) = match mention.lines {
+        Some((start, end)) => {
+            let body = number_lines(&text, start, end - start + 1)?;
+            let end = end.min(total);
+            (body, format!("{} ({}, lines {start}-{end})", mention.path, kind.label()), format!(" lines=\"{start}-{end}\""))
+        }
+        None if text.trim().is_empty() => {
+            ("(no extractable text)\n".to_string(), format!("{} ({}, empty)", mention.path, kind.label()), String::new())
+        }
+        None => {
+            let body = number_lines(&text, 1, MAX_TEXT_LINES)?;
+            (body, format!("{} ({}, {} lines)", mention.path, kind.label(), total), String::new())
+        }
+    };
+    Ok(Attachment {
+        label,
+        blocks: vec![json!({
+            "type": "text",
+            "text": format!("<file path=\"{}\"{attr}>\n{body}</file>", mention.path),
+        })],
+    })
 }
 
 /// An image (png, jpg, gif, webp) or PDF file as a content block, with a
@@ -432,6 +464,32 @@ mod tests {
             // A missing file is not shortened into an existing one.
             assert!(expand("@a.rsx", &FileTracker::default()).attachments.is_empty());
             assert_eq!(expand("@中文.md", &FileTracker::default()).attachments.len(), 1);
+        });
+    }
+
+    #[test]
+    fn attaches_office_documents_as_extracted_text() {
+        use std::io::{Cursor, Write};
+        in_temp_dir(|_| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("word/document.xml", options).unwrap();
+            zip.write_all(
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                    <w:p><w:r><w:t>Quarterly report</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>Revenue up</w:t></w:r></w:p>
+                </w:body></w:document>"#,
+            )
+            .unwrap();
+            std::fs::write("report.docx", zip.finish().unwrap().into_inner()).unwrap();
+            let files = FileTracker::default();
+            let e = expand("summarize @report.docx", &files);
+            assert!(e.warnings.is_empty(), "{:?}", e.warnings);
+            assert_eq!(e.attachments.len(), 1);
+            assert_eq!(e.attachments[0].label, "report.docx (Word document, 2 lines)");
+            let text = e.attachments[0].blocks[0]["text"].as_str().unwrap();
+            assert!(text.contains("     1\tQuarterly report\n     2\tRevenue up\n"), "{text}");
+            assert!(!text.contains('\u{0}'));
         });
     }
 
