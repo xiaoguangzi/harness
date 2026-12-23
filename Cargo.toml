@@ -31,3 +31,4 @@ zip = { version = "4.6", default-features = false, features = ["deflate-flate2"]
 tar = "0.4"
 fs2 = "0.4"
 roxmltree = "0.21.3"
+rust_xlsxwriter = "0.107.0"

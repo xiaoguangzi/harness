@@ -1116,9 +1116,17 @@ async fn task_events(
     let live = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.ok().map(|item| (item, rx))
     });
+    // Only transcript viewers request thinking text. Other clients keep
+    // their original event stream and can resume using the same event IDs.
+    let thinking = headers.get("x-harness-thinking").is_some_and(|v| v == "1");
     let stream = futures::stream::iter(backlog)
         .chain(live)
-        .map(|(seq, event)| Ok(Event::default().id(seq.to_string()).data(&*event)));
+        .filter(move |event| futures::future::ready(thinking || !event.thinking))
+        .map(|event| {
+            Ok(Event::default()
+                .id(event.seq.to_string())
+                .data(&*event.data))
+        });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 

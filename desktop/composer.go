@@ -16,48 +16,50 @@ import (
 func (a *app) composer() {
 	ui.Column().Style(composerStyle).Children(func() {
 		a.turnProgress()
-		ui.Column().Style(composerCardStyle).Children(func() {
-			ui.Show(func() bool {
-				items := a.compItems.Get()
-				return len(items) > 0 && !a.compDismissed.Get()
-			}, func() {
-				a.completionMenu()
-			})
-			a.draftAttachments()
-			ui.For(func() []uint64 { return []uint64{a.draftEditor.Get()} }, func(key uint64) uint64 { return key }, func(uint64) {
-				a.composerField()
-			})
-			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
-				a.iconButton(iconAttach, "引用文件…", a.attachFiles)
-				a.projectPicker()
-				a.modelPicker()
-				a.modePicker()
-				a.contextMeter()
-				ui.Show(func() bool { return a.selected.Get() == 0 }, func() {
-					ui.Checkbox(a.worktreeChoice, "worktree").
-						Style(s.FontSize(12)).
-						Tooltip("在独立的 git worktree 和分支里运行这个任务，不改动当前检出")
+		ui.Column().Style(composerCardStyle).
+			OnFileDrop(func(paths []string) { a.addFileReferences(paths) }).
+			Children(func() {
+				ui.Show(func() bool {
+					items := a.compItems.Get()
+					return len(items) > 0 && !a.compDismissed.Get()
+				}, func() {
+					a.completionMenu()
 				})
-				ui.Box().Style(s.Grow(1))
-				ui.Show(a.busy.Get, func() { ui.Spinner() })
-				ui.Show(a.canStop, func() {
-					ui.Button("").Label("停止").Tooltip("停止任务").
-						Style(roundBtnStyle, s.TextColor(s.Palette.Danger),
-							s.Background(dangerSoft), s.BorderWidth(1), s.BorderColor(s.Palette.Danger.Alpha(0.28)),
-							s.Hover(s.Background(s.Palette.Danger.Alpha(0.16)))).
-						OnClick(a.stopTask).Children(func() {
-						ui.Icon(iconStop).Style(s.Width(13), s.Height(13))
+				a.draftAttachments()
+				ui.For(func() []uint64 { return []uint64{a.draftEditor.Get()} }, func(key uint64) uint64 { return key }, func(uint64) {
+					a.composerField()
+				})
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+					a.iconButton(iconAttach, "引用文件…", a.attachFiles)
+					a.projectPicker()
+					a.modelPicker()
+					a.modePicker()
+					a.contextMeter()
+					ui.Show(func() bool { return a.selected.Get() == 0 }, func() {
+						ui.Checkbox(a.worktreeChoice, "worktree").
+							Style(s.FontSize(12)).
+							Tooltip("在独立的 git worktree 和分支里运行这个任务，不改动当前检出")
+					})
+					ui.Box().Style(s.Grow(1))
+					ui.Show(a.busy.Get, func() { ui.Spinner() })
+					ui.Show(a.canStop, func() {
+						ui.Button("").Label("停止").Tooltip("停止任务").
+							Style(roundBtnStyle, s.TextColor(s.Palette.Danger),
+								s.Background(dangerSoft), s.BorderWidth(1), s.BorderColor(s.Palette.Danger.Alpha(0.28)),
+								s.Hover(s.Background(s.Palette.Danger.Alpha(0.16)))).
+							OnClick(a.stopTask).Children(func() {
+							ui.Icon(iconStop).Style(s.Width(13), s.Height(13))
+						})
+					})
+					ui.Show(func() bool { return !a.canStop() || strings.TrimSpace(a.draft.Get()) != "" }, func() {
+						ui.PrimaryButton("").Label("发送").Tooltip("发送（Enter）").
+							Disabled(func() bool { return a.sendBlocked() || strings.TrimSpace(a.draft.Get()) == "" }).
+							Style(roundBtnStyle).OnClick(func() { a.submitDraft(a.draft.Peek()) }).Children(func() {
+							ui.Icon(iconArrowUp).Style(s.Width(16), s.Height(16))
+						})
 					})
 				})
-				ui.Show(func() bool { return !a.canStop() || strings.TrimSpace(a.draft.Get()) != "" }, func() {
-					ui.PrimaryButton("").Label("发送").Tooltip("发送（Enter）").
-						Disabled(func() bool { return a.sendBlocked() || strings.TrimSpace(a.draft.Get()) == "" }).
-						Style(roundBtnStyle).OnClick(func() { a.submitDraft(a.draft.Peek()) }).Children(func() {
-						ui.Icon(iconArrowUp).Style(s.Width(16), s.Height(16))
-					})
-				})
 			})
-		})
 		ui.Text(a.composerHint).Style(tinyStyle, s.SingleLine(true), s.MaxWidth(chatMaxWidth),
 			s.Dynamic(func() s.Attr {
 				if a.sendError.Get() != "" {

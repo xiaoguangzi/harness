@@ -84,8 +84,9 @@ type subagentState struct {
 // chatItem is one row of the transcript. Its text, result and state are
 // signals of its own, so a reply coming in changes only its row.
 type chatItem struct {
+	Turn *chatItem // shared disclosure for this user turn, nil outside a turn
 	ID   string
-	Kind string // user, assistant, tool, permission, question, note, subagent
+	Kind string // turn, user, assistant, thinking, tool, permission, question, note, subagent
 
 	UserText    string
 	Meta        string
@@ -385,7 +386,10 @@ type app struct {
 	notificationPending        map[string]*notificationDelivery
 
 	// The fields below change on the UI thread alone.
+	turn         *chatItem
 	assistant    *chatItem
+	thinking     *chatItem
+	thinkingText strings.Builder
 	replyText    strings.Builder
 	toolByID     map[string]*chatItem
 	toolQueue    map[string][]*chatItem
@@ -581,15 +585,7 @@ func newApp(opts backendOptions) *app {
 		}
 		return changes
 	}, slices.Equal[[]*chatItem])
-	a.transcript = ui.NewMemoFunc(func() []*chatItem {
-		var rows []*chatItem
-		for _, it := range a.items.Get() {
-			if !it.Grouped {
-				rows = append(rows, it)
-			}
-		}
-		return rows
-	}, slices.Equal[[]*chatItem])
+	a.transcript = ui.NewMemoFunc(a.transcriptRows, slices.Equal[[]*chatItem])
 	// The completion menu recomputes from the draft as it is typed, the
 	// way the CLI's menu does.
 	a.compItems = ui.NewMemoFunc(func() []compItem {
@@ -1223,7 +1219,13 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 	a.loadingChat.Set(false)
 	kind := asString(ev["type"])
 	switch kind {
+	case "thinking":
+		a.appendThinking(asString(ev["text"]), asBool(ev["complete"]))
+		return
 	case "request_progress":
+		if asString(ev["phase"]) != "thinking" {
+			a.finishThinking()
+		}
 		st := a.status.Peek()
 		st.Progress = requestProgress{
 			phase: asString(ev["phase"]), received: asInt64(ev["received_bytes"]), at: asInt64(ev["at"]),
@@ -1231,6 +1233,7 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		a.status.Set(st)
 		return
 	case "retry":
+		a.finishThinking()
 		a.finishAssistant()
 		st := a.status.Peek()
 		if st.Progress.phase != "" {
@@ -1238,6 +1241,7 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 			a.status.Set(st)
 		}
 	case "user", "wake", "tool_call", "done", "error", "cancelled", "reset", "waiting", "compact_start":
+		a.finishThinking()
 		st := a.status.Peek()
 		if st.Progress.phase != "" {
 			st.Progress = requestProgress{}
@@ -1260,9 +1264,10 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 			meta = append(meta, "⚠ "+strings.Join(stringsFrom(warnings), "; "))
 		}
 		it.Meta = strings.Join(meta, "\n")
-		a.appendItem(it)
+		a.startTurn(it)
 	case "text":
 		if text := asString(ev["text"]); text != "" {
+			a.finishThinking()
 			a.ensureAssistant()
 			// String shares the immutable prefix instead of copying the
 			// entire reply for each token.
@@ -1327,9 +1332,14 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		}
 		a.status.Set(st)
 		a.finishAssistant()
+		label := ""
 		if hasElapsed {
-			a.addNote("✓ 用时 " + formatElapsed(st.LastElapsed))
+			label = "用时 " + formatElapsed(st.LastElapsed)
 		}
+		if a.turn == nil && label != "" {
+			a.addNote("✓ " + label)
+		}
+		a.finishTurn(label)
 	case "waiting":
 		st := a.status.Peek()
 		st.Status = "waiting"
@@ -1345,6 +1355,7 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		st.LastElapsed = asInt64(ev["elapsed_seconds"])
 		a.status.Set(st)
 		a.finishAssistant()
+		a.finishTurn("")
 		note := "✖ " + asString(ev["message"])
 		if st.LastElapsed > 0 {
 			note += " · 用时 " + formatElapsed(st.LastElapsed)
@@ -1359,6 +1370,7 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		st.LastElapsed = asInt64(ev["elapsed_seconds"])
 		a.status.Set(st)
 		a.finishAssistant()
+		a.finishTurn("")
 		note := "— 已取消"
 		if st.LastElapsed > 0 {
 			note += " · 用时 " + formatElapsed(st.LastElapsed)
@@ -1433,6 +1445,7 @@ func (a *app) applyEvent(gen int, ev map[string]any) {
 		a.modeChoice.Set(mode)
 		a.addNote("权限模式切换为 " + mode)
 	case "advisor":
+		a.finishThinking()
 		a.finishAssistant()
 		a.addNote("◆ 正在咨询顾问模型 " + asString(ev["model"]) + "…")
 	case "advisor_result":
@@ -1490,6 +1503,7 @@ func (a *app) finishAssistant() {
 }
 
 func (a *app) appendItem(it *chatItem) {
+	it.Turn = a.turn
 	if it.ID == "" {
 		a.nextItem++
 		it.ID = fmt.Sprintf("i%d", a.nextItem)
@@ -1507,7 +1521,7 @@ func (a *app) appendItem(it *chatItem) {
 				previous = items[len(items)-1]
 			}
 			previousIsFileChange := previous != nil && previous.FilePath != "" && (previous.ToolName == "edit" || previous.ToolName == "write")
-			if previous != nil && previous.Kind == "tool" && !fileChange && !previousIsFileChange {
+			if previous != nil && previous.Kind == "tool" && previous.Turn == it.Turn && !fileChange && !previousIsFileChange {
 				it.Activity = previous.Activity
 				it.Grouped = true
 				it.Activity.Update(func(tools []*chatItem) []*chatItem { return append(tools, it) })
@@ -1530,6 +1544,9 @@ func (a *app) addNote(text string) {
 }
 
 func (a *app) resetTranscript() {
+	a.turn = nil
+	a.thinking = nil
+	a.thinkingText.Reset()
 	a.review.Set(nil)
 	a.gallery.Set(nil)
 	a.snippet.Set(nil)
@@ -2488,17 +2505,25 @@ func (a *app) attachFiles() {
 			if a.draftEditor.Peek() != editor {
 				return
 			}
-			text := a.draft.Peek()
-			if text != "" && !strings.HasSuffix(text, "\n") {
-				text += "\n"
-			}
-			for _, path := range paths {
-				text += "@" + mentionPath(path) + "\n"
-			}
-			a.draft.Set(text)
-			a.focusComposer()
+			a.addFileReferences(paths)
 		})
 	}()
+}
+
+// addFileReferences appends files as @path references to the active draft.
+func (a *app) addFileReferences(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	text := a.draft.Peek()
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	for _, path := range paths {
+		text += "@" + mentionPath(path) + "\n"
+	}
+	a.draft.Set(text)
+	a.focusComposer()
 }
 
 // copyText puts text on the system clipboard.

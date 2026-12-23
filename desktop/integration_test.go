@@ -210,7 +210,9 @@ func TestConcurrentHarnessConversations(t *testing.T) {
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
 
-data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private"}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Checking "}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"the result"}}
 
 `)
 		w.(http.Flusher).Flush()
@@ -271,7 +273,9 @@ data: {"type":"message_stop"}
 	pump(func() bool { return a.status.Peek().Progress.phase == "waiting" })
 	close(release)
 	// No visible text yet. The desktop must update before the model finishes.
-	pump(func() bool { return a.status.Peek().Progress.phase == "thinking" })
+	pump(func() bool {
+		return a.status.Peek().Progress.phase == "thinking" && a.thinking != nil && a.thinking.Text.Peek() == "Checking the result"
+	})
 	if a.status.Peek().Progress.received == 0 || a.assistant != nil {
 		t.Fatal("missing byte count or premature assistant message")
 	}
@@ -281,6 +285,9 @@ data: {"type":"message_stop"}
 		pump(func() bool {
 			for _, item := range a.items.Peek() {
 				if item.Kind == "assistant" && item.Done.Peek() {
+					if a.thinking != nil {
+						t.Fatal("thinking was still active after the reply")
+					}
 					if got := item.Text.Peek(); got != "reply-"+name {
 						t.Fatalf("%s received %q", name, got)
 					}
@@ -289,5 +296,36 @@ data: {"type":"message_stop"}
 			}
 			return false
 		})
+	}
+	// The other project replays its backlog, including the folded summary.
+	var summaries []string
+	for _, item := range a.items.Peek() {
+		if item.Kind == "thinking" && item.Done.Peek() && !item.Open.Peek() {
+			summaries = append(summaries, item.Text.Peek())
+		}
+	}
+	if len(summaries) != 1 || summaries[0] != "Checking the result" {
+		t.Fatalf("replayed summaries: %q", summaries)
+	}
+
+	// A notification subscription sees the same task without thinking text.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	gotReply := false
+	err := a.client().eventsAfter(ctx, a.selected.Peek(), -1, func(_ int64, data []byte) {
+		var event struct{ Type string }
+		if err := json.Unmarshal(data, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Type == "thinking" {
+			t.Fatal("notification stream included thinking")
+		}
+		if event.Type == "text" {
+			gotReply = true
+			cancel()
+		}
+	})
+	if !gotReply {
+		t.Fatalf("missing reply from notification subscription: %v", err)
 	}
 }

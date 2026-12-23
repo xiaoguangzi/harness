@@ -53,7 +53,12 @@ fn context_event(used: u64, window: u64) -> Value {
 
 /// A serialized event with its sequence number in the task's log. Events
 /// are serialized once and shared by the log and every subscriber.
-pub type Sequenced = (usize, Arc<str>);
+#[derive(Clone)]
+pub struct Sequenced {
+    pub seq: usize,
+    pub data: Arc<str>,
+    pub thinking: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Status {
@@ -126,7 +131,7 @@ pub struct Task {
     /// The agent's hooks, for telling them the task waits.
     hooks: Hooks,
     meta: Mutex<Meta>,
-    log: Mutex<Vec<Arc<str>>>,
+    log: Mutex<Vec<Sequenced>>,
     tx: broadcast::Sender<Sequenced>,
     /// The agent's permissions, which the UI's mode menu changes.
     pub permissions: Arc<crate::security::permissions::Permissions>,
@@ -184,6 +189,24 @@ pub fn history_events(messages: &[crate::llm::Message]) -> Vec<Value> {
         }
         for block in &message.content {
             match block["type"].as_str() {
+                // Only provider-visible text, never signatures, redacted blocks or encrypted data.
+                Some("thinking") | Some("openai_reasoning") => {
+                    let text = if block["type"] == "thinking" {
+                        block["thinking"].as_str().unwrap_or_default().to_owned()
+                    } else {
+                        block["item"]["summary"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|part| part["type"] == "summary_text")
+                            .filter_map(|part| part["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                    };
+                    if !text.trim().is_empty() {
+                        events.push(json!({"type": "thinking", "text": text, "complete": true}));
+                    }
+                }
                 Some("text") => {
                     events.push(json!({"type": "text", "text": block["text"]}));
                     events.push(json!({"type": "text_end"}));
@@ -574,18 +597,23 @@ impl Task {
 
     /// Appends an event and broadcasts it with its sequence number.
     pub fn push(&self, event: Value) {
-        let event: Arc<str> = event.to_string().into();
+        let thinking = event["type"] == "thinking";
+        let data = event.to_string().into();
         let mut log = self.log.lock().unwrap();
-        let seq = log.len();
+        let event = Sequenced {
+            seq: log.len(),
+            data,
+            thinking,
+        };
         log.push(event.clone());
-        let _ = self.tx.send((seq, event));
+        let _ = self.tx.send(event);
     }
 
     /// Events from sequence number `from` on, plus a receiver for later ones.
     /// Taken under the log lock, so nothing falls between the two.
     pub fn subscribe(&self, from: usize) -> (Vec<Sequenced>, broadcast::Receiver<Sequenced>) {
         let log = self.log.lock().unwrap();
-        let backlog = log.iter().enumerate().skip(from).map(|(i, e)| (i, e.clone())).collect();
+        let backlog = log.get(from..).unwrap_or_default().to_vec();
         (backlog, self.tx.subscribe())
     }
 
@@ -774,8 +802,7 @@ impl<'a> WebObserver<'a> {
         Self { task, phase: "", received: 0, last_update: Instant::now() }
     }
 
-    // The replay log only needs phase changes and occasional byte counts.
-    // Never include reasoning or unfinished tool arguments.
+    // Keep progress metadata separate from opt-in thinking text.
     fn progress(&mut self, phase: &'static str) {
         if phase == self.phase && self.last_update.elapsed() < Duration::from_millis(500) {
             return;
@@ -800,8 +827,11 @@ impl Observer for WebObserver<'_> {
         self.progress(if self.phase == "waiting" { "receiving" } else { self.phase });
     }
 
-    fn on_thinking_delta(&mut self, _: &str) {
+    fn on_thinking_delta(&mut self, text: &str) {
         self.progress("thinking");
+        if !text.is_empty() {
+            self.task.push(json!({"type": "thinking", "text": text}));
+        }
     }
 
     fn on_tool_input_start(&mut self, _: &str) {
@@ -910,18 +940,23 @@ mod tests {
         let mut observer = WebObserver::new(&task);
         observer.on_request_start();
         observer.on_response_bytes(12);
-        observer.on_thinking_delta("private reasoning");
+        observer.on_thinking_delta("");
+        observer.on_thinking_delta("Checking ");
         observer.on_response_bytes(21);
-        observer.on_thinking_delta("more private reasoning");
+        observer.on_thinking_delta("the result");
         observer.on_tool_input_start("write");
         observer.on_tool_input_delta("private argument");
         observer.last_update -= Duration::from_secs(1);
         observer.on_response_bytes(100);
         observer.on_request_start();
         let (events, _) = task.subscribe(0);
-        let stages: Vec<_> = events.iter().map(|(_, raw)| {
-            assert!(!raw.contains("private"));
-            let event: Value = serde_json::from_str(raw).unwrap();
+        let thinking: Vec<_> = events.iter().filter(|e| e.thinking).map(|e| serde_json::from_str::<Value>(&e.data).unwrap()).collect();
+        assert_eq!(json!(thinking), json!([
+            {"type":"thinking", "text":"Checking "}, {"type":"thinking", "text":"the result"}
+        ]));
+        let stages: Vec<_> = events.iter().filter(|e| !e.thinking).map(|e| {
+            let event: Value = serde_json::from_str(&e.data).unwrap();
+            assert!(event.get("text").is_none());
             assert_eq!(event["type"], "request_progress");
             assert!(event["at"].as_u64().unwrap() > 0);
             json!([event["phase"], event["received_bytes"]])
@@ -945,7 +980,7 @@ mod tests {
         let mut pending = Box::pin(asker.question(&request, Some("child")));
         assert!(futures::poll!(pending.as_mut()).is_pending());
         let (events, _) = task.subscribe(0);
-        assert!(events.iter().any(|(_, e)| e.contains("user_question") && e.contains("child")));
+        assert!(events.iter().any(|e| e.data.contains("user_question") && e.data.contains("child")));
         assert_eq!(task.summary()["pending_questions"], json!(1));
         assert_eq!(task.summary()["pending_question_ids"], json!([1]));
         assert_eq!(task.summary()["event_seq"], json!(1));
@@ -961,7 +996,7 @@ mod tests {
         drop(pending);
         assert!(task.user_questions.lock().unwrap().is_empty());
         let (events, _) = task.subscribe(0);
-        assert_eq!(events.iter().filter(|(_, e)| e.contains("user_question_answered")).count(), 2);
+        assert_eq!(events.iter().filter(|e| e.data.contains("user_question_answered")).count(), 2);
     }
 
     #[tokio::test]
@@ -1002,8 +1037,8 @@ mod tests {
         task.start_turn(vec![json!({"type": "text", "text": "hi"})], json!({"type": "user", "text": "hi"})).unwrap();
         let mut seen = Vec::new();
         while !seen.iter().any(|e: &String| e.contains(r#""type":"done""#) || e.contains(r#""type":"error""#)) {
-            let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-            seen.push(event.to_string());
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            seen.push(event.data.to_string());
         }
         let context = seen.iter().find(|e| e.contains(r#""type":"context""#)).expect("context event");
         assert!(context.contains(r#""used_tokens":1244"#), "{context}");
@@ -1029,9 +1064,9 @@ mod tests {
         let started = task.summary()["started"].as_u64().unwrap();
         assert!(started > 0);
         let backlog = task.subscribe(0).0;
-        let status = backlog.iter().find(|(_, e)| e.contains(r#""type":"status""#)).expect("status event");
+        let status = backlog.iter().find(|e| e.data.contains(r#""type":"status""#)).expect("status event");
         let field = format!(r#""started":{started}"#);
-        assert!(status.1.contains(field.as_str()), "{}", status.1);
+        assert!(status.data.contains(field.as_str()), "{}", status.data);
 
         // Pretend the turn has been running for a while, so the finished
         // duration is measurable.
@@ -1039,8 +1074,8 @@ mod tests {
         task.meta.lock().unwrap().started = Some(five_ago);
         let mut seen = Vec::new();
         while !seen.iter().any(|e: &String| e.contains(r#""status":"idle""#)) {
-            let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-            seen.push(event.to_string());
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            seen.push(event.data.to_string());
         }
         let done = seen.iter().find(|e| e.contains(r#""type":"done""#)).expect("done event");
         let elapsed = task.summary()["elapsed"].as_u64().unwrap();
@@ -1067,8 +1102,8 @@ mod tests {
         task.inbox.push("<subagent-notification>…</subagent-notification>".into(), true);
         let mut seen = Vec::new();
         while !seen.iter().any(|e: &String| e.contains(r#""type":"error""#)) {
-            let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-            seen.push(event.to_string());
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            seen.push(event.data.to_string());
         }
         assert!(seen[0].contains(r#""type":"wake""#), "{seen:?}");
         let agent = task.agent.lock().await;
@@ -1095,8 +1130,8 @@ mod tests {
         task.start_turn(vec![json!({"type": "text", "text": "go"})], json!({"type": "user", "text": "go"})).unwrap();
         let mut seen = Vec::new();
         while !seen.iter().any(|event: &String| event.contains(r#""type":"done""#) || event.contains(r#""type":"error""#)) {
-            let (_, event) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-            seen.push(event.to_string());
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            seen.push(event.data.to_string());
         }
         assert!(dir.join("made.txt").exists(), "the write landed in the worktree");
         assert!(!repo.path().join("made.txt").exists(), "not in the main checkout");
@@ -1106,6 +1141,31 @@ mod tests {
         assert!(!seen.iter().any(|event| event.contains(r#""type":"error""#)), "{seen:?}");
         let _ = std::process::Command::new("git").arg("-C").arg(repo.path()).args(["worktree", "remove", "--force", &dir.display().to_string()]).output();
         let _ = std::process::Command::new("git").arg("-C").arg(repo.path()).args(["branch", "-D", &branch]).output();
+    }
+
+    #[test]
+    fn history_only_replays_visible_thinking_text() {
+        let events = history_events(&[crate::llm::Message {
+            role: "assistant",
+            source: None,
+            content: vec![
+                json!({"type": "redacted_thinking", "data": "hidden"}),
+                json!({"type": "thinking", "thinking": "", "signature": "sig"}),
+                json!({"type": "thinking", "thinking": "Check", "signature": "sig"}),
+                json!({"type": "openai_reasoning", "item": {"encrypted_content": "secret", "summary": [
+                    {"type": "summary_text", "text": "One"}, {"type": "summary_text", "text": "Two"}
+                ]}}),
+                json!({"type": "text", "text": "Answer"}),
+            ],
+        }]);
+        assert_eq!(
+            json!(events),
+            json!([
+                {"type": "thinking", "text": "Check", "complete": true},
+                {"type": "thinking", "text": "One\n\nTwo", "complete": true},
+                {"type": "text", "text": "Answer"}, {"type": "text_end"}
+            ])
+        );
     }
 
     #[test]

@@ -311,7 +311,8 @@ impl Accumulator {
                     on_event(StreamEvent::TextEnd);
                 }
                 match kind {
-                    "thinking" | "redacted_thinking" => on_event(StreamEvent::ThinkingDelta("")),
+                    "thinking" => on_event(StreamEvent::ThinkingDelta(content[index]["thinking"].as_str().unwrap_or(""))),
+                    "redacted_thinking" => on_event(StreamEvent::ThinkingDelta("")),
                     "tool_use" => on_event(StreamEvent::ToolInputStart(content[index]["name"].as_str().unwrap_or(""))),
                     _ if advisor::is_call(&content[index]) => {
                         on_event(StreamEvent::AdvisorStart(self.advisor.as_deref().unwrap_or(advisor::TOOL_NAME)));
@@ -336,7 +337,7 @@ impl Accumulator {
                         self.text_open = true;
                         on_event(StreamEvent::TextDelta(text));
                     }
-                    "thinking_delta" => {
+                    "thinking_delta" if block["type"] == "thinking" => {
                         let thinking = delta["thinking"].as_str().unwrap_or("");
                         append_str(block, "thinking", thinking);
                         on_event(StreamEvent::ThinkingDelta(thinking));

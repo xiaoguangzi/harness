@@ -67,6 +67,11 @@ func TestDesktopPreview(t *testing.T) {
 	a.selected.Set(1)
 	a.status.Set(statusInfo{ID: 1, Title: "检查支付模块的错误处理", Model: "anthropic/claude-sonnet-4", Status: "idle"})
 	a.applyEvent(0, map[string]any{"type": "user", "text": "帮我检查支付模块的错误处理，看看哪些失败应该重试。"})
+	a.applyEvent(0, map[string]any{"type": "status", "status": "running", "started": now})
+	a.applyEvent(0, map[string]any{"type": "request_progress", "phase": "thinking", "received_bytes": 2412, "at": now})
+	a.applyEvent(0, map[string]any{"type": "thinking", "text": "**检查重试条件**\n\n核对支付接口的超时设置、状态码和幂等键，确认哪些错误可以安全重试。"})
+	tt.Frame()
+	save("thinking-dark")
 	a.applyEvent(0, map[string]any{"type": "text", "text": "我先看请求入口和重试策略，再核对相关测试。"})
 	for _, tool := range []string{"read", "read", "grep", "bash"} {
 		a.applyEvent(0, map[string]any{"type": "tool_call", "name": tool, "input": map[string]any{"path": "src/payment.rs"}})
@@ -74,11 +79,21 @@ func TestDesktopPreview(t *testing.T) {
 	}
 	a.applyEvent(0, map[string]any{"type": "text", "text": "### 建议只重试临时错误\n\n- **可重试**：连接超时、网关返回 503。\n- **不应重试**：参数校验失败、余额不足、订单状态冲突。\n\n重试前请复用同一个幂等键，避免重复扣款。"})
 	a.applyEvent(0, map[string]any{"type": "text_end"})
-	tt.Frame()
+	a.applyEvent(0, map[string]any{"type": "done", "elapsed_seconds": 309})
+	tt.Advance(time.Second)
 	save("chat-dark")
 	darkChat := imageBlock(t, tt.Image(), "image/png")
 	tt.SetDark(false)
 	save("chat-light")
+	if err := tt.Click("展开或收起处理过程"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	save("turn-open-light")
+	if err := tt.Click("展开或收起处理过程"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
 	chat := imageBlock(t, tt.Image(), "image/png")
 	if err := tt.Focus("消息输入框"); err != nil {
 		t.Fatal(err)

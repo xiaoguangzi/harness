@@ -963,6 +963,12 @@ fn pptx_shapes(
                 }
             }
             "grpSp" => pptx_shapes(pkg, element, slide_rels, lines, depth + 1),
+            // Its fallback repeats the choice for older applications.
+            "AlternateContent" => {
+                if let Some(choice) = child(element, "Choice") {
+                    pptx_shapes(pkg, choice, slide_rels, lines, depth + 1);
+                }
+            }
             "graphicFrame" => {
                 if let Some(table) = element.descendants().find(|n| n.is_element() && n.tag_name().name() == "tbl") {
                     pptx_table(table, lines);
@@ -1121,32 +1127,20 @@ fn chart_points(node: Option<Node<'_, '_>>) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 fn find_tool(name: &str) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        candidates.push(home.join(".harness/office/bin").join(name));
-        candidates.push(home.join(".harness/office/venv/bin").join(name));
-    }
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-        candidates.push(Path::new(dir).join(name));
-    }
-    for path in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        candidates.push(path.join(name));
-    }
-    candidates.into_iter().find(|path| path.is_file())
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(&path))
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 /// Extracts PDF text with Poppler's `pdftotext -layout`, with a `## Page N`
 /// heading per page when there is more than one page.
 pub fn extract_pdf_text(path: &Path) -> Result<String, String> {
-    let Some(pdftotext) = find_tool("pdftotext").or_else(|| {
-        let linux = Path::new("/usr/bin/pdftotext");
-        linux.is_file().then(|| linux.to_path_buf())
-    }) else {
-        return Err(
-            "PDF text extraction needs `pdftotext` (Poppler): run `python3 skills/office/install.py --system` or `brew install poppler`"
-                .into(),
-        );
+    let Some(pdftotext) = find_tool("pdftotext") else {
+        return Err("PDF text extraction needs Poppler's `pdftotext` on PATH (macOS: `brew install poppler`)".into());
     };
     let output = Command::new(&pdftotext)
         .arg("-layout")
@@ -1193,7 +1187,7 @@ pub fn extract_pdf_text(path: &Path) -> Result<String, String> {
 fn convert_with_soffice(path: &Path, kind: Kind) -> Result<PathBuf, String> {
     let Some(soffice) = find_tool("soffice") else {
         return Err(
-            "this legacy/OpenDocument format needs LibreOffice (`soffice`) to convert first: run `python3 skills/office/install.py --system` or `brew install --cask libreoffice`"
+            "reading this legacy/OpenDocument format needs LibreOffice's `soffice` on PATH (macOS: `brew install --cask libreoffice`)"
                 .into(),
         );
     };

@@ -70,8 +70,12 @@ func (a *app) chatRow(it *chatItem) {
 	switch it.Kind {
 	case "user":
 		a.userRow(it)
+	case "turn":
+		a.turnRow(it)
 	case "assistant":
 		a.assistantRow(it)
+	case "thinking":
+		a.thinkingRow(it)
 	case "tool":
 		if (it.ToolName == "edit" || it.ToolName == "write") && it.FilePath != "" {
 			a.fileChangeRow(it)
@@ -134,7 +138,12 @@ func (a *app) activityRow(it *chatItem) {
 					it.ActivityOpen.Update(func(open bool) bool { return !open })
 				}).Children(func() {
 				ui.Icon(iconTerminal).Style(s.Width(14), s.Height(14), mutedStyle)
-				ui.Text(func() string { return activityLabel(it.Activity.Get()) }).Style(smallStyle, s.SingleLine(true))
+				ui.Text(func() string {
+					if it.Turn != nil {
+						return turnToolLabel(it.Activity.Get())
+					}
+					return activityLabel(it.Activity.Get())
+				}).Style(smallStyle, s.SingleLine(true))
 				ui.Icon(iconChevron).Style(s.Width(12), s.Height(12), mutedStyle, disclosureStyle(it.ActivityOpen))
 			})
 			a.attachmentStrip(it)

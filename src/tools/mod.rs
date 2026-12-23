@@ -12,6 +12,7 @@ pub mod fork;
 mod glob;
 mod grep;
 pub mod office;
+pub mod office_create;
 mod read;
 pub mod shells;
 pub mod snapshot;
@@ -207,6 +208,7 @@ impl ToolRegistry {
         registry.register(ReadTool::new(files.clone()));
         registry.register(EditTool::new(files.clone()));
         registry.register(WriteTool::new(files.clone()));
+        registry.register(office_create::OfficeCreateTool::new(files.clone()));
         registry.register(web_fetch::WebFetchTool::new());
         registry.register(deepseek::DeepSeekSearch);
         registry.register(deepseek::DeepSeekFetch);

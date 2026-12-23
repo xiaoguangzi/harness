@@ -7,9 +7,17 @@ loopback HTTP and server-sent events.
 
 The composer shows the current request phase and the number of response bytes
 received by Harness, including SSE framing and keepalives. After 10 seconds
-without new data it shows how long the stream has been quiet. Progress events
-carry no reasoning text or partial tool arguments. Older servers keep the
-generic progress label.
+without new data it shows how long the stream has been quiet.
+
+Each turn has one disclosure above the answer for intermediate replies,
+provider-supplied thinking text, tool calls and image previews. While folded,
+it shows a live preview of the latest thinking line. Click **已用时** to
+view all steps as they arrive. When the turn finishes, the steps fold into
+**用时**. Older turns without a saved duration use **处理过程**.
+The answer, deliverables and pending requests stay visible.
+Providers that send only a thinking signal get a status indicator without
+an empty section. The transcript requests these events with the
+`X-Harness-Thinking: 1` header. Notification subscriptions omit it.
 
 When a task finishes or errors while you are away from its conversation, the
 app sends a grouped desktop notification. A waiting permission request or
@@ -86,15 +94,13 @@ lines and adjustable type size. Press Escape to return to the conversation.
 While a task runs, a status line above the composer reports reply generation,
 active tools and background waits, alongside how long the task has been
 running. The same elapsed time appears in the task header and the sidebar's
-task rows, updating once a second. When the run finishes, the duration stays
-as a note at the end of the transcript (`✓ 用时 …`), in the task header and
-in the history row, and is saved with the session so reopening it later still
-shows how long it took. **前往处理** scrolls to an outstanding permission or
+task rows, updating once a second. The task header and history row show the
+latest saved duration when you reopen a session. **前往处理** scrolls to an outstanding permission or
 question without accepting it. Replayed question results are read-only, not
 requests for another answer.
 
 User messages and tool results show embedded PNG and JPEG thumbnails,
-including in replayed conversations; tool thumbnails sit under **执行记录**.
+including in replayed conversations. Expand the turn to see tool thumbnails.
 Click to enlarge, use **上一张** and **下一张** to browse the group, and press
 Escape to close. Decoding runs off the UI thread, with an 8 MiB, 16 megapixel
 and 16,384 pixels per side limit per image. The viewer does not fetch remote

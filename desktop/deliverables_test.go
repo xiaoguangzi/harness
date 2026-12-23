@@ -131,6 +131,22 @@ cat %s
 	}
 }
 
+func TestDeliveredFilesFindsNonASCIIBareNames(t *testing.T) {
+	ws := t.TempDir()
+	docx := writeTestFile(t, filepath.Join(ws, "国内办公Agent现状梳理.docx"), 100)
+	pdf := writeTestFile(t, filepath.Join(ws, "报告.pdf"), 100)
+	text := "整理完成，两个文件已生成：\n\n" +
+		"- **国内办公Agent现状梳理.docx**（可编辑）\n" +
+		"- 报告.pdf（5页）\n"
+	files := deliveredFiles(ws, text)
+	if len(files) != 2 || files[0].Path != docx || files[1].Path != pdf {
+		t.Fatalf("got %+v, want %q and %q", files, docx, pdf)
+	}
+	if got := deliveredFiles(ws, "- not报告.docx"); len(got) != 0 {
+		t.Errorf("name glued to Latin word produced %+v", got)
+	}
+}
+
 func TestDeliveredFileCardPreview(t *testing.T) {
 	a := testApp()
 	ws := t.TempDir()

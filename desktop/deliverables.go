@@ -462,8 +462,9 @@ type textRange struct {
 var markdownLinkRe = regexp.MustCompile("!?\\[[^\\]\\n]*\\]\\(([^)\\n]+)\\)")
 
 // markdownFileRe matches a workspace-relative deliverable file name: an
-// Office document, PDF or Markdown file.
-var markdownFileRe = regexp.MustCompile(`(?i)(?:\.{1,2}/)?(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_\-][A-Za-z0-9_.\-]*\.(?:docx?|docm|dotx|dotm|odt|rtf|xlsx?|xlsm|xltx|xltm|ods|pptx?|pptm|potx|potm|ppsx|ppsm|odp|pdf|md|markdown)`)
+// Office document, PDF or Markdown file. Names may be non-ASCII, as in
+// 报告.docx.
+var markdownFileRe = regexp.MustCompile(`(?i)(?:\.{1,2}/)?(?:[\p{L}\p{N}_.\-]+/)*[\p{L}\p{N}_\-][\p{L}\p{N}_.\-]*\.(?:docx?|docm|dotx|dotm|odt|rtf|xlsx?|xlsm|xltx|xltm|ods|pptx?|pptm|potx|potm|ppsx|ppsm|odp|pdf|md|markdown)`)
 
 func cleanLinkDestination(inner string) string {
 	inner = strings.TrimSpace(inner)
@@ -727,19 +728,29 @@ func bareRelativeFiles(workspace, s string) []foundFile {
 }
 
 // relativeTokenBoundary rejects a file name that is part of a larger word,
-// a URL or a path segment.
+// a URL or a path segment. Non-ASCII punctuation such as （ or ： may
+// border a file name, while a letter from any script does not.
 func relativeTokenBoundary(s string, start, end int) bool {
+	isWord := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)
+	}
 	if start > 0 {
-		c := s[start-1]
-		if c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '-' || c == '.' || c == '/' || c == '%' || c == '~' {
+		r, _ := utf8.DecodeLastRuneInString(s[:start])
+		switch r {
+		case '_', '-', '.', '/', '%', '~':
+			return false
+		}
+		if isWord(r) {
 			return false
 		}
 	}
 	if end < len(s) {
-		c := s[end]
-		if c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '-' || c == '.' || c == '/' {
+		r, _ := utf8.DecodeRuneInString(s[end:])
+		switch r {
+		case '_', '-', '.', '/':
+			return false
+		}
+		if isWord(r) {
 			return false
 		}
 	}

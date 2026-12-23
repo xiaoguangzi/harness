@@ -490,10 +490,14 @@ func (c *client) answerQuestion(ctx context.Context, taskID, questionID int64, b
 // event's sequence and its JSON are given to fn. It returns when the
 // stream ends, with the error that ended it, if any.
 func (c *client) events(ctx context.Context, taskID, after int64, fn func(seq int64, data []byte)) error {
-	return c.eventsAfter(ctx, taskID, after, fn)
+	return c.streamEvents(ctx, taskID, after, true, fn)
 }
 
 func (c *client) eventsAfter(ctx context.Context, taskID, after int64, fn func(seq int64, data []byte)) error {
+	return c.streamEvents(ctx, taskID, after, false, fn)
+}
+
+func (c *client) streamEvents(ctx context.Context, taskID, after int64, includeThinking bool, fn func(seq int64, data []byte)) error {
 	path := fmt.Sprintf("/api/tasks/%d/events", taskID)
 	if after >= 0 {
 		path += "?after=" + strconv.FormatInt(after, 10)
@@ -504,6 +508,9 @@ func (c *client) eventsAfter(ctx context.Context, taskID, after int64, fn func(s
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "text/event-stream")
+	if includeThinking {
+		req.Header.Set("X-Harness-Thinking", "1")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
