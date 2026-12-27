@@ -1,0 +1,287 @@
+export * from "./workspace.ts"
+export type * from "./events"
+import type { TurnFile } from "./workspace"
+import type { ContextUsage, MediaBlock } from "./events"
+export type { ContextUsage, MediaBlock, Question, TaskEvent } from "./events"
+export type BrowserMode = "auto" | "builtin" | "chrome"
+export type ToolMode = "minimal" | "standard" | "full"
+export type Subagent = {
+  id: string; agent_type: string; label: string; description: string; model: string
+  effort?: string; updated_at?: number; preview?: string
+  status: "running" | "completed" | "failed" | "stopped"
+  background: boolean; tool_calls: number; last_call: string | null; seconds: number
+  worktree?: { branch: string; dir: string; exists: boolean } | null
+}
+export type SubagentChange = { path: string; added: number; removed: number; diff: string }
+export type SubagentTranscriptEntry =
+  | { type: "user"; text: string }
+  | { type: "text"; text: string }
+  | { type: "tool"; id: string; name: string; input: unknown; output?: string; is_error?: boolean; images?: MediaBlock[]; change?: SubagentChange }
+  | { type: "note"; text: string }
+  | { type: "error"; text: string }
+export type SubagentDetail = Subagent & { transcript: SubagentTranscriptEntry[] }
+export type Skill = { disabled?: boolean; plugin?: boolean; user_invocable?: boolean; model_invocable?: boolean; name: string; description: string; dir: string; agent?: string | null; agent_available?: boolean; requires_subagents?: boolean; unavailable?: string }
+export type McpStatus = { name: string; tools?: string[]; error?: string; connect_ms: number }
+export type McpServerConfig = { name: string; type?: string; command?: string; args?: string[]; cwd?: string; url?: string; env?: Record<string, string>; headers?: Record<string, string>; alwaysLoad?: boolean; enabled_tools?: string[]; disabled_tools?: string[]; default_tools_approval_mode?: string; enabledTools?: string[]; disabledTools?: string[] }
+export type McpServers = { servers: McpServerConfig[] }
+export type ExtensionConfig = { chrome: boolean; skills: boolean; mcp: boolean; subagents: boolean; tool_mode: ToolMode; full_access: boolean; plugins: boolean }
+export type Extensions = { reload_required: boolean; disabled_mcp: string[]; config: ExtensionConfig; active: ExtensionConfig; restart_required: boolean }
+export type PluginOption = {
+  key: string; title?: string; description?: string; kind: string; sensitive: boolean
+  default?: unknown; required?: boolean; configured: boolean; value?: unknown; multiple?: boolean
+  options?: string[]; min?: number; max?: number
+}
+export type PluginInfo = {
+  id: string; enabled: boolean; loaded?: boolean; description?: string; version?: string; root?: string
+  parts?: string[]; error?: string; warnings: string[]; ignored: string[]
+  unconfigured: string[]; restricted?: string[]; options: PluginOption[]
+  runtime?: { parts: string[] | null; warnings: string[]; error: string | null } | null
+}
+export type MarketplaceInfo = { name: string; source: string; auto_update: boolean; builtin: boolean; personal?: boolean }
+export type AvailablePlugin = {
+  id: string; name: string; description?: string; version?: string; category?: string
+  installed: boolean; enabled?: boolean
+}
+export type AvailableMarketplace = { name: string; error?: string; plugins: AvailablePlugin[] }
+export type MemoryScope = "user" | "project"
+export type MemoryType = "user" | "feedback" | "project" | "reference"
+export type MemoryDraft = { scope: MemoryScope; type: MemoryType; name: string; description: string; body: string }
+export type Memory = MemoryDraft & { id: string; version: string; updated: number; path: string }
+export type Memories = { enabled: boolean; project: string; folders: Record<MemoryScope, string>; memories: Memory[] }
+export type ScheduleInput = {
+  title: string; prompt: string; model: string | null; next_run_at: number
+  interval_seconds: number | null; enabled: boolean
+}
+export type Schedule = ScheduleInput & {
+  id: string; version: number; created_at: number; updated_at: number
+  last_run_at: number | null; last_task_id: number | null; last_error: string | null
+  last_session_id: string | null
+}
+export type Task = {
+  interrupted?: boolean
+  project_id?: string | null
+  orchestrator?: boolean
+  turns?: number
+  id: number
+  session_id: string
+  title: string
+  model: string
+  created: number
+  effort?: string | null
+  status: "idle" | "running" | "waiting" | "error" | "cancelled"
+  started: number
+  elapsed: number
+  event_seq: number
+  pending_permissions: number
+  pending_questions: number
+  /** Messages sent while the task runs that the model has not read yet. */
+  queued?: { id: number; text: string; attachments?: string[] | null }[]
+  context?: ContextUsage
+  tool_mode?: ToolMode
+  browser_mode?: BrowserMode
+  permission_mode?: string
+  pending_tasks?: number
+  subagent_model?: string | null
+  title_model?: string | null
+  active?: boolean
+  worktree?: { dir: string; branch: string; exists?: boolean } | null
+}
+export type Session = { interrupted?: boolean; project_id?: string | null; orchestrator?: boolean; id: string; title: string; model: string; task: number | null; cwd: string; archived: boolean; created: number; updated: number; browser_mode?: BrowserMode | null; live_task?: Task }
+export type ToolInfo = { name: string; description: string; schema: unknown; read_only: boolean }
+export type Checkpoint = { message: number; prompt: string; time: number; files: number }
+/**
+ * Raw trajectory event returned by `GET /api/sessions/:id/trajectory`.
+ * The server owns the exact event schema; this type stays open-ended so new
+ * event kinds or fields never break the web build. The Trajectory UI
+ * normalizes known fields at runtime and omits anything missing.
+ */
+export type TrajectoryEvent = { type: string; [key: string]: unknown }
+/** Token usage reported on a trajectory request or as a session total. */
+export type TrajectoryUsage = {
+  input_tokens?: number; output_tokens?: number
+  cache_read_tokens?: number; cache_write_tokens?: number; total_tokens?: number
+  [key: string]: unknown
+}
+/** Response of `GET /api/sessions/:id/trajectory`; only `events` is expected, the rest is optional. */
+export type TrajectoryResponse = {
+  session_id?: string; title?: string; model?: string
+  events?: TrajectoryEvent[]; usage?: TrajectoryUsage | null
+  [key: string]: unknown
+}
+export type RecentProject = { path: string; name: string }
+export type Provider = { name: string; protocol: string; base_url: string; api_key?: string | null; enabled: boolean; models: string[] }
+export type ModelDetails = { context_window: number; max_tokens: number; effort: string; multimodal: boolean; thinking: boolean }
+export type Info = {
+  cwd: string; workspace_id: string
+  config: { error: string | null; providers?: Provider[]; active: { default_model: string; models: string[]; effort?: string; title_model?: string | null; subagent_model?: string | null; advisor_model?: string | null; providers?: Provider[]; multimodal?: Record<string, boolean>; model_details?: Record<string, ModelDetails> } | null; deepseek?: { source: string; api_key: string } | null }
+  skills: Skill[]
+  skill_library?: Skill[]
+  agents: { name: string; description: string; source?: string | null }[]
+  mcp: McpStatus[] | null
+  plugins?: PluginInfo[]
+  runtime?: {
+    kind: string; sandbox?: boolean; label?: string; full_access?: boolean
+    sandbox_status?: { enabled: boolean; backend: string | null; network: string; startup_ms: number | null }
+    ssh_targets?: (string | { name: string; host?: string })[]
+  }
+}
+import type { TaskEvent } from "./events"
+
+async function request<T>(path: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<T> {
+  const url = path.startsWith("desktop/") ? "/" + path : "/api/" + path
+  const response = await fetch(url, method === "GET" ? {} : {
+    method, headers: { "Content-Type": "application/json", "X-Harness": "1" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })
+  if (!response.ok) {
+    const text = await response.text()
+    let message = text
+    try { message = JSON.parse(text).error } catch { /* plain HTTP error */ }
+    throw new Error(message || response.statusText)
+  }
+  return response.json()
+}
+
+export const api = {
+  recentProjects: () => request<RecentProject[]>("desktop/projects"),
+  openWorkspace: (path: string, newWindow = false, session?: string, newChat = false) => request<{ opened: "here" | "elsewhere" }>("desktop/open-project" + (newWindow ? "?window=new" : ""), { path, session, ...(newChat ? { newChat: true } : {}) }),
+  chooseWorkspace: (newWindow = false) => request<void>("desktop/open" + (newWindow ? "?window=new" : ""), {}),
+  pendingSession: () => request<{ session: string | null }>("desktop/pending-session", {}),
+  info: () => request<Info>("info"),
+  sessions: () => request<Session[]>("sessions"),
+  allSessions: () => request<Session[]>("sessions/all"),
+  archiveSession: (id: string, archived: boolean) => request<{ id: string; archived: boolean }>(`sessions/${encodeURIComponent(id)}/archive`, { archived }),
+  deleteSession: (id: string) => request<{ deleted: string }>(`sessions/${encodeURIComponent(id)}`, undefined, "DELETE"),
+  // Read-only trajectory snapshot and its JSONL export URL (a plain GET link).
+  // Adjust the export path/query here if the server route differs.
+  trajectory: (id: string) => request<TrajectoryResponse>(`sessions/${encodeURIComponent(id)}/trajectory`),
+  trajectoryExportUrl: (id: string, format = "jsonl") => `/api/sessions/${encodeURIComponent(id)}/trajectory/export?format=${encodeURIComponent(format)}`,
+  deleteTask: (id: number, session: string) => request<{ deleted: number }>(`tasks/${id}?session=${encodeURIComponent(session)}`, undefined, "DELETE"),
+  tasks: () => request<Task[]>("tasks"),
+  task: (id: number) => request<Task>(`tasks/${id}`),
+  start: (prompt: string, model: string, tool_mode?: ToolMode, images: PastedImage[] = [], effort?: string, worktree = false, browser_mode?: BrowserMode) => request<Task>("tasks", { prompt, model, tool_mode, images, effort, worktree, browser_mode }),
+  resume: (id: string) => request<Task>(`sessions/${encodeURIComponent(id)}/resume`, {}),
+  forkTask: (id: number, turn?: number) => request<Task>(`tasks/${id}/fork`, turn === undefined ? {} : { turn }),
+  forkSession: (id: string, turn?: number) => request<Task>(`sessions/${encodeURIComponent(id)}/fork`, turn === undefined ? {} : { turn }),
+  send: (id: number, prompt: string, images: PastedImage[] = []) => request<Task>(`tasks/${id}/messages`, { prompt, images }),
+  /** Takes back a queued message; fails once the model has read it. */
+  withdraw: (id: number, message: number) =>
+    request<{ text: string; images?: MediaBlock[] | null; task: Task }>(`tasks/${id}/messages/${message}/withdraw`, {}),
+  cancel: (id: number) => request<Task>(`tasks/${id}/cancel`, {}),
+  model: (id: number, model: string) => request<Task>(`tasks/${id}/model`, { model }),
+  effort: (id: number, effort?: string) => request<Task>(`tasks/${id}/effort`, { effort }),
+  mode: (id: number, mode: string) => request<Task>(`tasks/${id}/mode`, { mode }),
+  chrome: (task?: number, args: string[] = []) => request<{ lines: string[]; automatic: boolean }>("chrome", { task, args }),
+  browser: (id: number, mode: BrowserMode) => request<Task>(`tasks/${id}/browser`, { mode }),
+  permissions: (id: number) => request<{ mode: string; rules: { name: string; rules: string[] }[] }>(`tasks/${id}/permissions`),
+  tools: () => request<ToolInfo[]>("tools"),
+  checkpoints: (id: number) => request<Checkpoint[]>(`tasks/${id}/checkpoints`),
+  rewind: (id: number, message: number, code: boolean, conversation: boolean) =>
+    request<{ prompt: string | null }>(`tasks/${id}/rewind`, { message, code, conversation }),
+  approve: (id: number, question: number, answer: "allow" | "deny" | "always") =>
+    request(`tasks/${id}/permissions/${question}`, { answer }),
+  answer: (id: number, question: number, answer: string | number) =>
+    request(`tasks/${id}/questions/${question}`, typeof answer === "number"
+      ? { status: "selected", index: answer }
+      : answer ? { status: "custom", text: answer } : { status: "cancelled" }),
+  addProvider: (config: Record<string, string>) => request<{info: Info}>("providers", config),
+  setProviderEnabled: (provider: string, enabled: boolean) => request<{info: Info}>("providers/enabled", { provider, enabled }),
+  addModel: (provider: string, model: string, options: {context_window?: number; max_tokens?: number; effort?: string; thinking?: boolean; multimodal?: boolean} = {}) => request<{info: Info}>("models", { provider, model, ...options }),
+  deleteModel: (provider: string, model: string) => request<{info: Info}>("models", { provider, model }, "DELETE"),
+  listProviderModels: (provider: string) => request<{models: Array<Record<string, unknown>>}>("providers/models", { provider }),
+  defaultModel: (model: string) => request<{info: Info}>("models/default", { model }),
+  setTitleModel: (model: string | null) => request<{info: Info}>("models/title", { model }),
+  renameSession: (id: string, title: string) => request<Session>(`sessions/${encodeURIComponent(id)}/title`, { title }),
+  autoTitleSession: (id: string, model?: string | null) => request<Session>(`sessions/${encodeURIComponent(id)}/auto-title`, model ? { model } : {}),
+  saveDeepseek: (api_key: string) => request<{info: Info}>("deepseek", { api_key }),
+  subagents: (id: number) => request<Subagent[]>(`tasks/${id}/subagents`),
+  subagent: (id: number, agent: string) => request<SubagentDetail>(`tasks/${id}/subagents/${encodeURIComponent(agent)}`),
+  stopSubagent: (id: number, agent: string) => request<{stopped: boolean}>(`tasks/${id}/subagents/${encodeURIComponent(agent)}/stop`, {}),
+  extensions: () => request<Extensions>("extensions"),
+  saveExtensions: (config: Partial<ExtensionConfig>) => request<Extensions>("extensions", config, "PUT"),
+  reloadExtensions: () => request<{ info: Info; warnings: string[]; tasks_refreshed: number; tasks_busy: number }>("extensions/reload", {}),
+  switchExtension: (target: "skills" | "mcp" | "plugins" | "server" | "skill", enabled: boolean, name?: string) =>
+    request<{reload_required: boolean}>("extensions/switch", { target, enabled, name }),
+  addSkill: (text: string) => request<{name: string}>("extensions/skills", { text }),
+  mcpServers: async () => {
+    const result = await request<{ servers: Array<Partial<McpServerConfig> & { name: string; config?: unknown }> }>("mcp-servers")
+    return { ...result, servers: result.servers.map(server => {
+      const config = server.config && typeof server.config === "object" && !Array.isArray(server.config) ? server.config as Record<string, unknown> : server
+      return { ...config, name: server.name } as McpServerConfig
+    }) }
+  },
+  saveMcpServer: (name: string, config: Record<string, unknown>, create = false) => request<{ server: { name: string; config: Record<string, unknown> }; reload_required: boolean }>("mcp-servers", { name, config, create }, "PUT"),
+  importMcpServers: (servers: Record<string, Record<string, unknown>>, replace: string[] = []) => request<{ imported: number; reload_required: boolean }>("mcp-servers/import", { servers, replace }, "POST"),
+  deleteMcpServer: (name: string) => request<{deleted: boolean}>(`mcp-servers/${encodeURIComponent(name)}`, undefined, "DELETE"),
+  plugins: () => request<{plugins: PluginInfo[]}>("plugins"),
+  pluginMarketplaces: () => request<{marketplaces: MarketplaceInfo[]}>("plugins/marketplaces"),
+  availablePlugins: (market?: string) => request<{marketplaces: AvailableMarketplace[]}>("plugins/available" + (market ? "?market=" + encodeURIComponent(market) : "")),
+  pluginDetails: (id: string) => request<PluginInfo>("plugins/details?id=" + encodeURIComponent(id)),
+  installPlugin: (id: string, options: Record<string, unknown>, secrets: Record<string, unknown>) => request<{lines: string[]}>("plugins/install", { id, options, secrets }),
+  configurePlugin: (id: string, options: Record<string, unknown>, secrets: Record<string, unknown>) => request<{lines: string[]}>("plugins/configure", { id, options, secrets }),
+  uninstallPlugin: (id: string, keepData = false) => request<{lines: string[]}>("plugins/uninstall", { id, keep_data: keepData }),
+  setPluginEnabled: (id: string, enabled: boolean) => request<{lines: string[]}>(enabled ? "plugins/enable" : "plugins/disable", { id, enabled }),
+  updatePlugins: () => request<{lines: string[]}>("plugins/update", {}),
+  addMarketplace: (source: string, autoUpdate = false) => request<{lines: string[]}>("plugins/marketplaces/add", { source, auto_update: autoUpdate }),
+  removeMarketplace: (name: string) => request<{lines: string[]}>("plugins/marketplaces/remove", { name }),
+  memory: () => request<Memories>("memory"),
+  saveMemory: (memory: MemoryDraft, original?: Memory) => request<Memory>("memory", {
+    memory, original: original && { scope: original.scope, id: original.id, version: original.version },
+  }, "PUT"),
+  deleteMemory: ({ scope, id, version }: Memory) => request<{ deleted: boolean }>("memory/delete", { scope, id, version }),
+  enableMemory: (enabled: boolean) => request<Memories>("memory/enabled", { enabled }),
+  openMemoryFolder: (scope: MemoryScope) => request<object>("desktop/memory-folder?scope=" + scope, {}),
+  schedules: () => request<Schedule[]>("schedules"),
+  schedule: (input: ScheduleInput) => request<Schedule>("schedules", input),
+  updateSchedule: (schedule: Schedule) => request<Schedule>(`schedules/${encodeURIComponent(schedule.id)}`, schedule, "PUT"),
+  deleteSchedule: (schedule: Schedule) => request<{deleted: boolean}>(`schedules/${encodeURIComponent(schedule.id)}?version=${schedule.version}`, undefined, "DELETE"),
+}
+
+export type PastedImage = { n: number; media_type: string; data: string }
+
+// Axum sends one JSON data line per event. Sequence numbers start at zero.
+export function subscribe(id: number, receive: (event: TaskEvent, seq: number) => void, online: (ok: boolean) => void) {
+  const controller = new AbortController()
+  const { signal } = controller
+  let last = -1
+  let timer: ReturnType<typeof setTimeout>
+  async function connect() {
+    try {
+      const after = last < 0 ? "" : "?after=" + last
+      const response = await fetch(`/api/tasks/${id}/events` + after, {
+        signal, headers: { "X-Harness-Thinking": "1" },
+      })
+      if (!response.ok || !response.body) throw new Error("SSE unavailable")
+      online(true)
+      let buffer = ""
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+      while (!signal.aborted) {
+        const chunk = await reader.read()
+        if (chunk.done) break
+        buffer += chunk.value
+        const frames = buffer.split(/\r?\n\r?\n/)
+        buffer = frames.pop()!
+        for (const frame of frames) {
+          const seq = /^id: *(\d+)/m.exec(frame)
+          const data = /^data: *(.*)$/m.exec(frame)
+          if (!seq || !data) continue
+          const number = Number(seq[1])
+          const event = JSON.parse(data[1]) as TaskEvent
+          // A real reset (rewind) also has a new id. An old duplicate must
+          // never erase frames we already rendered.
+          if (number <= last || signal.aborted) continue
+          receive(event, number)
+          last = number
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) console.warn("Event stream disconnected", error)
+    }
+    if (!signal.aborted) {
+      online(false)
+      timer = setTimeout(connect, 1000)
+    }
+  }
+  void connect()
+  return () => { controller.abort(); clearTimeout(timer) }
+}

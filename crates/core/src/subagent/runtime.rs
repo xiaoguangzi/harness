@@ -1,0 +1,1346 @@
+//! The subagents of one conversation. Each is a conversation of its own that
+//! outlives its runs, the parent's turns and the app: it is saved with the
+//! parent's, and a message continues it with its context.
+//!
+//! A run ends in one report, which goes to the parent's inbox. A call that
+//! waits for it takes it out from there ([`Subagents::collect`]); otherwise
+//! the parent's next request takes it along, or a turn starts for it. So the
+//! model gets each report once, whether it waited, was interrupted while it
+//! did, or the app quit in between.
+//!
+//! Interrupting the turn stops the runs a call waits for; the others go on.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+
+use super::worktree::{Isolation, Worktree};
+use super::{ForkBase, MAX_RESULT_BYTES, Reporter};
+use crate::agent::{Agent, Inbox, Observer, UsageLog};
+use crate::extensions::hooks::Hooks;
+use crate::llm::{Client, Message};
+use crate::session::Autosave;
+use crate::session::checkpoint::FileHistory;
+use crate::tools::shells::Shells;
+use crate::tools::{ToolOutput, spill, truncate};
+
+/// Subagents of one conversation that may run at once.
+pub const MAX_RUNNING: usize = 8;
+/// Subagents kept in memory; the oldest saved ones that rest are loaded
+/// again when they are continued.
+const MAX_LIVE: usize = 16;
+/// How often a running subagent's conversation is saved, at most.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// Reports are cut to this many bytes in progress events.
+const MAX_EVENT_REPORT_BYTES: usize = 20_000;
+/// Tool outputs are cut to this many characters in the detail transcript.
+const MAX_TRANSCRIPT_BYTES: usize = 20_000;
+/// What a stopped subagent said last is cut to this many bytes.
+const MAX_LAST_SAID_BYTES: usize = 4_000;
+
+tokio::task_local! {
+    static CONTEXT: (Arc<Subagents>, Client, bool);
+}
+
+/// Runs `future`, a turn of the conversation that owns `subagents`, so the
+/// subagent tools it calls act on that conversation and new subagents start
+/// from its current `client`. `nested` says the conversation is a
+/// subagent's, which starts none.
+pub async fn scope<F: Future>(
+    subagents: Arc<Subagents>,
+    client: Client,
+    nested: bool,
+    future: F,
+) -> F::Output {
+    CONTEXT.scope((subagents, client, nested), future).await
+}
+
+/// The subagents and model of the conversation whose turn is running.
+pub fn current() -> Option<(Arc<Subagents>, Client)> {
+    CONTEXT
+        .try_with(|(subagents, client, _)| (subagents.clone(), client.clone()))
+        .ok()
+}
+
+/// Whether the running turn is a subagent's.
+pub fn nested() -> bool {
+    CONTEXT.try_with(|(_, _, nested)| *nested).unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Status {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Running => "running",
+            Status::Completed => "completed",
+            Status::Failed => "failed",
+            Status::Stopped => "stopped",
+        }
+    }
+}
+
+pub struct Subagents {
+    /// The parent's token counts, which the subagents add to.
+    usage: Arc<UsageLog>,
+    /// The parent's checkpoints, where the files the subagents change are
+    /// kept.
+    history: Arc<FileHistory>,
+    /// The parent's hooks, which each subagent runs as its own.
+    hooks: Mutex<Hooks>,
+    /// In the order they started.
+    children: Mutex<Vec<Arc<Child>>>,
+    shared: Arc<Shared>,
+    /// What a fork starts from, while the calls that may start one run.
+    fork_base: Mutex<Option<ForkBase>>,
+}
+
+/// What the subagents of a conversation have in common.
+struct Shared {
+    /// The parent's inbox, where reports go.
+    parent: Arc<Inbox>,
+    /// Where progress goes.
+    reporter: Mutex<Option<Reporter>>,
+    /// Where the parent's conversation is saved, if it is.
+    store: Mutex<Option<Autosave>>,
+}
+
+impl Shared {
+    fn report(&self, event: &Value) {
+        let reporter = self.reporter.lock().unwrap().clone();
+        if let Some(reporter) = reporter {
+            reporter(event);
+        }
+    }
+}
+
+pub struct Child {
+    /// Its place among the saved subagents.
+    position: usize,
+    pub id: String,
+    pub agent_type: String,
+    /// The tool call that started this subagent (the agent tool call id), for
+    /// restoring the nesting in trajectories and span trees.
+    pub parent_tool_call_id: Option<String>,
+    color: Option<String>,
+    pub description: String,
+    pub model: String,
+    effort: String,
+    /// The tools it has: continued later, it gets no others.
+    tools: Vec<String>,
+    /// Whether no call waits for the run.
+    background: AtomicBool,
+    tool_calls: AtomicUsize,
+    /// What the run's latest tool call was, e.g. `bash: cargo test`.
+    last_call: Mutex<Option<String>>,
+    /// Its prompts, replies and tool calls, in order, for the detail view.
+    transcript: Mutex<Vec<Value>>,
+    state: Mutex<State>,
+    changed: Notify,
+    saving: Mutex<Saving>,
+    shared: Arc<Shared>,
+}
+
+struct State {
+    status: Status,
+    /// Counts runs, so a stopped run cannot overwrite a later one.
+    run: u64,
+    started: Instant,
+    updated_at: u64,
+    /// How long the last run took, once it ended.
+    took: Option<Duration>,
+    handle: Option<AbortHandle>,
+    /// The last run's report, once it ended.
+    output: Option<ToolOutput>,
+    /// `None` for one that was saved and not continued since.
+    live: Option<Arc<Live>>,
+    /// The worktree of one that is not live, as saved.
+    worktree: Option<Value>,
+}
+
+/// A subagent in memory.
+struct Live {
+    agent: tokio::sync::Mutex<Agent>,
+    /// The child's own inbox: messages sent to it while it runs.
+    inbox: Arc<Inbox>,
+    shells: Arc<Shells>,
+    /// The worktree context of the conversation that started it, for a
+    /// subagent without a worktree of its own (a conversation working in
+    /// one).
+    isolation: Option<Isolation>,
+    workdir: Option<std::path::PathBuf>,
+    /// The git worktree it works in, with `isolation: "worktree"`. Kept
+    /// last so the agent's background commands stop before it is removed.
+    worktree: Option<Worktree>,
+}
+
+/// How much of a subagent is saved as it is now.
+#[derive(Default)]
+struct Saving {
+    record: bool,
+    /// Whether the saved record says the model has the report.
+    reported: bool,
+    messages: bool,
+    /// The conversation it belongs to was left; it must not end up in the
+    /// next one.
+    forgotten: bool,
+}
+
+/// A run of a subagent.
+#[derive(Clone)]
+pub struct Run {
+    pub child: Arc<Child>,
+    run: u64,
+}
+
+impl Run {
+    pub(crate) fn running(&self) -> bool {
+        let state = self.child.state.lock().unwrap();
+        state.run == self.run && state.status == Status::Running
+    }
+
+    pub(crate) async fn finished(&self) {
+        loop {
+            let changed = self.child.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.running() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    fn key(&self) -> String {
+        self.child.key(self.run)
+    }
+
+    /// How the run stands, for `wait_tasks`: the report itself is in the
+    /// parent's inbox, which its next request takes along.
+    pub(crate) fn standing(&self) -> Value {
+        let pending = self.child.shared.parent.holds(&self.key());
+        let state = self.child.state.lock().unwrap();
+        let mut standing = json!({"task_id": self.child.id, "status": state.status.as_str()});
+        if state.status == Status::Running {
+            standing["progress"] = json!(self.child.progress(&state));
+        } else {
+            standing["report"] = json!(if pending {
+                "follows"
+            } else {
+                "you already have it"
+            });
+        }
+        standing
+    }
+}
+
+/// What it takes to continue a subagent that is not in memory.
+pub struct Saved {
+    pub agent_type: String,
+    pub model: String,
+    pub effort: String,
+    pub tools: Vec<String>,
+    pub worktree: Option<Value>,
+    pub messages: Vec<Message>,
+}
+
+impl Subagents {
+    pub fn new(
+        parent: Arc<Inbox>,
+        usage: Arc<UsageLog>,
+        history: Arc<FileHistory>,
+        hooks: Hooks,
+    ) -> Self {
+        Self {
+            usage,
+            history,
+            hooks: Mutex::new(hooks),
+            children: Mutex::new(Vec::new()),
+            shared: Arc::new(Shared {
+                parent,
+                reporter: Mutex::new(None),
+                store: Mutex::new(None),
+            }),
+            fork_base: Mutex::new(None),
+        }
+    }
+
+    /// Saves the subagents with the conversation `store` saves.
+    pub fn set_store(&self, store: Option<Autosave>) {
+        *self.shared.store.lock().unwrap() = store;
+    }
+
+    /// Takes up the subagents saved with a resumed conversation. The model
+    /// hears with its next request of reports it did not get, and of runs
+    /// that were cut off.
+    pub fn resume(&self) -> Result<()> {
+        let Some(store) = self.shared.store.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let children: Vec<Arc<Child>> = store
+            .subagents()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, record)| Arc::new(Child::saved(record, index, self.shared.clone())))
+            .collect();
+        *self.children.lock().unwrap() = children;
+        self.sync();
+        Ok(())
+    }
+
+    /// Saves what changed since it was last saved, e.g. that the model now
+    /// has a report. Called whenever the parent's conversation was saved.
+    pub fn sync(&self) {
+        let children = self.children.lock().unwrap().clone();
+        for child in children {
+            child.sync();
+        }
+    }
+
+    /// Keeps what a fork would start from (`None` forgets it).
+    pub fn set_fork_base(&self, base: Option<ForkBase>) {
+        *self.fork_base.lock().unwrap() = base;
+    }
+
+    pub fn fork_base(&self) -> Option<ForkBase> {
+        self.fork_base.lock().unwrap().clone()
+    }
+
+    /// Gives subagents started from here on `hooks` (as theirs).
+    pub fn set_hooks(&self, hooks: Hooks) {
+        *self.hooks.lock().unwrap() = hooks;
+    }
+
+    /// Sends this conversation's subagent progress to `reporter` instead of
+    /// the `agent` tool's.
+    pub fn set_reporter(&self, reporter: Reporter) {
+        *self.shared.reporter.lock().unwrap() = Some(reporter);
+    }
+
+    /// Starts `agent` on `prompt` as a new subagent. Progress goes to
+    /// `fallback` if the conversation set no place for it.
+    pub fn spawn(
+        &self,
+        agent: Agent,
+        agent_type: &str,
+        description: &str,
+        prompt: String,
+        worktree: Option<Worktree>,
+        fallback: &Reporter,
+    ) -> Result<Run> {
+        self.shared
+            .reporter
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| fallback.clone());
+        let mut children = self.children.lock().unwrap();
+        check_capacity(&children)?;
+        let id = new_id(&children, agent_type);
+        let child = Arc::new(Child {
+            position: children.iter().map(|c| c.position + 1).max().unwrap_or(0),
+            agent_type: agent_type.to_string(),
+            parent_tool_call_id: crate::tools::progress::call_id(),
+            color: agent.color.clone(),
+            description: description.to_string(),
+            model: agent.model().to_string(),
+            effort: agent.client().effort().as_str().to_string(),
+            tools: agent.tools().names().map(String::from).collect(),
+            background: AtomicBool::new(true),
+            tool_calls: AtomicUsize::new(0),
+            last_call: Mutex::new(None),
+            transcript: Mutex::new(Vec::new()),
+            state: Mutex::new(State {
+                status: Status::Stopped,
+                run: 0,
+                started: Instant::now(),
+                updated_at: crate::session::now(),
+                took: None,
+                handle: None,
+                output: None,
+                live: Some(self.adopt(agent, &id, agent_type, worktree)),
+                worktree: None,
+            }),
+            id,
+            changed: Notify::new(),
+            saving: Mutex::default(),
+            shared: self.shared.clone(),
+        });
+        children.push(child.clone());
+        // Started under the lock, so a message sent meanwhile cannot start it too.
+        let run = child.start(prompt)?;
+        let resting = rest(&children);
+        drop(children);
+        drop(resting);
+        child.save(None);
+        Ok(run)
+    }
+
+    /// Makes `agent` subagent `id` of this conversation.
+    fn adopt(
+        &self,
+        mut agent: Agent,
+        id: &str,
+        agent_type: &str,
+        worktree: Option<Worktree>,
+    ) -> Arc<Live> {
+        agent.set_usage(self.usage.clone());
+        agent.set_file_history(self.history.clone());
+        agent.set_hooks(self.hooks.lock().unwrap().for_subagent(id, agent_type));
+        Arc::new(Live {
+            inbox: agent.inbox().clone(),
+            shells: agent.shells().clone(),
+            isolation: super::worktree::current_isolation(),
+            workdir: crate::tools::workdir::current(),
+            worktree,
+            agent: tokio::sync::Mutex::new(agent),
+        })
+    }
+
+    /// Whether subagent `id` is an `agent_type` that is not in memory.
+    pub fn is_unloaded(&self, id: &str, agent_type: &str) -> bool {
+        self.find(id).is_ok_and(|child| {
+            child.agent_type == agent_type && child.state.lock().unwrap().live.is_none()
+        })
+    }
+
+    /// What it takes to continue subagent `id` if it is not in memory.
+    pub fn to_load(&self, id: &str) -> Result<Option<Saved>> {
+        let child = self.find(id)?;
+        let worktree = {
+            let state = child.state.lock().unwrap();
+            if state.live.is_some() {
+                return Ok(None);
+            }
+            state.worktree.clone()
+        };
+        let store = self.shared.store.lock().unwrap().clone();
+        let messages =
+            store.map_or_else(|| Ok(Vec::new()), |s| s.subagent_messages(child.position))?;
+        if messages.is_empty() {
+            bail!("the conversation of subagent {id} was not saved; start a new one for more work");
+        }
+        Ok(Some(Saved {
+            agent_type: child.agent_type.clone(),
+            model: child.model.clone(),
+            effort: child.effort.clone(),
+            tools: child.tools.clone(),
+            worktree,
+            messages,
+        }))
+    }
+
+    /// Sends `message` to subagent `id`: one that runs reads it at its next
+    /// step, any other runs again on it, as `loaded` if it was not in
+    /// memory. The run whose report will answer it, and how far that is if
+    /// it was running already.
+    pub fn send(
+        &self,
+        id: &str,
+        message: String,
+        loaded: Option<(Agent, Option<Worktree>)>,
+    ) -> Result<(Run, Option<String>)> {
+        // Runs start under this lock only.
+        let children = self.children.lock().unwrap();
+        let child = find(&children, id)?;
+        {
+            let state = child.state.lock().unwrap();
+            if state.status == Status::Running
+                && let Some(live) = &state.live
+            {
+                child.log(json!({"type": "user", "text": message.as_str()}));
+                // The run takes this lock to finish, so it still reads this.
+                let text = format!("A message from the agent that started you:\n\n{message}");
+                live.inbox
+                    .push_message(vec![json!({"type": "text", "text": text})], None);
+                let run = Run {
+                    run: state.run,
+                    child: child.clone(),
+                };
+                let progress = child.progress(&state);
+                if let Some((_, Some(tree))) = loaded {
+                    tree.leave();
+                }
+                return Ok((run, Some(progress)));
+            }
+        }
+        check_capacity(&children)?;
+        if let Some((agent, worktree)) = loaded {
+            let mut state = child.state.lock().unwrap();
+            if state.live.is_none() {
+                state.live = Some(self.adopt(agent, id, &child.agent_type, worktree));
+            } else if let Some(tree) = worktree {
+                tree.leave();
+            }
+        }
+        let run = child.start(message)?;
+        let resting = rest(&children);
+        drop(children);
+        drop(resting);
+        child.save(None);
+        Ok((run, None))
+    }
+
+    /// Waits for the report of `run` and takes it out of the parent's
+    /// inbox. A message from the user ends the wait, not the run. Dropping
+    /// the wait (the user interrupted the turn) stops the run.
+    pub async fn collect(&self, run: &Run) -> ToolOutput {
+        struct StopOnDrop<'a>(Option<&'a Run>);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(run) = self.0 {
+                    run.child.stop(
+                        Some(run.run),
+                        Some(("The user interrupted the turn that waited for it", false)),
+                    );
+                }
+            }
+        }
+        let child = &run.child;
+        child.background.store(false, Ordering::Relaxed);
+        let mut stop = StopOnDrop(Some(run));
+        let finished = tokio::select! {
+            biased;
+            () = run.finished() => true,
+            () = self.shared.parent.input_wanted() => false,
+        };
+        stop.0 = None;
+        if !finished {
+            child.background.store(true, Ordering::Relaxed);
+            let state = child.state.lock().unwrap();
+            return ToolOutput::ok(format!(
+                "Subagent {} goes on in the background ({}), as a message from the user came in. Its report \
+                 arrives in a later message.",
+                child.id,
+                child.progress(&state)
+            ));
+        }
+        let first = self.shared.parent.acknowledge(&run.key());
+        let state = child.state.lock().unwrap();
+        let output = state
+            .output
+            .clone()
+            .filter(|_| first && state.run == run.run);
+        let Some(output) = output else {
+            return ToolOutput::ok(format!(
+                "Subagent {} finished; its report went to another call or message.",
+                child.id
+            ));
+        };
+        ToolOutput {
+            content: format!(
+                "{}\n\n(agent_id: {} · {})",
+                output.content,
+                child.id,
+                child.progress(&state)
+            ),
+            ..output
+        }
+    }
+
+    /// Stops subagent `id` if it is running; it can be continued. With
+    /// `tell`, as when the user stopped it, the parent hears of it, and
+    /// starts a turn for it if `tell` says so. False if it was not running.
+    pub fn stop(&self, id: &str, tell: Option<bool>) -> Result<bool> {
+        let note = tell.map(|wake| ("The user stopped it", wake));
+        Ok(self.find(id)?.stop(None, note))
+    }
+
+    /// How subagent `id` stands, for the model that stopped it.
+    pub fn standing(&self, id: &str) -> Result<String> {
+        let child = self.find(id)?;
+        let (mut text, live) = {
+            let state = child.state.lock().unwrap();
+            (child.progress(&state), state.live.clone())
+        };
+        if let Some(tree) = live.as_ref().and_then(|live| live.worktree.as_ref()) {
+            text.push_str(&format!(". {}", tree.whereabouts()));
+        }
+        if let Some(said) = child.last_said() {
+            text.push_str(&format!("\n\nIt said last:\n{said}"));
+        }
+        Ok(text)
+    }
+
+    /// Stops every running subagent, as the user asked; returns how many.
+    pub fn stop_all(&self) -> usize {
+        let children = self.children.lock().unwrap().clone();
+        let note = Some(("The user stopped it", false));
+        children.iter().filter(|c| c.stop(None, note)).count()
+    }
+
+    /// Stops and forgets every subagent, e.g. for a new conversation. What
+    /// is saved of them stays with the conversation they belong to.
+    pub fn reset(&self) {
+        let children = std::mem::take(&mut *self.children.lock().unwrap());
+        for child in children {
+            child.stop(None, Some(("The conversation was closed", false)));
+            child.saving.lock().unwrap().forgotten = true;
+        }
+    }
+
+    /// How many subagents run that no call waits for.
+    pub fn running_in_background(&self) -> usize {
+        let children = self.children.lock().unwrap();
+        children
+            .iter()
+            .filter(|c| c.is_running() && c.background.load(Ordering::Relaxed))
+            .count()
+    }
+
+    /// The runs under way.
+    pub(crate) fn running(&self) -> Vec<Run> {
+        let children = self.children.lock().unwrap().clone();
+        let runs = children.into_iter().map(Child::latest);
+        runs.filter(Run::running).collect()
+    }
+
+    /// The latest run of subagent `id`.
+    pub(crate) fn latest(&self, id: &str) -> Result<Run> {
+        Ok(self.find(id)?.latest())
+    }
+
+    /// Each subagent's current state, oldest first. Polled, so without the
+    /// transcripts, which can hold images.
+    pub fn list(&self) -> Vec<Value> {
+        let children = self.children.lock().unwrap().clone();
+        let mut list = Vec::new();
+        for child in children {
+            let mut item = child.snapshot();
+            if let Some(said) = child.last_said() {
+                let line = said.lines().next().unwrap_or_default();
+                item["preview"] = json!(line.chars().take(160).collect::<String>());
+            }
+            list.push(item);
+        }
+        list
+    }
+
+    /// Every subagent with its transcript.
+    pub fn export(&self) -> Vec<Value> {
+        let children = self.children.lock().unwrap().clone();
+        children.iter().map(|child| child.detail()).collect()
+    }
+
+    /// Subagent `id`'s current state and transcript, for the detail view.
+    pub fn detail(&self, id: &str) -> Result<Value> {
+        Ok(self.find(id)?.detail())
+    }
+
+    fn find(&self, id: &str) -> Result<Arc<Child>> {
+        find(&self.children.lock().unwrap(), id)
+    }
+}
+
+impl Drop for Subagents {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+fn find(children: &[Arc<Child>], id: &str) -> Result<Arc<Child>> {
+    if let Some(child) = children.iter().find(|c| c.id == id) {
+        return Ok(child.clone());
+    }
+    let ids: Vec<&str> = children
+        .iter()
+        .rev()
+        .take(12)
+        .map(|c| c.id.as_str())
+        .collect();
+    match ids.is_empty() {
+        true => bail!("no subagent `{id}`: this conversation has started none"),
+        false => bail!(
+            "no subagent `{id}` in this conversation; the latest are {}",
+            ids.join(", ")
+        ),
+    }
+}
+
+fn check_capacity(children: &[Arc<Child>]) -> Result<()> {
+    if children.iter().filter(|c| c.is_running()).count() >= MAX_RUNNING {
+        bail!(
+            "{MAX_RUNNING} subagents are already running; wait for one to finish or stop one first"
+        );
+    }
+    Ok(())
+}
+
+/// `explore-2`: a name the model and the user can tell from the others, not
+/// taken by any of `children`, saved ones included.
+fn new_id(children: &[Arc<Child>], agent_type: &str) -> String {
+    let name: String = agent_type
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut n = 1 + children
+        .iter()
+        .filter(|c| c.agent_type == agent_type)
+        .count();
+    while children.iter().any(|c| c.id == format!("{name}-{n}")) {
+        n += 1;
+    }
+    format!("{name}-{n}")
+}
+
+/// Takes the oldest subagents beyond [`MAX_LIVE`] that rest out of memory.
+/// To be dropped without the lock on `children`: that may run git.
+fn rest(children: &[Arc<Child>]) -> Vec<Arc<Live>> {
+    let is_live = |c: &&Arc<Child>| c.state.lock().unwrap().live.is_some();
+    let over = children
+        .iter()
+        .filter(is_live)
+        .count()
+        .saturating_sub(MAX_LIVE);
+    children
+        .iter()
+        .filter_map(|c| c.rest())
+        .take(over)
+        .collect()
+}
+
+impl Child {
+    /// A subagent from its saved `record`. One that was running was cut off.
+    fn saved(record: Value, index: usize, shared: Arc<Shared>) -> Self {
+        let text = |key: &str| record[key].as_str().unwrap_or_default().to_string();
+        let number = |key: &str| record[key].as_u64().unwrap_or(0);
+        let cut_off = record["status"] == "running";
+        let status = match record["status"].as_str() {
+            Some("completed") => Status::Completed,
+            Some("failed") => Status::Failed,
+            _ => Status::Stopped,
+        };
+        let transcript = record["transcript"].as_array().cloned();
+        let child = Self {
+            position: record["position"].as_u64().map_or(index, |p| p as usize),
+            id: text("id"),
+            agent_type: text("agent_type"),
+            parent_tool_call_id: record["parent_tool_call_id"].as_str().map(String::from),
+            color: record["color"].as_str().map(String::from),
+            description: text("description"),
+            model: text("model"),
+            effort: text("effort"),
+            tools: record["tools"]
+                .as_array()
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(|n| n.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            background: AtomicBool::new(record["background"] == true),
+            tool_calls: AtomicUsize::new(number("tool_calls") as usize),
+            last_call: Mutex::new(record["last_call"].as_str().map(String::from)),
+            transcript: Mutex::new(transcript.unwrap_or_default()),
+            changed: Notify::new(),
+            saving: Mutex::new(Saving {
+                record: !cut_off,
+                // Earlier versions did not say; the model had those reports.
+                reported: record["reported"] != false,
+                messages: true,
+                forgotten: false,
+            }),
+            shared,
+            state: Mutex::new(State {
+                status,
+                run: number("run"),
+                started: Instant::now(),
+                updated_at: number("updated_at"),
+                took: Some(Duration::from_secs(number("seconds"))),
+                handle: None,
+                output: record["report"].as_str().map(|report| ToolOutput {
+                    is_error: status != Status::Completed,
+                    ..ToolOutput::ok(report)
+                }),
+                live: None,
+                worktree: record.get("worktree").filter(|w| w.is_object()).cloned(),
+            }),
+        };
+        if cut_off {
+            child.log(json!({"type": "note", "text": "已停止"}));
+        }
+        if record["reported"] == false {
+            let mut state = child.state.lock().unwrap();
+            if cut_off {
+                state.output = Some(child.stopped("The app was closed"));
+            }
+            let key = child.key(state.run);
+            child
+                .shared
+                .parent
+                .push_report(key, child.notification(&state), false);
+        }
+        child
+    }
+
+    fn key(&self, run: u64) -> String {
+        format!("agent:{}:{run}", self.id)
+    }
+
+    fn latest(self: Arc<Self>) -> Run {
+        let run = self.state.lock().unwrap().run;
+        Run { child: self, run }
+    }
+
+    fn is_running(&self) -> bool {
+        self.state.lock().unwrap().status == Status::Running
+    }
+
+    fn label(&self) -> String {
+        format!("{}: {}", self.agent_type, self.description)
+    }
+
+    fn log(&self, entry: Value) {
+        self.transcript.lock().unwrap().push(entry);
+    }
+
+    /// Lets go of what a saved subagent that rests holds in memory.
+    fn rest(&self) -> Option<Arc<Live>> {
+        {
+            let saving = self.saving.lock().unwrap();
+            if !saving.record || !saving.messages {
+                return None;
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.status == Status::Running {
+            return None;
+        }
+        let live = state.live.take()?;
+        if live.shells.list().iter().any(|(_, _, running)| *running) {
+            state.live = Some(live);
+            return None;
+        }
+        state.worktree = live.worktree.as_ref().map(Worktree::checkout);
+        Some(live)
+    }
+
+    /// Starts a run on `prompt`. Only one start may go on at a time.
+    fn start(self: &Arc<Self>, prompt: String) -> Result<Run> {
+        let run = {
+            let mut state = self.state.lock().unwrap();
+            state.run += 1;
+            state.status = Status::Running;
+            state.started = Instant::now();
+            state.updated_at = crate::session::now();
+            state.took = None;
+            state.output = None;
+            state.run
+        };
+        self.background.store(true, Ordering::Relaxed);
+        self.tool_calls.store(0, Ordering::Relaxed);
+        *self.last_call.lock().unwrap() = None;
+        self.log(json!({"type": "user", "text": prompt.as_str()}));
+        self.report(None);
+        let mut state = self.state.lock().unwrap();
+        let live = state.live.clone().context("the subagent is not loaded")?;
+        let task = self.clone().run(live, run, prompt);
+        // The run takes this lock to finish, so it cannot end before its
+        // handle is stored.
+        state.handle = Some(tokio::spawn(task).abort_handle());
+        drop(state);
+        self.changed.notify_waiters();
+        Ok(Run {
+            child: self.clone(),
+            run,
+        })
+    }
+
+    async fn run(self: Arc<Self>, live: Arc<Live>, run: u64, prompt: String) {
+        let mut content = vec![json!({"type": "text", "text": prompt})];
+        loop {
+            let mut agent = live.agent.lock().await;
+            agent.set_on_round(self.saver());
+            // A stopped run leaves the history to repair before counting it.
+            agent.finish_cancelled().await;
+            let start = agent.conversation_len();
+            let mut observer = SubObserver {
+                child: &self,
+                text: String::new(),
+                scripts: Default::default(),
+            };
+            // Removed after a run that left nothing in it.
+            if let Some(tree) = &live.worktree
+                && let Err(e) = tree.ensure()
+            {
+                content = vec![
+                    json!({"type": "text", "text": format!("Your git worktree could not be made again ({e:#}); stop and report that.")}),
+                ];
+            }
+            let turn = Box::pin(agent.run_turn(std::mem::take(&mut content), &mut observer));
+            let result = if let Some(tree) = &live.worktree {
+                super::worktree::scope(tree, turn).await
+            } else if let Some(isolation) = &live.isolation {
+                let workdir = live.workdir.clone();
+                let workdir = workdir.unwrap_or_else(crate::tools::workdir::get);
+                super::worktree::scope_isolated(isolation.clone(), workdir, turn).await
+            } else if let Some(workdir) = &live.workdir {
+                crate::tools::workdir::scope(Some(workdir.clone()), turn).await
+            } else {
+                turn.await
+            };
+            observer.flush_text();
+            let ok = result.is_ok();
+            let mut output = outcome(
+                &agent,
+                start,
+                result,
+                self.tool_calls.load(Ordering::Relaxed),
+            );
+            let messages = agent.conversation();
+            drop(agent);
+            let superseded = |state: &State| state.run != run || state.status != Status::Running;
+            if superseded(&self.state.lock().unwrap()) {
+                return;
+            }
+            if !(ok && live.inbox.wants_turn())
+                && let Some(tree) = &live.worktree
+            {
+                let busy = live.shells.list().iter().any(|(_, _, running)| *running);
+                output
+                    .content
+                    .push_str(&format!("\n\n({})", tree.settle(busy)));
+            }
+            {
+                let mut state = self.state.lock().unwrap();
+                if superseded(&state) {
+                    return;
+                }
+                // A message came in just as it finished: carry on with it.
+                if ok && live.inbox.wants_turn() {
+                    continue;
+                }
+                state.status = match output.is_error {
+                    true => Status::Failed,
+                    false => Status::Completed,
+                };
+                state.took = Some(state.started.elapsed());
+                state.updated_at = crate::session::now();
+                state.handle = None;
+                state.output = Some(output.clone());
+                // Pushed under the lock, so nobody sees it finished but unreported.
+                let report = self.notification(&state);
+                self.shared.parent.push_completion(self.key(run), report);
+            }
+            if output.is_error {
+                self.log(json!({"type": "error", "text": truncate(&output.content, MAX_TRANSCRIPT_BYTES)}));
+            }
+            self.report(Some(&output));
+            self.save(Some(&messages));
+            self.changed.notify_waiters();
+            return;
+        }
+    }
+
+    /// Stops the running run (only run `run`, if given). `note` says why, for
+    /// the parent, and whether that starts a turn there.
+    fn stop(self: &Arc<Self>, run: Option<u64>, note: Option<(&str, bool)>) -> bool {
+        let live = {
+            let mut state = self.state.lock().unwrap();
+            if state.status != Status::Running || run.is_some_and(|r| r != state.run) {
+                return false;
+            }
+            if let Some(handle) = state.handle.take() {
+                handle.abort();
+            }
+            state.status = Status::Stopped;
+            state.updated_at = crate::session::now();
+            state.took = Some(state.started.elapsed());
+            state.output = Some(self.stopped(note.map_or("It was stopped", |(why, _)| why)));
+            if let Some((_, wake)) = note {
+                let report = self.notification(&state);
+                self.shared
+                    .parent
+                    .push_report(self.key(state.run), report, wake);
+            }
+            state.live.clone()
+        };
+        self.log(json!({"type": "note", "text": "已停止"}));
+        self.changed.notify_waiters();
+        self.report(None);
+        self.save(None);
+        // Its conversation, once the aborted run has let go of it.
+        if let (Some(live), Ok(runtime)) = (live, tokio::runtime::Handle::try_current()) {
+            let child = self.clone();
+            runtime.spawn(async move {
+                let mut agent = live.agent.lock().await;
+                if child.is_running() {
+                    return;
+                }
+                agent.finish_cancelled().await;
+                let messages = agent.conversation();
+                drop(agent);
+                child.save(Some(&messages));
+            });
+        }
+        true
+    }
+
+    /// The outcome of a run that was stopped, for the reason `why`.
+    fn stopped(&self, why: &str) -> ToolOutput {
+        let mut text = format!(
+            "{why} before it finished. Changes it made so far remain; message_agent continues it where it was."
+        );
+        if let Some(said) = self.last_said() {
+            text.push_str(&format!("\n\nIt said last:\n{said}"));
+        }
+        ToolOutput::error(text)
+    }
+
+    /// What it wrote last in this run.
+    fn last_said(&self) -> Option<String> {
+        let transcript = self.transcript.lock().unwrap();
+        let run = transcript
+            .iter()
+            .rev()
+            .take_while(|entry| entry["type"] != "user");
+        let said = run
+            .filter(|entry| entry["type"] == "text" || entry["type"] == "error")
+            .filter_map(|entry| entry["text"].as_str().map(str::trim))
+            .find(|text| !text.is_empty())?;
+        Some(truncate(said, MAX_LAST_SAID_BYTES))
+    }
+
+    /// What the parent is told when the run in `state` ended.
+    fn notification(&self, state: &State) -> String {
+        let report = state
+            .output
+            .as_ref()
+            .map_or("", |output| output.content.as_str());
+        format!(
+            "<subagent-notification>\n<agent_id>{}</agent_id>\n<agent>{}</agent>\n<status>{}</status>\n\
+             <report>\n{report}\n</report>\n</subagent-notification>",
+            self.id,
+            self.label(),
+            state.status.as_str(),
+        )
+    }
+
+    /// How far the run in `state`, this child's (locked), has got: its tool
+    /// calls and time, and while it runs its latest call.
+    fn progress(&self, state: &State) -> String {
+        let calls = self.tool_calls.load(Ordering::Relaxed);
+        let secs = state
+            .took
+            .unwrap_or_else(|| state.started.elapsed())
+            .as_secs();
+        let mut progress = format!("{calls} tool calls in {secs}s");
+        if state.status == Status::Running
+            && let Some(last) = &*self.last_call.lock().unwrap()
+        {
+            progress.push_str(&format!(", latest {last}"));
+        }
+        progress
+    }
+
+    /// How it is doing, for the frontends.
+    fn snapshot(&self) -> Value {
+        // Git runs outside the lock, which others take to look at the run.
+        let (live, saved) = {
+            let state = self.state.lock().unwrap();
+            (state.live.clone(), state.worktree.clone())
+        };
+        let worktree = match &live {
+            Some(live) => live.worktree.as_ref().map(Worktree::checkout),
+            None => saved.map(|mut tree| {
+                let dir = tree["dir"].as_str().unwrap_or_default();
+                tree["exists"] = json!(std::path::Path::new(dir).exists());
+                tree
+            }),
+        };
+        let state = self.state.lock().unwrap();
+        let took = state.took.unwrap_or_else(|| state.started.elapsed());
+        json!({
+            "id": self.id,
+            "agent_type": self.agent_type,
+            "parent_tool_call_id": self.parent_tool_call_id,
+            "color": self.color,
+            "description": self.description,
+            "label": self.label(),
+            "model": self.model,
+            "effort": self.effort,
+            "updated_at": state.updated_at,
+            "status": state.status.as_str(),
+            "background": self.background.load(Ordering::Relaxed),
+            "tool_calls": self.tool_calls.load(Ordering::Relaxed),
+            "last_call": *self.last_call.lock().unwrap(),
+            "seconds": took.as_secs(),
+            // Where an isolated subagent's changes live, so a frontend can
+            // point the user at its branch; null for one working in the
+            // conversation's own checkout.
+            "worktree": worktree,
+        })
+    }
+
+    fn detail(&self) -> Value {
+        let mut detail = self.snapshot();
+        detail["transcript"] = json!(*self.transcript.lock().unwrap());
+        detail
+    }
+
+    /// Reports how it is doing, with the report of a run that just ended.
+    fn report(&self, output: Option<&ToolOutput>) {
+        let mut event = self.snapshot();
+        event["type"] = json!("subagent_status");
+        if let Some(output) = output {
+            event["report"] = json!(truncate(&output.content, MAX_EVENT_REPORT_BYTES));
+            event["is_error"] = json!(output.is_error);
+        }
+        self.shared.report(&event);
+    }
+
+    /// Saves the conversation now and then while it runs, so that little is
+    /// lost if the app goes.
+    fn saver(self: &Arc<Self>) -> crate::agent::OnRound {
+        let child = Arc::downgrade(self);
+        let last = Mutex::new(Instant::now());
+        Arc::new(move |conversation| {
+            let Some(child) = child.upgrade() else { return };
+            {
+                let mut last = last.lock().unwrap();
+                if last.elapsed() < SAVE_EVERY {
+                    return;
+                }
+                *last = Instant::now();
+            }
+            child.save(Some(&conversation()));
+        })
+    }
+
+    /// Whether the model has the last run's report, or needs none.
+    fn reported(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.status != Status::Running && !self.shared.parent.holds(&self.key(state.run))
+    }
+
+    /// Saves how it is doing, and its conversation if given.
+    fn save(&self, messages: Option<&[Message]>) {
+        let Some(store) = self.shared.store.lock().unwrap().clone() else {
+            return;
+        };
+        let mut saving = self.saving.lock().unwrap();
+        if saving.forgotten {
+            return;
+        }
+        let mut record = self.detail();
+        let reported = self.reported();
+        {
+            let state = self.state.lock().unwrap();
+            record["position"] = json!(self.position);
+            record["run"] = json!(state.run);
+            record["tools"] = json!(self.tools);
+            record["reported"] = json!(reported);
+            record["report"] = json!(state.output.as_ref().map(|output| &output.content));
+        }
+        let result = store.save_subagent(self.position, &record, messages);
+        let saved = matches!(result, Ok(true));
+        saving.record = saved;
+        saving.reported = reported;
+        if messages.is_some() {
+            saving.messages = saved;
+        }
+        drop(saving);
+        if let Err(e) = result {
+            let message = format!("subagent {} was not saved: {e:#}", self.id);
+            self.shared
+                .report(&json!({"type": "hook", "message": message}));
+        }
+    }
+
+    /// Saves what is not saved as it is now.
+    fn sync(&self) {
+        let (record, messages) = {
+            let saving = self.saving.lock().unwrap();
+            (
+                saving.record && saving.reported == self.reported(),
+                saving.messages,
+            )
+        };
+        let live = {
+            let state = self.state.lock().unwrap();
+            // A running one saves its conversation itself.
+            let due = !messages && state.status != Status::Running;
+            state.live.clone().filter(|_| due)
+        };
+        if record && live.is_none() {
+            return;
+        }
+        let messages = live.and_then(|live| Some(live.agent.try_lock().ok()?.conversation()));
+        self.save(messages.as_deref());
+    }
+}
+
+/// A run's result: the last text it wrote, or why there is none.
+fn outcome(agent: &Agent, start: usize, result: Result<()>, tool_calls: usize) -> ToolOutput {
+    let report = spill::shorten(agent.last_text(start).trim(), MAX_RESULT_BYTES, "agent");
+    match result {
+        Ok(()) if report.is_empty() => ToolOutput::error(
+            "The subagent finished without a report. Ask it for one with message_agent.",
+        ),
+        Ok(()) => ToolOutput::ok(report),
+        Err(e) => ToolOutput::error(format!(
+            "The subagent failed after {tool_calls} tool calls: {e:#}\nChanges it made so far remain; \
+             message_agent continues it where it was.{}",
+            if report.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nIt said last:\n{report}")
+            }
+        )),
+    }
+}
+
+/// `name` and the argument of `input` that says most about the call, in a
+/// line: `bash: cargo test`, `edit: src/main.rs`.
+fn call_summary(name: &str, input: &Value) -> String {
+    const KEYS: [&str; 7] = [
+        "command",
+        "path",
+        "pattern",
+        "file_path",
+        "url",
+        "query",
+        "name",
+    ];
+    match KEYS
+        .iter()
+        .find_map(|k| input.get(*k)?.as_str().filter(|v| !v.is_empty()))
+    {
+        Some(arg) => format!("{name}: {}", crate::util::one_line(arg, 80)),
+        None => name.to_string(),
+    }
+}
+
+/// Reports a subagent's progress and keeps its transcript for the detail
+/// view: prompts, replies, tool calls with their outputs, and a failed
+/// run's error.
+struct SubObserver<'a> {
+    child: &'a Child,
+    text: String,
+    /// Calls whose script called tools. They count through those.
+    scripts: std::collections::HashSet<String>,
+}
+
+impl SubObserver<'_> {
+    fn flush_text(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        self.child.transcript.lock().unwrap().push(json!({
+            "type": "text",
+            "text": std::mem::take(&mut self.text),
+        }));
+    }
+}
+
+impl Observer for SubObserver<'_> {
+    fn on_text_delta(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+    fn on_text_end(&mut self) {
+        self.flush_text();
+    }
+    fn on_hook(&mut self, message: &str) {
+        self.flush_text();
+        self.child
+            .transcript
+            .lock()
+            .unwrap()
+            .push(json!({"type": "note", "text": message}));
+    }
+    fn on_tool_call(&mut self, name: &str, input: &Value) {
+        self.on_tool_call_id("", name, input);
+    }
+    fn on_tool_call_id(&mut self, id: &str, name: &str, input: &Value) {
+        let child = self.child;
+        self.flush_text();
+        child.tool_calls.fetch_add(1, Ordering::Relaxed);
+        *child.last_call.lock().unwrap() = Some(call_summary(name, input));
+        child.transcript.lock().unwrap().push(json!({
+            "type": "tool",
+            "id": id,
+            "name": name,
+            "input": input,
+        }));
+        child.shared.report(&json!({
+            "type": "subagent",
+            "id": child.id,
+            "parent_tool_call_id": child.parent_tool_call_id,
+            "label": child.label(),
+            "color": child.color,
+            "background": child.background.load(Ordering::Relaxed),
+            "tool": name,
+            "input": input,
+        }));
+    }
+    fn on_tool_call_nested(&mut self, parent: &str, id: &str, name: &str, input: &Value, at: u64) {
+        self.on_tool_call_timed(id, name, input, at);
+        // The script itself was counted when it started.
+        if self.scripts.insert(parent.to_string()) {
+            self.child.tool_calls.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    fn on_tool_result(&mut self, name: &str, output: &ToolOutput) {
+        self.on_tool_result_id("", name, output);
+    }
+    fn on_tool_result_id(&mut self, id: &str, _name: &str, output: &ToolOutput) {
+        // Parent checkpoints may include other agents' edits to the same path.
+        // Capture just this tool's changes while both versions are available.
+        let change = output.change.as_ref().and_then(|file| {
+            let before = file.before.as_deref().unwrap_or_default();
+            if before == file.after || before.len().max(file.after.len()) > 2 * 1024 * 1024 {
+                return None;
+            }
+            let diff = similar::TextDiff::configure()
+                .timeout(Duration::from_millis(100))
+                .diff_lines(before, &file.after);
+            let mut added = 0;
+            let mut removed = 0;
+            for op in diff
+                .ops()
+                .iter()
+                .filter(|op| op.tag() != similar::DiffTag::Equal)
+            {
+                added += op.new_range().len();
+                removed += op.old_range().len();
+            }
+            let patch = diff.unified_diff().context_radius(0).to_string();
+            Some(json!({
+                "path": file.path, "added": added, "removed": removed,
+                "diff": truncate(&patch, MAX_TRANSCRIPT_BYTES),
+            }))
+        });
+        let mut transcript = self.child.transcript.lock().unwrap();
+        let entry = transcript.iter_mut().rev().find(|entry| {
+            entry["type"] == "tool"
+                && entry.get("output").is_none()
+                && (id.is_empty() || entry["id"].as_str() == Some(id))
+        });
+        let Some(entry) = entry else { return };
+        entry["output"] = json!(truncate(&output.content, MAX_TRANSCRIPT_BYTES));
+        entry["is_error"] = json!(output.is_error);
+        if let Some(change) = change {
+            entry["change"] = change;
+        }
+        if !output.images.is_empty() {
+            entry["images"] = json!(output.images);
+        }
+    }
+}

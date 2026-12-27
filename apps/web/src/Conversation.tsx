@@ -1,0 +1,253 @@
+import { ProjectDecisions, ThreadLinks, type ProjectView } from "./Projects"
+import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { ArrowDown, Brain, ChevronDown, Infinity as Ongoing, ListTree, ShieldQuestion } from "lucide-react"
+import { api, type Task, type Workspace } from "@harness/sdk"
+import { conversationRows, toolTree, traceCounts, type Row, type Transcript } from "./transcript"
+import TurnChanges from "./TurnChanges"
+import { ArtifactCard } from "./workspace/Panel"
+import { usePanel } from "./workspace/state"
+import { browserLabel, Media, ToolActivity } from "./ToolActivity"
+import { progressLabel } from "./capabilities/TaskActivity"
+import { deliveries } from "./deliveries"
+import { useQuery } from "@tanstack/react-query"
+import Answer from "./Answer"
+
+function OriginalCard({ ws, path }: { ws: Workspace; path: string }) {
+  const stat = useQuery({ queryKey: ["delivery", ws.id, path], queryFn: () => ws.stat(path), retry: false, staleTime: 30000 })
+  return stat.data && !stat.data.directory ? <ArtifactCard item={stat.data}/> : null
+}
+
+function approvalTitle(tool: string, input: unknown) {
+  switch (tool) {
+    case "write": return "允许写入这个文件吗？"
+    case "edit": return "允许修改这个文件吗？"
+    case "read": return "允许读取这个文件吗？"
+    case "bash": return "允许在本机运行这条命令吗？"
+    case "code": return "允许在本机运行这段代码吗？"
+    case "browser": return `允许执行「${browserLabel(input)}」吗？`
+    case "ssh": return "允许通过 SSH 在配置的远程目标执行命令吗？"
+    default: return `允许调用工具 ${tool} 吗？`
+  }
+}
+
+function ApprovalInput({ tool, input }: { tool: string; input: unknown }) {
+  const raw = <pre>{JSON.stringify(input, null, 2)}</pre>
+  if (!input || typeof input !== "object" || Array.isArray(input)) return raw
+  const { path, command, old_string, new_string, content } = input as Record<string, unknown>
+  const only = (...keys: string[]) => Object.keys(input).every(key => keys.includes(key))
+  // Keep all options visible if the request contains anything beyond the basic operation.
+  if (tool === "bash" && typeof command === "string" && only("command")) return <pre>{command}</pre>
+  if (typeof path !== "string") return raw
+  if (tool === "write" && typeof content === "string" && only("path", "content")) {
+    return <pre><b>{path}</b>{"\n\n"}{content}</pre>
+  }
+  if (tool === "edit" && typeof old_string === "string" && typeof new_string === "string" && only("path", "old_string", "new_string")) {
+    return <pre><b>{path}</b>{"\n\n"}<span className="removed">{old_string.replace(/^/gm, "− ")}</span>{"\n"}
+      <span className="added">{new_string.replace(/^/gm, "+ ")}</span></pre>
+  }
+  return raw
+}
+
+function thinkingDuration(seconds: number) {
+  if (seconds < 1) return "不到 1 秒"
+  const rounded = Math.max(1, Math.round(seconds))
+  if (rounded < 60) return `${rounded} 秒`
+  const minutes = Math.floor(rounded / 60)
+  const rest = rounded % 60
+  return rest ? `${minutes} 分钟 ${rest} 秒` : `${minutes} 分钟`
+}
+
+function latestThinkingLine(text: string) {
+  const line = text.split("\n").map(part => part.trim()).filter(Boolean).at(-1) || ""
+  return line.length > 300 ? "…" + line.slice(-299) : line
+}
+
+const Thinking = memo(function Thinking({ text, streaming, elapsed }: { text: string; streaming: boolean; elapsed?: number }) {
+  const [open, setOpen] = useState(false)
+  const preview = streaming ? latestThinkingLine(text) : ""
+  const title = streaming ? "正在思考" : elapsed === undefined ? "已思考" : elapsed < 1 ? "思考了不到 1 秒" : `思考了 ${thinkingDuration(elapsed)}`
+  return <div className="thinking">
+    <button type="button" className="thinking-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <Brain size={15} className={streaming ? "thinking-icon" : ""}/>
+      <span className="thinking-title">{title}</span>
+      {streaming && <span className="thinking-preview"><span>{preview}</span></span>}
+      <ChevronDown size={13} className="thinking-chevron"/>
+    </button>
+    {open && <div className="thinking-body">{text}</div>}
+  </div>
+})
+
+type RenderRow = (row: Row, failuresOnly?: boolean, thought?: React.ReactNode) => React.ReactNode
+
+function Trace({ rows, live, render }: { rows: Row[]; live: boolean; render: RenderRow }) {
+  const [open, setOpen] = useState(false)
+  const [failuresOnly, filter] = useState(false)
+  const { calls, failures, pending, interrupted } = traceCounts(rows)
+  // Without a turn running, a call that never got its result was cut off.
+  const unfinished = live ? interrupted : interrupted + pending
+  const last = rows.at(-1)
+  const thinking = !open && last?.type === "thinking" && last.streaming
+  const Icon = thinking ? Brain : ListTree
+  const body = []
+  if (open) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]
+      const next = rows[i + 1]
+      // Keep a script and the thinking immediately before it on one line.
+      // Both can be opened independently, including during a long run.
+      if (row.type === "thinking" && !row.streaming && next?.type === "tools" && next.steps[0]?.name === "code"
+          && toolTree(next.steps).roots.length === 1) {
+        body.push(render(next, failuresOnly, render(row)))
+        i++
+      } else if (!failuresOnly || row.type === "tools") {
+        body.push(render(row, failuresOnly))
+      }
+    }
+  }
+  return <div className="trace">
+    <div className="trace-heading">
+      <button type="button" className="trace-toggle activity-toggle" aria-expanded={open}
+        onClick={() => { setOpen(!open); filter(false) }}>
+        <Icon size={15} className={thinking ? "thinking-icon" : ""}/>
+        <span>{thinking ? "正在思考" : "执行过程"}{calls > 0 && ` · ${calls} 次工具调用`}{live && pending > 0 && ` · ${pending} 次进行中`}{unfinished > 0 && ` · ${unfinished} 次未完成`}</span>
+        <ChevronDown size={13}/>
+      </button>
+      {failures > 0 && <button type="button" className="trace-failures" aria-pressed={failuresOnly}
+        title={failuresOnly ? "显示全部调用" : "只看失败的调用"} onClick={() => { setOpen(true); filter(!failuresOnly) }}>
+        {failuresOnly ? "显示全部" : `${failures} 次失败`}
+      </button>}
+    </div>
+    {open && <div className="trace-body">{body}</div>}
+  </div>
+}
+
+function duration(seconds: number) {
+  const minutes = Math.floor(seconds / 60)
+  return (minutes ? `${minutes}分钟 ` : "") + `${seconds % 60}秒`
+}
+
+export function RunStatus({ task, phase, compacting }: { task: Task; phase: string; compacting: boolean }) {
+  const [now, tick] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => tick(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const waiting = task.pending_questions || task.pending_permissions
+  const label = waiting ? "等待确认" : compacting ? "正在压缩上下文" : task.status === "waiting" ? "等待中" : "处理中"
+  const Tag = waiting ? "button" : "div"
+  return <Tag className="run-status" title={waiting ? "定位待确认的操作" : progressLabel(phase)}
+    onClick={waiting ? () => document.querySelector(".log .decision")?.scrollIntoView({ block: "center" }) : undefined}>
+    <Ongoing size={17}/><strong role="status">{label}</strong>
+    {!!task.started && <time>{duration(Math.max(0, Math.floor(now / 1000) - task.started))}</time>}
+  </Tag>
+}
+
+type Props = {
+  project?: ProjectView
+  log: Transcript; id: number; running: boolean; cwd: string; ws?: Workspace
+  act: (action: () => Promise<unknown>) => Promise<void>
+  /** Fork the conversation after the reply to prompt `turn`, or all of it. */
+  onFork?: (turn?: number) => void
+}
+
+export default function Conversation({ log, id, running, cwd, ws, act, project, onFork }: Props) {
+  const area = useRef<HTMLDivElement>(null)
+  const content = useRef<HTMLDivElement>(null)
+  const follow = useRef(true)
+  const [away, setAway] = useState(false)
+  const [unread, setUnread] = useState(false)
+  const last = log.rows.at(-1)
+  function bottom() {
+    if (area.current) area.current.scrollTop = area.current.scrollHeight
+    follow.current = true
+    setAway(false)
+    setUnread(false)
+  }
+  function readPosition() {
+    const el = area.current
+    if (!el) return
+    follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28
+    setAway(!follow.current)
+    if (follow.current) setUnread(false)
+  }
+  // Images and lazy Markdown can change height well after a text event.
+  // Follow only if the reader hasn't scrolled away from the live edge.
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(() => { if (follow.current) bottom() })
+    observer.observe(content.current!)
+    observer.observe(area.current!)
+    return () => observer.disconnect()
+  }, [])
+  useLayoutEffect(() => {
+    if (follow.current || last?.type === "user") bottom()
+    else setUnread(true)
+  }, [log.rows])
+
+  function renderRow(row: Row, failuresOnly = false, thought?: React.ReactNode) {
+    const key = row.key
+    switch (row.type) {
+      case "turn_changes": return <TurnChanges key={key} ws={ws} task={id} turn={row.turn} files={row.files}/>
+      case "artifact.published": return <ArtifactCard key={key} item={row.artifact}/>
+      case "text": return <Answer key={key} text={row.text} streaming={log.streaming && row === last} at={row.at}
+        onFork={onFork && !running && row.forkTurn !== undefined ? () => onFork(row.forkTurn ?? undefined) : undefined}/>
+      case "thinking": return <Thinking key={key} text={row.text} streaming={row.streaming} elapsed={row.elapsed}/>
+      case "tools": return <ToolActivity key={key} steps={row.steps} running={running} cwd={cwd} failuresOnly={failuresOnly} thought={thought} waitingFor={last?.type === "permission" ? last.tool : undefined}/>
+      case "user": return <div className="user" key={key}>
+        <Media items={row.images}/><p>{row.text}</p>
+      </div>
+      case "permission": return <div key={key} className="decision">
+        <strong><ShieldQuestion size={17}/>{approvalTitle(row.tool, row.input)}</strong>
+        <ApprovalInput tool={row.tool} input={row.input}/>
+        <div className="decision-actions">
+          {row.tool === "browser" && <button onClick={() => usePanel.setState({ tab: "browser" })}>查看浏览器</button>}
+          <button className="primary" onClick={() => act(() => api.approve(id, row.id, "allow"))}>允许一次</button>
+          {row.suggestion && ["write", "edit"].includes(row.tool.toLowerCase()) &&
+            <button title={row.suggestion} onClick={() => act(() => api.approve(id, row.id, "always"))}>
+              {row.suggestion === "Write" ? "本次会话始终允许写入文件" : row.suggestion === "Edit" ? "本次会话始终允许编辑文件" : "本次会话允许 " + row.suggestion}
+            </button>}
+          <button onClick={() => act(() => api.approve(id, row.id, "deny"))}>拒绝</button>
+        </div>
+      </div>
+      case "user_question": return <form key={key} className="decision" onSubmit={e => {
+        e.preventDefault()
+        const answer = String(new FormData(e.currentTarget).get("reply"))
+        void act(() => api.answer(id, row.id, answer))
+      }}><strong>{row.request.question}</strong>
+        <div className="decision-actions">{row.request.options.map((o, index) => <button key={o.label} type="button" title={o.description} onClick={() => act(() => api.answer(id, row.id, index))}>{o.label}</button>)}</div>
+        <div className="decision-actions"><input name="reply" placeholder="输入回答" required/><button className="primary">提交</button>
+          <button type="button" onClick={() => act(() => api.answer(id, row.id, ""))}>跳过</button></div>
+      </form>
+      default: return <p key={key} className={row.type}>{row.text}</p>
+    }
+  }
+
+  const originals = deliveries(log.rows, running, cwd)
+  const items = conversationRows(log.rows, running)
+  return <>
+    <div className="log" ref={area} aria-label="对话记录" onScroll={readPosition}
+      onClickCapture={e => {
+        // A manual disclosure should stay under the pointer, even at the live edge.
+        if ((e.target as Element).closest(".tool button[aria-expanded], .tool summary, .thinking-toggle, .trace-heading button, .turn-changes button")) {
+          follow.current = false
+          requestAnimationFrame(readPosition)
+        }
+      }}>
+      <div className="column" ref={content}>
+        {items.map((item, index) => <Fragment key={item.key}>
+          {item.type === "trace"
+          // Reset only this turn's disclosure when it finishes, even if it was opened while streaming.
+          ? <Fragment key={`trace-${item.key}-${item.live}`}>
+            <Trace rows={item.rows} live={item.live} render={renderRow}/>
+            {project && <ThreadLinks rows={item.rows} project={project}/>}
+          </Fragment>
+          : renderRow(item)}
+          {ws && (!items[index + 1] || items[index + 1].type === "user") &&
+            originals.get(items[index + 1]?.key ?? "end")
+              ?.map(path => <OriginalCard key={path} path={path} ws={ws}/>)}
+        </Fragment>)}
+        {project && <ProjectDecisions project={project} act={act}/>}
+      </div>
+    </div>
+    {away && <div className="jump-anchor"><button className="jump" onClick={bottom} aria-label="回到最新消息"><ArrowDown size={16}/>{unread && "有新消息"}</button></div>}
+  </>
+}

@@ -1,0 +1,1212 @@
+import { lazy, Suspense, useEffect, useEffectEvent, useMemo, useReducer, useRef, useState } from "react"
+import { createRoot } from "react-dom/client"
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
+import { ArrowUp, AtSign, Blocks, CornerDownRight, FileText, Folder, Layers, GitBranch, ListTree, Paperclip, Plus, Square, Undo2, X } from "lucide-react"
+import { desktop, subscribe, Workspace, type ContextUsage, type Info, type ModelDetails, type Provider, type Session, type Task, type TaskEvent, type ToolMode } from "@harness/sdk"
+import { empty, reduceEvents } from "./transcript"
+import "./style.css"
+import "./projects.css"
+import { groupProjects, type ProjectView } from "./Projects"
+import Panel from "./workspace/Panel"
+import { attach, basename, snapshot, useDraft, usePanel, type DraftFile } from "./workspace/state"
+import { api, byCreation, type ProjectSession } from "./sessions"
+import SettingsDialog, { type SettingsSection } from "./SettingsDialog"
+import { reloadLibrary } from "./capabilities/LibraryActions"
+import { ContextMeter } from "./capabilities/TaskActivity"
+import { Navigation, busy, type BatchResult, type Entry, type SessionAction } from "./Navigation"
+import ProjectContext from "./ProjectContext"
+import Menu from "./Menu"
+import Conversation, { RunStatus } from "./Conversation"
+import ModelPicker from "./ModelPicker"
+import { initAppearance } from "./appearance"
+import { subagentStatusLabel } from "./subagents"
+const Trajectory = lazy(() => import("./Trajectory"))
+
+
+// New-chat drafts use 0. Task ids are positive.
+const PROJECT_DRAFT = -1
+
+const slashCommands = [
+  ["/help", "查看帮助"], ["/compact", "压缩上下文"], ["/model", "切换模型"],
+  ["/effort", "调整推理强度"], ["/permissions", "查看权限设置"], ["/skills", "查看技能和自定义命令"], ["/mcp", "管理 MCP 连接"],
+  ["/agents", "查看子代理"], ["/tasks", "查看后台任务"], ["/tools", "查看可用工具"],
+  ["/usage", "查看 Token 用量"], ["/resume", "恢复会话"], ["/fork", "复制整个会话"], ["/rewind", "回到较早消息"],
+  ["/init", "创建或更新 AGENTS.md"], ["/memory", "查看记忆，或用 /memory tidy 整理"], ["/copy", "复制最近回复"], ["/export", "导出会话"],
+  ["/plugins", "管理插件"], ["/reload-plugins", "重新加载插件"], ["/chrome", "查看连接，或加上需求使用本机 Chrome"], ["/browser", "打开内置浏览器，或加上需求直接使用"], ["/sandbox", "查看沙箱设置"],
+] as const
+type Suggestion = { value: string; detail: string; directory?: boolean; unavailable?: string }
+type SlashCommand = { name: string; args: string; line: string }
+
+const builtinCommands = new Set<string>(slashCommands.map(([value]) => value.slice(1)))
+const effortLevels = ["low", "medium", "high", "xhigh", "max"] as const
+const permissionModes = [
+  ["default", "执行会修改内容的工具前询问"],
+  ["acceptEdits", "直接修改文件，其他修改前询问"],
+  ["plan", "只读和规划，拒绝修改"],
+  ["bypassPermissions", "所有工具都不询问"],
+] as const
+
+function parseSlashCommand(text: string): SlashCommand | undefined {
+  const line = text.trim()
+  if (!line.startsWith("/")) return
+  const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(line)
+  if (!match) return
+  return { name: match[1], args: (match[2] || "").trim(), line }
+}
+function describePermission(mode: string) {
+  return permissionModes.find(([value]) => value === mode)?.[1]
+}
+
+const client = new QueryClient({ defaultOptions: { queries: { retry: 1 } } })
+
+function refresh() {
+  void client.invalidateQueries({ queryKey: ["project-overview"] })
+  void client.invalidateQueries({ queryKey: ["tasks"] })
+  void client.invalidateQueries({ queryKey: ["sessions"] })
+}
+
+function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, providers, commands, modelDetails, defaultEffort, select, setModel, toolMode, setToolMode, fullAccess, opening, info, openSettings, creatingProject, cancelProject, project, subagents, forkAt }: {
+  ws?: Workspace; task?: Task; model: string; models: string[]; providers: Provider[]; select: (task: Task) => void
+  commands: Suggestion[]
+  cwd: string
+  projects?: { path: string; name: string }[]
+  onProject: (path?: string, newChat?: boolean) => Promise<unknown> | void
+  onNewChat: () => void
+  modelDetails: Record<string, ModelDetails>; defaultEffort: string
+  setModel: (name: string) => void
+  toolMode: ToolMode; setToolMode: (mode: ToolMode) => void
+  fullAccess: boolean
+  /** A conversation of another project is on its way to this window. */
+  opening: boolean
+  creatingProject: boolean
+  cancelProject: () => void
+  project?: ProjectView
+  subagents?: boolean
+  info?: Info
+  openSettings: (section: SettingsSection) => void
+  forkAt?: (turn?: number) => void
+}) {
+  const id = task?.id ?? 0
+  const draft = creatingProject ? PROJECT_DRAFT : id
+  const [name, setName] = useState("")
+  const mainProject = !!project && project.main?.key === task?.session_id
+  const [log, dispatch] = useReducer(reduceEvents, empty)
+  const mounted = useRef(true)
+  useEffect(() => () => { mounted.current = false }, [])
+  const [error, setError] = useState("")
+  const [effort, setEffort] = useState(task?.effort || modelDetails[model]?.effort || defaultEffort || "high")
+  const [sending, setSending] = useState(false)
+  const [online, setOnline] = useState(true)
+  const [context, setContext] = useState<ContextUsage>()
+  const [compacting, setCompacting] = useState(false)
+  const [phase, setPhase] = useState("")
+  const [notice, inform] = useState("")
+  const [trajectory, showTrajectory] = useState(false)
+  useEffect(() => { showTrajectory(false) }, [task?.session_id])
+  const { drafts, images, files: draftFiles, write, addImages, removeImage, clearImages, addFiles, removeFile, clearFiles } = useDraft()
+  const text = drafts[draft] || ""
+  const input = useRef<HTMLTextAreaElement>(null)
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([])
+  const [suggestionIndex, setSuggestionIndex] = useState(0)
+  const suggestionList = useRef<HTMLDivElement>(null)
+  const suggestionRange = useRef<{ start: number; end: number } | undefined>(undefined)
+  const running = busy(task)
+  useEffect(() => { setEffort(task?.effort || modelDetails[model]?.effort || defaultEffort || "high") }, [task?.effort, model, modelDetails[model]?.effort, defaultEffort])
+  const [uploading, upload] = useState(false)
+  const [worktree, setWorktree] = useState(false)
+  const files = useRef<HTMLInputElement>(null)
+  function importDropped(items: File[], paste = false) {
+    if (sending || uploading || !items.length) return false
+    const imageFiles = items.filter(file => ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.type))
+    const other = paste ? [] : items.filter(file => !imageFiles.includes(file))
+    if (other.length) addFiles(draft, other)
+    if (!imageFiles.length) { input.current?.focus(); return false }
+    upload(true)
+    void act(async () => {
+      const pasted = await Promise.all(imageFiles.map(async file => {
+        if (file.size > 5 * 1024 * 1024) throw new Error(file.name + " 超过 5 MiB")
+        const data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onerror = () => reject(new Error("读取图片失败"))
+          reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "")
+          reader.readAsDataURL(file)
+        })
+        return { media_type: file.type, data }
+      }))
+      addImages(draft, pasted)
+    }).finally(() => { upload(false); requestAnimationFrame(() => input.current?.focus()) })
+    return true
+  }
+
+  async function uploadFile(item: DraftFile) {
+    if (!ws) throw new Error("当前工作区无法上传文件")
+    const file = await ws.upload(item.file)
+    attach(draft, file.path)
+    removeFile(draft, item.id)
+    void client.invalidateQueries({ queryKey: ["tree", ws.id] })
+    return file
+  }
+
+  const copy = useEffectEvent(() => {
+    const text = log.rows.flatMap(row => row.type === "user" ? ["## 你\n\n" + row.text] : row.type === "text" ? [row.text] : []).join("\n\n")
+    void navigator.clipboard.writeText(text).then(() => inform("已复制对话正文"), () => setError("复制失败"))
+  })
+  useEffect(() => {
+    if (!id) return
+    window.addEventListener("harness:copy-chat", copy)
+    return () => window.removeEventListener("harness:copy-chat", copy)
+  }, [id])
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => inform(""), 1800)
+    return () => clearTimeout(timer)
+  }, [notice])
+
+  useEffect(() => {
+    if (!id) return
+    // Replay and live tokens use the same ordered queue. Keep a single React
+    // update per batch even when progress events interrupt a block of text.
+    let pending: TaskEvent[] = []
+    let timer: number | undefined
+    let invalidate: number | undefined
+    const flush = () => {
+      timer = undefined
+      dispatch(pending)
+      pending = []
+    }
+    let lastSubagentStatus = new Map<string, string>()
+    const stop = subscribe(id, (event, seq) => {
+      if (event.type === "reset") {
+        setContext(undefined)
+        setCompacting(false)
+        setPhase("")
+        lastSubagentStatus = new Map()
+      }
+      if (event.type === "context") setContext(event)
+      if (event.type === "compact_start") setCompacting(true)
+      if (["compact", "compact_skipped", "done", "cancelled", "error"].includes(event.type)) setCompacting(false)
+      if (event.type === "request_progress") setPhase(event.phase)
+      if (event.type === "tool_call") setPhase("tool")
+      // Subagent lists poll while running; refresh them only when an agent's
+      // status actually changes instead of on every tool-call progress event.
+      if (event.type === "subagent_status") {
+        const status = typeof event.status === "string" ? event.status : undefined
+        const agent = typeof event.id === "string" ? event.id : undefined
+        if (agent && status !== undefined && lastSubagentStatus.get(agent) !== status) {
+          lastSubagentStatus.set(agent, status)
+          void client.invalidateQueries({ queryKey: ["subagents", id] })
+          if (seq >= (task?.event_seq ?? 0)) void client.invalidateQueries({ queryKey: ["subagent", id, agent] })
+        }
+      }
+      if (event.type === "browser.activity" && seq >= (task?.event_seq ?? 0)) {
+        const panel = usePanel.getState()
+        if (event.action === "handoff") panel.set({ tab: "browser" })
+        else if ((event.visible || panel.follow) && !panel.dirty) {
+          panel.set({ tab: "browser" })
+          void desktop.browser({ action: "focus", tab: event.tab })
+            .then(() => client.invalidateQueries({ queryKey: ["browser"] }))
+            .catch(() => {}) // A cancelled turn may already have closed the tab.
+        }
+      }
+      if (event.type === "artifact.published") {
+        void client.invalidateQueries({ queryKey: ["artifacts"] })
+        const panel = usePanel.getState()
+        if (seq >= (task?.event_seq ?? 0) && panel.follow && !panel.dirty) panel.preview(snapshot(event.artifact))
+      }
+      if ((event.type === "tool_result" || event.type === "done") && seq >= (task?.event_seq ?? 0)) {
+        void client.invalidateQueries({ queryKey: ["changes"] })
+      }
+      const tail = pending.at(-1)
+      if (event.type === "text" && tail?.type === "text") {
+        pending[pending.length - 1] = { type: "text", text: tail.text + event.text }
+      } else if (event.type === "thinking" && !event.complete && tail?.type === "thinking" && !tail.complete) {
+        pending[pending.length - 1] = { type: "thinking", text: tail.text + event.text }
+      } else if (!["request_progress", "context", "status", "queue"].includes(event.type)) pending.push(event)
+      if (pending.length) timer ??= window.setTimeout(flush, 24)
+      // Status changes drive the run indicator and sidebar immediately, while
+      // the periodic task poll remains the safety net. The 30ms debounce folds
+      // bursts (e.g. a status change with an answer) into one refresh.
+      if (["status", "queue", "permission", "user_question", "permission_answered", "user_question_answered"].includes(event.type)) {
+        clearTimeout(invalidate)
+        invalidate = window.setTimeout(refresh, 30)
+      }
+    }, setOnline)
+    return () => { stop(); clearTimeout(timer); clearTimeout(invalidate) }
+  }, [id])
+  useEffect(() => {
+    const el = input.current!
+    el.style.height = "auto"
+    el.style.height = el.scrollHeight + "px"
+  }, [text])
+  useEffect(() => {
+    const cursor = input.current?.selectionStart ?? text.length
+    const before = text.slice(0, cursor)
+    const match = /(?:^|\s)(\/[^\s]*|@[^\s]*)$/.exec(before)
+    if (!match || cursor !== text.length) { setSuggestions([]); suggestionRange.current = undefined; return }
+    const token = match[1]
+    suggestionRange.current = { start: cursor - token.length, end: cursor }
+    setSuggestionIndex(0)
+    if (token.startsWith("/")) {
+      const query = token.toLowerCase()
+      setSuggestions([...slashCommands.filter(([value]) => value.startsWith(query)).map(([value, detail]) => ({ value, detail })), ...commands.filter(item => item.value.startsWith(query))].slice(0, 8))
+      return
+    }
+    if (!ws) { setSuggestions([]); return }
+    const query = token.slice(1)
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      const slash = query.lastIndexOf("/")
+      const folder = slash >= 0 ? query.slice(0, slash) : ""
+      const prefix = slash >= 0 ? query.slice(slash + 1).toLowerCase() : query.toLowerCase()
+      const request = ws.list(folder)
+      void request.then(items => {
+        if (cancelled) return
+        setSuggestions(items.filter(item => item.path.split("/").at(-1)!.toLowerCase().startsWith(prefix)).slice(0, 8).map(item => ({ value: item.path, detail: item.directory ? "文件夹" : "文件", directory: item.directory })))
+      }).catch(() => { if (!cancelled) setSuggestions([]) })
+    }, 80)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [text, ws])
+  useEffect(() => {
+    suggestionList.current?.children[suggestionIndex]?.scrollIntoView({ block: "nearest" })
+  }, [suggestions, suggestionIndex])
+  function chooseSuggestion(item: Suggestion) {
+    const range = suggestionRange.current
+    if (!range) return
+    const suffix = item.directory ? "/" : " "
+    const replacement = item.value.startsWith("/") ? item.value + " " : "@" + item.value + suffix
+    write(draft, text.slice(0, range.start) + replacement + text.slice(range.end))
+    setSuggestions([])
+    suggestionRange.current = undefined
+    requestAnimationFrame(() => {
+      const position = range.start + replacement.length
+      input.current?.focus()
+      input.current?.setSelectionRange(position, position)
+    })
+  }
+
+  async function act(action: () => Promise<unknown>) {
+    setError("")
+    try { await action(); refresh() }
+    catch (e) { setError(String(e)) }
+  }
+  function changeModel(value: string) {
+    if (value === model) return
+    if (id) void act(async () => { const next = await api.model(id, value); if (mounted.current) select(next) })
+    else setModel(value)
+  }
+  function changeEffort(value: string) {
+    if (value === effort) return
+    const previous = effort
+    setEffort(value)
+    if (id) void act(async () => {
+      try { const next = await api.effort(id, value); if (mounted.current) select(next) }
+      catch (e) { if (mounted.current) setEffort(previous); throw e }
+    })
+  }
+  function finishLocal(line: string, output: string, clear = true) {
+    setError("")
+    dispatch([{ type: "user", text: line }, { type: "note", text: output }])
+    if (clear) {
+      write(draft, "")
+      clearImages(draft)
+      clearFiles(draft)
+    }
+    requestAnimationFrame(() => input.current?.focus())
+  }
+  function runCommand(line: string, action: () => Promise<string | undefined>, clear = true) {
+    setSending(true)
+    upload(true)
+    void act(async () => {
+      const output = await action()
+      if (clear) {
+        write(draft, "")
+        clearImages(draft)
+        clearFiles(draft)
+      }
+      if (mounted.current && output !== undefined) {
+        dispatch([{ type: "user", text: line }, { type: "note", text: output }])
+      }
+    }).finally(() => { setSending(false); upload(false); requestAnimationFrame(() => input.current?.focus()) })
+  }
+  // Built-in commands run in the UI against the same APIs as the toolbar and
+  // panels. Return false to send a prompt, including a browser directive.
+  function handleSlashCommand(command: SlashCommand): boolean {
+    const name = command.name.toLowerCase()
+    const { args, line } = command
+    const fail = (message: string) => { setError(message); return true }
+    const local = (output: string) => { finishLocal(line, output); return true }
+    const currentContext = context || task?.context
+    const defaultLevel = modelDetails[model]?.effort || defaultEffort || "high"
+    switch (name) {
+      case "help": {
+        const lines = ["可用命令：", ...slashCommands.map(([value, detail]) => `  ${value} — ${detail}`)]
+        if (commands.length) lines.push("", "可用技能：", ...commands.map(item => `  ${item.value} — ${item.detail}`))
+        lines.push("", "输入 / 查看命令和技能，@ 引用项目文件。")
+        return local(lines.join("\n"))
+      }
+      case "compact":
+        if (!id) return fail("还没有可压缩的对话。")
+        return false
+      case "init":
+        return false
+      case "model": {
+        const currentModel = task?.model || model
+        if (!args) {
+          const lines = [`当前模型：${currentModel || "未设置"}`]
+          if (models.length) {
+            lines.push("", "可用模型：")
+            for (const item of models) lines.push((item === currentModel ? "  • " : "  - ") + item)
+          } else lines.push("", "尚未配置任何模型，请先在设置中添加模型服务。")
+          lines.push("", "使用 /model <provider/model> 切换模型。")
+          return local(lines.join("\n"))
+        }
+        if (id) {
+          runCommand(line, async () => {
+            const next = await api.model(id, args)
+            if (mounted.current) select(next)
+            return `模型已切换为 ${next.model || args}`
+          })
+          return true
+        }
+        const matches = models.filter(item => item === args || item.endsWith("/" + args))
+        if (matches.length !== 1) return fail(`未找到模型 ${args}。${models.length ? "可用模型：" + models.join("、") : "尚未配置任何模型。"}`)
+        setModel(matches[0])
+        return local(`模型已切换为 ${matches[0]}`)
+      }
+      case "effort": {
+        const currentEffort = task?.effort || effort || defaultLevel
+        if (!args) {
+          return local([`当前思考强度：${currentEffort}`, "可用强度：low、medium、high、xhigh、max、auto（恢复配置默认）", "使用 /effort <level> 设置。"].join("\n"))
+        }
+        const lower = args.toLowerCase()
+        if (!(effortLevels as readonly string[]).includes(lower) && lower !== "auto" && lower !== "default") {
+          return fail(`未知思考强度 ${args}，可用：low、medium、high、xhigh、max、auto。`)
+        }
+        const reset = lower === "auto" || lower === "default"
+        const nextLevel = reset ? defaultLevel : lower
+        if (id) {
+          runCommand(line, async () => {
+            const next = await api.effort(id, reset ? "auto" : lower)
+            if (mounted.current) { select(next); setEffort(nextLevel) }
+            return `思考强度已设置为 ${nextLevel}${reset ? "（配置默认）" : ""}`
+          })
+          return true
+        }
+        setEffort(nextLevel)
+        return local(`思考强度已设置为 ${nextLevel}${reset ? "（配置默认）" : ""}`)
+      }
+      case "permissions": {
+        const currentMode = task?.permission_mode
+        if (!args) {
+          const lines: string[] = []
+          if (currentMode) {
+            const description = describePermission(currentMode)
+            lines.push(`当前权限模式：${currentMode}${description ? "（" + description + "）" : ""}`, "")
+          }
+          lines.push("权限模式：", ...permissionModes.map(([value, detail]) => `  ${value} — ${detail}`), "", "使用 /permissions <mode> 切换模式，/permissions rules 查看规则。")
+          return local(lines.join("\n"))
+        }
+        if (args.toLowerCase() === "rules") {
+          if (!id) return fail("还没有会话，暂时没有权限规则可查看。")
+          runCommand(line, async () => {
+            const result = await api.permissions(id)
+            const lines = [`当前权限模式：${result.mode}`]
+            for (const group of result.rules) {
+              if (!group.rules.length) continue
+              lines.push(`${group.name}：`)
+              for (const rule of group.rules) lines.push("  " + rule)
+            }
+            if (lines.length === 1) lines.push("没有配置权限规则。")
+            return lines.join("\n")
+          })
+          return true
+        }
+        const mode = permissionModes.find(([value]) => value.toLowerCase() === args.toLowerCase())
+        if (!mode) return fail(`未知权限模式 ${args}，可用：${permissionModes.map(([value]) => value).join("、")}。`)
+        if (!id) return fail("创建会话后才能切换权限模式。")
+        runCommand(line, async () => {
+          const next = await api.mode(id, mode[0])
+          if (mounted.current) select(next)
+          return `权限模式已切换为 ${mode[0]}（${mode[1]}）`
+        })
+        return true
+      }
+      case "agents": {
+        const agents = info?.agents || []
+        if (!agents.length) return local("当前没有可用的子代理类型。")
+        return local(["可用子代理：", ...agents.map(agent => `  ${agent.name} — ${agent.description}`)].join("\n"))
+      }
+      case "tasks": {
+        if (!id) return local("当前没有正在运行的子代理或后台任务。")
+        runCommand(line, async () => {
+          const agents = await api.subagents(id)
+          const lines: string[] = []
+          if (agents.length) {
+            lines.push("子代理：")
+            for (const agent of agents) {
+              lines.push(`  ${agent.label || agent.description || agent.agent_type} · ${subagentStatusLabel(agent.status)} · ${agent.tool_calls} 次工具调用 · ${agent.seconds} 秒${agent.last_call ? " · " + agent.last_call : ""}`)
+            }
+          }
+          if (task?.pending_tasks) lines.push(`后台任务：${task.pending_tasks} 个`)
+          if (!lines.length) lines.push("当前没有正在运行的子代理或后台任务。")
+          return lines.join("\n")
+        })
+        return true
+      }
+      case "tools": {
+        runCommand(line, async () => {
+          const tools = await api.tools()
+          if (!tools.length) return "当前没有可用工具。"
+          return ["可用工具：", ...tools.map(tool => `  ${tool.name}${tool.read_only ? "（只读）" : ""} — ${tool.description}`)].join("\n")
+        })
+        return true
+      }
+      case "usage": {
+        if (!currentContext) return local("尚无 Token 用量数据。")
+        return local([`上下文占用：${currentContext.used_tokens.toLocaleString()} / ${currentContext.context_window_size.toLocaleString()} tokens（${currentContext.used_percentage}%）`, `当前模型：${task?.model || model || "未设置"}`].join("\n"))
+      }
+      case "resume": {
+        if (!args) {
+          runCommand(line, async () => {
+            const sessions = (await api.sessions()).filter(session => !session.archived)
+            if (!sessions.length) return "当前项目暂无已保存的会话。"
+            return ["已保存的会话：", ...sessions.map((session, index) => `  ${index + 1}. ${session.title || "(无标题)"} — ${session.id}${session.model ? " · " + session.model : ""}${session.task ? " · 已打开" : ""}`), "", "使用 /resume <id> 继续其中一个会话。"].join("\n")
+          })
+          return true
+        }
+        runCommand(line, async () => {
+          const next = await api.resume(args.split(/\s+/)[0])
+          write(draft, "")
+          clearImages(draft)
+          clearFiles(draft)
+          if (mounted.current) select(next)
+          return undefined
+        }, false)
+        return true
+      }
+      case "rewind": {
+        if (!id) return fail("还没有会话可以回退。")
+        if (!args) {
+          runCommand(line, async () => {
+            const checkpoints = await api.checkpoints(id)
+            if (!checkpoints.length) return "没有可回退的提示。"
+            const lines = ["可回退到之前的提示："]
+            checkpoints.slice(0, 20).forEach((checkpoint, index) => {
+              const first = checkpoint.prompt.split("\n").map(part => part.trim()).find(Boolean) || "（空提示）"
+              lines.push(`  ${index + 1}. ${first}${checkpoint.files ? ` · ${checkpoint.files} 个文件` : ""}`)
+            })
+            lines.push("", "使用 /rewind <编号> [conversation|code|both] 回退（默认 both）。")
+            return lines.join("\n")
+          })
+          return true
+        }
+        const [which, ...rest] = args.split(/\s+/)
+        const number = Number(which)
+        if (!Number.isInteger(number) || number < 1) return fail("请指定要回退的提示编号，例如 /rewind 1。")
+        const choice = (rest[0] || "both").toLowerCase()
+        if (!["both", "conversation", "code"].includes(choice)) return fail("回退选项可以是 conversation、code 或 both。")
+        const code = choice !== "conversation"
+        const conversation = choice !== "code"
+        runCommand(line, async () => {
+          const checkpoints = await api.checkpoints(id)
+          const checkpoint = checkpoints[number - 1]
+          if (!checkpoint) throw new Error(`编号 ${number} 超出范围，共有 ${checkpoints.length} 个可回退的提示。`)
+          const result = await api.rewind(id, checkpoint.message, code, conversation)
+          write(draft, result.prompt ?? "")
+          clearImages(draft)
+          clearFiles(draft)
+          const restored = [code && "代码", conversation && "对话"].filter(Boolean).join("和")
+          // The conversation replay resets the transcript, so confirm beside the composer.
+          inform(`已回退到该提示之前（恢复${restored}）${result.prompt ? "，原提示已放回输入框" : ""}`)
+          return undefined
+        }, false)
+        return true
+      }
+      case "copy": {
+        const replies: string[] = []
+        for (const row of log.rows) if (row.type === "text") replies.push(row.text)
+        const n = args ? Number(args) : 1
+        if (!Number.isInteger(n) || n < 1) return fail("/copy 接受一个从 1 开始的正整数。")
+        const reply = replies.at(-n)
+        if (reply === undefined) return fail(replies.length ? `没有倒数第 ${n} 条回复。` : "还没有可复制的回复。")
+        void navigator.clipboard.writeText(reply).then(() => {
+          if (mounted.current) finishLocal(line, n === 1 ? "已复制最近回复。" : `已复制倒数第 ${n} 条回复。`)
+        }, error => { if (mounted.current) setError("复制失败：" + String(error)) })
+        return true
+      }
+      case "fork": {
+        if (!id) return fail("还没有会话可以分叉。")
+        if (!forkAt) return fail("当前无法分叉会话。")
+        if (args) return fail("请使用 /fork 复制整个会话；从某轮回复后分叉请点击回复下方的分叉按钮。")
+        write(draft, "")
+        clearImages(draft)
+        clearFiles(draft)
+        forkAt()
+        return true
+      }
+      case "export": {
+        const parts: string[] = []
+        for (const row of log.rows) {
+          switch (row.type) {
+            case "user": parts.push("## 你\n\n" + row.text); break
+            case "text": parts.push("## Harness\n\n" + row.text); break
+            case "note": parts.push(row.text); break
+          }
+        }
+        if (!parts.length) return fail("当前会话没有可导出的内容。")
+        const requested = args.replace(/[\\/:*?"<>|]+/g, "-").trim()
+        const name = requested ? (requested.endsWith(".md") ? requested : requested + ".md") :
+          ((task?.title || "conversation").replace(/[\\/:*?"<>|]+/g, "-").slice(0, 80) || "conversation") + ".md"
+        const blob = new Blob([parts.join("\n\n") + "\n"], { type: "text/markdown;charset=utf-8" })
+        const url = URL.createObjectURL(blob)
+        const anchor = document.createElement("a")
+        anchor.href = url
+        anchor.download = name
+        anchor.click()
+        window.setTimeout(() => URL.revokeObjectURL(url), 0)
+        return local(`已导出为 ${name}`)
+      }
+      case "browser":
+        if (args) return false
+        usePanel.getState().set({ tab: "browser" })
+        return local("已打开 Harness 内置浏览器。输入 /browser 加上需求可指定本轮使用。")
+      case "chrome": {
+        if (args && !/^(?:status|reconnect|select\s+\S+)$/.test(args)) return false
+        if (!id && args && args !== "status") return fail("请先创建会话，再选择或重连 Chrome。")
+        runCommand(line, async () => {
+          const status = await api.chrome(id || undefined, args ? args.split(/\s+/) : [])
+          const hint = status.automatic ? "已允许自动使用 Chrome。" : "自动使用 Chrome 不可用，请检查扩展和设置中的「能力」。"
+          return [hint + " 输入 /chrome 加上需求可指定本轮使用。", ...status.lines].join("\n")
+        })
+        return true
+      }
+      case "memory":
+        if (args === "tidy") return false
+        finishLocal(line, "已打开记忆。")
+        openSettings("memory")
+        return true
+      case "skills":
+      case "mcp":
+      case "plugins":
+        finishLocal(line, "已打开插件设置。")
+        openSettings(name)
+        return true
+      case "reload-plugins":
+        runCommand(line, async () => {
+          const result = await reloadLibrary(client)
+          return `已重新加载 Skills、命令和插件及 MCP（刷新 ${result.tasks_refreshed} 个任务）${result.warnings.length ? "\n警告：" + result.warnings.join("\n") : ""}`
+        })
+        return true
+      case "sandbox": {
+        const runtime = info?.runtime
+        if (!runtime) return local("运行环境信息暂不可用。")
+        const lines = [`运行环境：${runtime.label || runtime.kind || "本机执行"}`]
+        const sandbox = runtime.sandbox_status
+        if (sandbox) {
+          lines.push(`沙箱：${sandbox.enabled ? "已启用" : "未启用"}${sandbox.backend ? " · " + sandbox.backend : ""}${sandbox.enabled ? " · 网络 " + sandbox.network : ""}`)
+          if (sandbox.startup_ms !== null) lines.push(`启动检查：${sandbox.startup_ms} ms`)
+        } else lines.push(`沙箱：${runtime.sandbox ? "已启用" : "未启用"}`)
+        lines.push(`完全访问：${runtime.full_access ? "已开启（Bash、SSH 和文件修改不再逐条确认）" : "已关闭（工具调用仍需确认）"}`)
+        return local(lines.join("\n"))
+      }
+      default:
+        return false
+    }
+  }
+  function send() {
+    if ((!text.trim() && !images[draft]?.length && !draftFiles[draft]?.length) || sending || uploading) return
+    const currentText = useDraft.getState().drafts[draft] || ""
+    if (creatingProject && (subagents === false || [...name.trim()].length > 40)) return
+    if (!creatingProject && !images[draft]?.length && !draftFiles[draft]?.length) {
+      const command = parseSlashCommand(currentText)
+      if (command) {
+        if (builtinCommands.has(command.name.toLowerCase())) {
+          if (handleSlashCommand(command)) return
+        } else if (!commands.some(item => item.value === "/" + command.name)) {
+          setError(`未知命令 /${command.name}（输入 / 查看可用命令）`)
+          return
+        }
+      }
+    }
+    if (!model) return
+    setSending(true)
+    upload(true)
+    void act(async () => {
+      for (const file of draftFiles[draft] || []) await uploadFile(file)
+      const promptText = useDraft.getState().drafts[draft] || ""
+      const pasted = images[draft] || []
+      const prompt = pasted.length ? promptText + "\n" + pasted.map(image => "[Image #" + image.n + "]").join(" ") : promptText
+      const result = await (id ? api.send(id, prompt, pasted)
+        : creatingProject ? api.startOrchestrator(prompt, model, pasted, effort, name.trim() || undefined)
+        : api.start(prompt, model, toolMode, pasted, effort, worktree))
+      write(draft, "")
+      clearImages(draft)
+      clearFiles(draft)
+      if (mounted.current) select(result)
+    }).finally(() => { setSending(false); upload(false); requestAnimationFrame(() => input.current?.focus()) })
+  }
+  function withdraw(message: number) {
+    void act(async () => {
+      const { text: sent, images: attached, task: next } = await api.withdraw(id, message)
+      const rest = useDraft.getState().drafts[draft] || ""
+      // Sending adds the placeholders of its images again.
+      write(draft, [sent.replace(/\n(?:\[Image #\d+\] ?)+$/, ""), rest].filter(Boolean).join("\n"))
+      const pasted = (attached || []).flatMap(({ type, source }) =>
+        type === "image" && source?.media_type && source.data ? [{ media_type: source.media_type, data: source.data }] : [])
+      if (pasted.length) addImages(draft, pasted)
+      if (mounted.current) select(next)
+      input.current?.focus()
+    })
+  }
+  const contextUsage = context || task?.context
+  // Keep the context affordance in the composer even before the first usage
+  // event arrives. A new task has a valid zero state, and hiding the control
+  // until the stream starts makes the composer jump when the event arrives.
+  const contextWindowSize = contextUsage?.context_window_size || modelDetails[model]?.context_window || 200_000
+  const contextPercent = contextUsage && contextUsage.context_window_size > 0
+    ? Math.max(0, Math.min(100, Math.round(contextUsage.used_percentage)))
+    : 0
+  const mode = task?.tool_mode || toolMode
+  const cannotSend = (!text.trim() && !images[draft]?.length && !draftFiles[draft]?.length) || !model || sending || uploading
+  const composer = <div className="composer">
+    {!creatingProject && !project && <ProjectContext cwd={cwd} projects={projects} onProject={onProject} onNewChat={onNewChat} worktree={worktree} onWorktree={setWorktree} creating={!id} running={running}/>}
+    {!!task?.queued?.length && <ul className="composer-queue" aria-label="等待模型读取的消息">
+      {task.queued.map(item => <li key={item.id}>
+        <CornerDownRight size={14}/>
+        <span className="truncate" title={item.text}>{item.text}</span>
+        <small>模型稍后读取</small>
+        <button type="button" aria-label="撤回并编辑" title="撤回并编辑" onClick={() => withdraw(item.id)}><Undo2 size={13}/></button>
+      </li>)}
+    </ul>}
+    {!!draftFiles[draft]?.length && <div className="composer-files" aria-label="待发送文件">
+      {draftFiles[draft].map(item => <div className="composer-file" key={item.id}>
+        <button type="button" title={`上传并预览 ${item.file.name}`} disabled={uploading || sending || !ws} onClick={() => {
+          upload(true)
+          void act(async () => { usePanel.getState().preview(await uploadFile(item)) }).finally(() => upload(false))
+        }}><FileText size={16}/><span className="truncate">{item.file.name}</span></button>
+        <button type="button" aria-label={`移除 ${item.file.name}`} title="移除文件" disabled={sending || uploading} onClick={() => removeFile(draft, item.id)}><X size={13}/></button>
+      </div>)}
+    </div>}
+    {!!images[draft]?.length && <div className="composer-attachments" aria-label="待发送图片">
+      {images[draft].map(image => <div className="composer-image" key={image.n}>
+        <img src={`data:${image.media_type};base64,${image.data}`} alt={`待发送图片 ${image.n}`} />
+        <button type="button" aria-label={`移除图片 ${image.n}`} title="移除图片" disabled={sending || uploading} onClick={() => removeImage(draft, image.n)}><X size={12}/></button>
+      </div>)}
+    </div>}
+    <div className="composer-entry">
+      {!!suggestions.length && <div ref={suggestionList} className="composer-suggestions popover" role="listbox" aria-label="输入建议">
+        {suggestions.map((item, index) => <button type="button" role="option" aria-selected={index === suggestionIndex} className={index === suggestionIndex ? "selected" : ""} key={item.value} onMouseDown={event => { event.preventDefault(); chooseSuggestion(item) }}>
+          <strong>{item.value}{item.directory ? "/" : ""}</strong><span>{item.detail}{item.unavailable ? ` · 不可用：${item.unavailable}` : ""}</span>
+        </button>)}
+      </div>}
+      <textarea ref={input} aria-label={creatingProject ? "项目目标" : "消息"} placeholder={creatingProject ? "描述项目目标，Harness 会拆分任务并汇报进展" : mainProject ? "继续安排项目工作…" : project ? "给这项任务补充说明…" : "随心输入"} rows={creatingProject ? 3 : 1} autoFocus={!creatingProject} disabled={sending || uploading} value={text}
+        onBlur={() => setSuggestions([])}
+        onChange={e => write(draft, e.target.value)}
+        onPaste={e => {
+          const pasted = Array.from(e.clipboardData.items).filter(item => item.kind === "file").map(item => item.getAsFile()).filter((file): file is File => !!file)
+          if (pasted.length && importDropped(pasted, true)) e.preventDefault()
+        }}
+        onKeyDown={e => {
+          if (suggestions.length && e.key === "Tab") {
+            e.preventDefault()
+            chooseSuggestion(suggestions[suggestionIndex])
+            return
+          }
+          if (suggestions.length && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+            e.preventDefault()
+            const delta = e.key === "ArrowUp" ? -1 : 1
+            setSuggestionIndex(index => (index + delta + suggestions.length) % suggestions.length)
+            return
+          }
+          if (suggestions.length && e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); chooseSuggestion(suggestions[suggestionIndex]); return }
+          if (suggestions.length && e.key === "Escape") { e.preventDefault(); setSuggestions([]); return }
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
+        }}/>
+    </div>
+    <div className="composer-controls">
+      <input type="file" ref={files} multiple hidden onChange={e => {
+        importDropped(Array.from(e.target.files || []))
+        e.target.value = ""
+      }}/>
+      <Menu className="insert-menu" label="添加文件或引用" trigger={<Plus size={19}/>}>
+        <button disabled={uploading || !ws || sending} onClick={() => files.current?.click()}><Paperclip size={15}/>添加文件或图片</button>
+        <button disabled={uploading || !ws || sending} onClick={() => {
+          write(draft, text ? text.trimEnd() + " @" : "@")
+          input.current?.focus()
+        }}><AtSign size={15}/>引用项目文件</button>
+        <button onClick={() => openSettings("skills")}><Blocks size={15}/>使用技能</button>
+      </Menu>
+      {project || creatingProject ? <span className="project-role">{mainProject || creatingProject ? <><Layers size={14}/>项目对话</> : <><GitBranch size={14}/>任务对话</>}</span> :
+      <label className="tool-mode" title={id ? "工具模式在会话创建后固定" : "选择工具范围" + (fullAccess ? "" : "，权限审批仍然生效")}>
+        <span>{{ minimal: "精简模式", standard: "标准模式", full: "完整模式" }[mode]}</span>
+        <select aria-label="工具模式" value={mode} disabled={!!id || sending} onChange={event => setToolMode(event.target.value as ToolMode)}>
+          <option value="minimal">精简模式 · Bash</option><option value="standard">标准模式 · 工作区与浏览器</option><option value="full">完整模式 · 全部已启用工具</option>
+        </select>
+      </label>}
+      {(worktree || task?.worktree?.exists !== false && task?.worktree) && <span className="worktree-info" title={task?.worktree?.dir || "独立工作树"}><GitBranch size={14}/><span className="truncate">{task?.worktree?.branch || "独立工作树"}</span></span>}
+      {uploading && !sending && <span className="note">正在上传…</span>}
+      {!!id && !trajectory && <button type="button" className="icon-button traj-entry" title="查看轨迹" aria-label="查看轨迹" onClick={() => showTrajectory(true)}><ListTree size={16} strokeWidth={1.9}/></button>}
+      <ContextMeter task={task} compacting={compacting} failed={setError} refresh={refresh} percent={contextPercent}
+        title={`${(contextUsage?.used_tokens || 0).toLocaleString()} / ${contextWindowSize.toLocaleString()} tokens`}/>
+      {model ? <ModelPicker model={model} models={models} providers={providers} modelDetails={modelDetails} effort={effort} disabled={running || sending} onModel={changeModel} onEffort={changeEffort}/> : <button className="model-missing" onClick={() => window.dispatchEvent(new Event("harness:settings"))}>连接模型服务</button>}
+      {running ? <>
+        {!!text.trim() || !!images[draft]?.length || !!draftFiles[draft]?.length ? <button className="send-steering" aria-label="追加指令" disabled={sending || uploading} onClick={send}><ArrowUp size={15}/>追加</button> : null}
+        <button className="send stop" aria-label="停止任务" onClick={() => act(async () => { const next = await api.cancel(id); if (mounted.current) select(next) })}><Square size={11} fill="currentColor"/></button>
+      </>
+        : creatingProject ? <button className="primary create-submit" disabled={cannotSend || subagents === false || [...name.trim()].length > 40} onClick={send}>创建项目</button>
+        : <button className="send" aria-label="发送" disabled={cannotSend} onClick={send}><ArrowUp size={20}/></button>}
+    </div>
+  </div>
+
+  // A conversation on its way fills the space above the composer: the composer stays where
+  // the conversation will have it instead of passing through the new-chat page.
+  const hasLog = id || log.rows.length > 0
+  return <section className={creatingProject ? "chat new project-create" : hasLog || opening ? "chat" : "chat new"} onDragOver={e => { if (e.dataTransfer.types.includes("Files") || e.dataTransfer.types.includes("application/x-harness-path")) e.preventDefault() }} onDrop={e => {
+    e.preventDefault()
+    if (sending || uploading) return
+    const path = e.dataTransfer.getData("application/x-harness-path")
+    if (path) attach(draft, path)
+    else {
+      const dropped = Array.from(e.dataTransfer.files)
+      importDropped(dropped)
+    }
+  }}>
+    {trajectory && id ? <Suspense fallback={<div className="log"><p className="column hint">加载轨迹…</p></div>}>
+        <Trajectory key={task?.session_id} session={task?.session_id ?? ""} running={running} online={online} onClose={() => showTrajectory(false)}/>
+      </Suspense> : !id ? opening ? <div className="log"/> : log.rows.length > 0 ? <Conversation log={log} id={0} running={false} cwd={cwd} act={act}/> :
+      creatingProject ? <div className="column create-heading">
+        <h1>新建项目</h1>
+        <span title={cwd}><Folder size={15}/>{cwd.endsWith("/.harness/workspaces/default") ? "默认工作区" : basename(cwd)} · 本机</span>
+        <label>项目名称<input autoFocus disabled={sending} value={name} onChange={event => setName(event.target.value)} placeholder="留空将根据目标自动命名"
+          onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) input.current?.focus() }}/></label>
+        {[...name.trim()].length > 40 && <p className="error">项目名称最多 40 个字</p>}
+        <h2>想完成什么？</h2>
+      </div> :
+      <div className="welcome">
+        <div className="welcome-kicker" aria-hidden="true"><span className="welcome-mark">H</span><span>Harness</span></div>
+        <h1>今天想完成什么？</h1>
+      </div> :
+      <Conversation ws={ws} log={log} id={id} running={running} cwd={cwd} act={act} project={mainProject ? project : undefined} onFork={forkAt}/>}
+    <div className="column bottom" hidden={trajectory && !!id}>
+      {!online && <p className="error">连接中断，正在重新连接…</p>}
+      {error && <p role="alert" className="error">{error}<button aria-label="关闭提示" onClick={() => setError("")}><X size={14}/></button></p>}
+      {notice && <p role="status" className="notice">{notice}</p>}
+      {task?.interrupted && !running && <div className="enable-project" role="status">
+        上次运行中断，已恢复保存的对话。<button disabled={sending || !online} onClick={() => {
+          setSending(true)
+          void act(async () => {
+            const next = await api.send(id, "请从上次中断处继续。先核对已有结果和当前状态，避免重复执行已完成的操作或重复派发任务。", [])
+            if (mounted.current) select(next)
+          }).finally(() => setSending(false))
+        }}>继续任务</button>
+      </div>}
+      {task && running && <RunStatus task={task} phase={phase} compacting={compacting}/>}
+      {creatingProject && subagents === false && <div className="enable-project">项目需要启用子智能体。<button onClick={() => openSettings("capabilities")}>打开能力设置</button></div>}
+      {composer}
+      {creatingProject && <button className="cancel-project" disabled={sending || uploading} onClick={() => {
+        write(draft, "")
+        clearFiles(draft)
+        clearImages(draft)
+        cancelProject()
+      }}>取消</button>}
+    </div>
+  </section>
+}
+
+function App() {
+  const { data: info, error } = useQuery({ queryKey: ["info"], queryFn: api.info })
+  const tasks = useQuery({ queryKey: ["tasks"], queryFn: api.tasks, refetchInterval: 3000, refetchIntervalInBackground: false })
+  const history = useQuery({ queryKey: ["sessions"], queryFn: api.sessions })
+  // Polled like the tasks: another window saves conversations this one is not told of.
+  const saved = useQuery({ queryKey: ["sessions", "all"], queryFn: api.allSessions, refetchInterval: 3000, refetchIntervalInBackground: false })
+  const projects = useQuery({ queryKey: ["projects"], queryFn: api.recentProjects })
+  const [selection, select] = useState<Task>()
+  const [changing, setChanging] = useState<string>()
+  const [forking, setForking] = useState<string>()
+  const selectionVersion = useRef(0)
+  const [model, setModel] = useState("")
+  const [trail, setTrail] = useState<{ items: (Task | undefined)[]; index: number }>({ items: [undefined], index: 0 })
+  const [settings, show] = useState(false)
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("models")
+  const extensions = useQuery({ queryKey: ["extensions"], queryFn: api.extensions })
+  const [toolMode, setToolMode] = useState<ToolMode>()
+  const [problem, report] = useState("")
+  const [creatingProject, setCreatingProject] = useState(false)
+  const [pending, expect] = useState<string>()
+  const [opening, expectOpening] = useState(false)
+  const current = creatingProject ? undefined : tasks.data?.find(t => t.id === selection?.id) ?? selection
+  const viewedSession = current?.session_id ?? null
+  useEffect(() => {
+    void fetch("/desktop/active-session", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: viewedSession }),
+    }).catch(() => {})
+  }, [viewedSession])
+  // The sidebar shows the project it knows until the next one's info is in: one change, no flicker.
+  const shown = useRef(info?.cwd)
+  if (info?.cwd) shown.current = info.cwd
+  const cwd = info?.cwd || shown.current || ""
+  const active = info?.config.active
+  const ws = useMemo(() => info?.workspace_id ? new Workspace(info.workspace_id) : undefined, [info?.workspace_id])
+  const tab = usePanel(s => s.tab)
+  const [opened, setOpened] = useState(false)
+  useEffect(() => {
+    const openSettings = () => { setSettingsSection("models"); show(true) }
+    const openProjectPicker = () => switchProject()
+    const projectsChanged = () => { void client.invalidateQueries({ queryKey: ["projects"] }) }
+    const configChanged = () => {
+      void client.invalidateQueries({ queryKey: ["info"] })
+      void client.invalidateQueries({ queryKey: ["extensions"] })
+      refresh()
+    }
+    const openNewChat = () => {
+      setCreatingProject(false)
+      selectionVersion.current++
+      select(undefined)
+      setTrail({ items: [undefined], index: 0 })
+      expectOpening(false)
+    }
+    window.addEventListener("harness:settings", openSettings)
+    window.addEventListener("harness:add-project", openProjectPicker)
+    window.addEventListener("harness:new-chat", openNewChat)
+    window.addEventListener("harness:projects-changed", projectsChanged)
+    window.addEventListener("harness:config-changed", configChanged)
+    return () => {
+      window.removeEventListener("harness:settings", openSettings)
+      window.removeEventListener("harness:add-project", openProjectPicker)
+      window.removeEventListener("harness:new-chat", openNewChat)
+      window.removeEventListener("harness:projects-changed", projectsChanged)
+      window.removeEventListener("harness:config-changed", configChanged)
+    }
+  }, [])
+  useEffect(() => {
+    // A window opened for a conversation, or told of one, reads which here.
+    const ask = () => { void api.pendingSession().then(({ session }) => {
+      if (session) { expectOpening(true); expect(session) }
+    }, () => {}) }
+    ask()
+    window.addEventListener("harness:open-session", ask)
+    return () => window.removeEventListener("harness:open-session", ask)
+  }, [])
+  useEffect(() => {
+    // Waits for the project's service: switching projects replaces `info` first.
+    if (!pending || !info) return
+    expect(undefined)
+    const version = ++selectionVersion.current
+    void api.resume(pending).then(task => { if (version === selectionVersion.current) choose(task); refresh() },
+      error => { if (version === selectionVersion.current) { expectOpening(false); report(String(error)) } })
+  }, [pending, info])
+  useEffect(() => { if (tab) setOpened(true) }, [tab])
+  useEffect(() => {
+    const compact = matchMedia("(max-width: 739px)")
+    const collapseSummary = () => {
+      if (compact.matches && usePanel.getState().tab === "summary") usePanel.setState({ tab: null })
+    }
+    compact.addEventListener("change", collapseSummary)
+    return () => compact.removeEventListener("change", collapseSummary)
+  }, [])
+  useEffect(() => {
+    if (!ws || !opened) return
+    let timer: number | undefined
+    const paths = new Set<string>()
+    const stop = ws.watch(path => {
+      paths.add(path || "")
+      timer ??= window.setTimeout(() => {
+        timer = undefined
+        for (const scope of ["tree", "file", "changes", "diff", "search", "delivery"]) {
+          void client.invalidateQueries({ queryKey: [scope, ws.id],
+            predicate: q => {
+              if (scope !== "file" && scope !== "delivery") return true
+              const file = (scope === "delivery" ? "/" : "") + String(q.queryKey[2])
+              return file.startsWith("/") && (paths.has("") || paths.has(file.slice(1)) ||
+                [...paths].some(path => file.startsWith("/" + path + "/")))
+            } })
+        }
+        paths.clear()
+      }, 200)
+    })
+    return () => { stop(); clearTimeout(timer) }
+  }, [ws, opened])
+  const fault = error || tasks.error || history.error
+  // Every listed project's saved conversations, each listed under its project. Until this
+  // project's own history is in, its saved ones stand in, so a switch does not empty its row.
+  const conversations = useMemo(() => {
+    const groups: Record<string, Entry[]> = {}
+    for (const session of (saved.data || []) as ProjectSession[]) {
+      if (!projects.data?.some(project => project.path === session.cwd)) continue
+      const group = (groups[session.cwd] ??= [])
+      group.push({ key: session.id, interrupted: session.interrupted, title: session.title, cwd: session.cwd, archived: session.archived, created: session.created, task: session.live_task, project_id: session.live_task ? session.live_task.project_id : session.project_id, orchestrator: session.live_task?.orchestrator ?? session.orchestrator })
+    }
+    for (const [path, group] of Object.entries(groups)) groups[path] = byCreation(group)
+    return groups
+  }, [saved.data, projects.data])
+  // Newest created first, so a running task's saves never reorder the list.
+  const savedHere = saved.data && saved.dataUpdatedAt > history.dataUpdatedAt && info?.cwd
+    ? (saved.data as ProjectSession[]).filter(session => session.cwd === info.cwd)
+    : history.data as ProjectSession[] | undefined
+  const liveTasks = tasks.data ?? []
+  const localTasks = current && !liveTasks.some(t => t.id === current.id) ? [...liveTasks, current] : liveTasks
+  const bySession = new Map(localTasks.map(t => [t.session_id, t]))
+  const savedIds = new Set(savedHere?.map(s => s.id))
+  const entries: Entry[] = byCreation([
+    ...localTasks.filter(t => !savedIds.has(t.session_id)).map(task => ({
+      key: task.session_id, title: task.title, created: task.created, task, project_id: task.project_id, orchestrator: task.orchestrator,
+    })),
+    ...(savedHere ?? []).map(s => {
+      const task = bySession.get(s.id)
+      return { key: s.id, interrupted: s.interrupted, title: task?.title || s.title, created: s.created, archived: s.archived, task,
+        project_id: task ? task.project_id : s.project_id, orchestrator: task?.orchestrator ?? s.orchestrator }
+    }),
+  ])
+  const groups = groupProjects(entries)
+  const group = current && groups.find(g => g.id === current.project_id && g.entries.some(item => item.key === current.session_id))
+  const overview = useQuery({
+    queryKey: ["project-overview", cwd, group?.id], enabled: !!group,
+    queryFn: () => api.liveProject(group!.id), refetchInterval: 2500,
+  })
+  const project: ProjectView | undefined = group && current ? {
+    ...group, selected: current.session_id, threads: group.entries.filter(e => e !== group.main),
+    live: new Map(overview.data?.map(t => [t.id, t])), error: overview.error?.message,
+    open: entry => {
+      if (innerWidth < 740 && usePanel.getState().tab === "summary") usePanel.setState({ tab: null })
+      void resume(entry)
+    },
+  } : undefined
+
+  async function forkSession({ key, task }: Entry, turn?: number) {
+    if (forking || busy(task)) return
+    setForking(key)
+    report("")
+    try {
+      const next = task ? await api.forkTask(task.id, turn) : await api.forkSession(key, turn)
+      choose(next)
+      refresh()
+    } catch (error) {
+      report(String(error))
+    } finally {
+      setForking(undefined)
+    }
+  }
+
+  async function changeSession({ key, title, task, archived }: Entry, action: SessionAction) {
+    if (changing || busy(task)) return
+    const deleting = action === "delete"
+    if (deleting && !window.confirm(`删除会话「${title || "未命名会话"}」？\n对话记录、草稿和检查点将永久删除，无法恢复。`)) return
+    const version = selectionVersion.current
+    setChanging(key)
+    report("")
+    try {
+      if (deleting) {
+        // Rewinding to the start can leave a task without a saved session.
+        if (archived === undefined && task) await api.deleteTask(task.id, key)
+        else await api.deleteSession(key)
+      } else {
+        await api.archiveSession(key, action === "archive")
+      }
+      if (client.getQueryData<Info>(["info"])?.cwd !== cwd) return
+      client.setQueriesData<Session[]>({ queryKey: ["sessions"] }, rows => deleting
+        ? rows?.filter(row => row.id !== key)
+        : rows?.map(row => row.id === key ? { ...row, archived: action === "archive" } : row))
+      if (deleting) {
+        client.setQueryData<Task[]>(["tasks"], rows => rows?.filter(row => row.session_id !== key))
+        if (task) {
+          const draft = useDraft.getState()
+          draft.write(task.id, "")
+          draft.clearFiles(task.id)
+          draft.clearImages(task.id)
+        }
+      }
+      if (action !== "restore") {
+        if (current?.session_id === key && selectionVersion.current === version && usePanel.getState().tab === "summary") {
+          usePanel.setState({ tab: null })
+        }
+        select(prev => prev?.session_id === key ? undefined : prev)
+        setTrail(({ items, index }) => {
+          const before = items.slice(0, index).filter(t => t?.session_id !== key)
+          const after = items.slice(index + 1).filter(t => t?.session_id !== key)
+          const page = items[index]?.session_id === key ? undefined : items[index]
+          if (!page && before.length && !before.at(-1)) before.pop()
+          return { items: [...before, page, ...after], index: before.length }
+        })
+      }
+    } catch (error) {
+      report(String(error))
+    } finally {
+      setChanging(undefined)
+      refresh()
+    }
+  }
+
+  async function batchSessions(projectId: string, items: Entry[], action: "archive" | "delete"): Promise<BatchResult> {
+    const result: BatchResult = { done: 0, skipped: 0, failed: [] }
+    if (changing) return { ...result, failed: ["正在处理其他会话，请稍后重试"] }
+    const version = selectionVersion.current
+    report("")
+    for (const entry of items) {
+      if (busy(entry.task)) { result.skipped++; continue }
+      // Already archived needs nothing; an unsaved session has no archive state to change.
+      if (action === "archive" && entry.archived !== false) { if (entry.archived === undefined) result.skipped++; continue }
+      setChanging(entry.key)
+      try {
+        if (action === "archive") {
+          await api.archiveSession(entry.key, true)
+        } else if (entry.archived === undefined && entry.task) {
+          await api.deleteTask(entry.task.id, entry.key)
+        } else {
+          await api.deleteSession(entry.key)
+        }
+        result.done++
+        if (action === "delete") {
+          client.setQueriesData<Session[]>({ queryKey: ["sessions"] }, rows => rows?.filter(row => row.id !== entry.key))
+          client.setQueryData<Task[]>(["tasks"], rows => rows?.filter(row => row.session_id !== entry.key))
+          if (entry.task) {
+            const draft = useDraft.getState()
+            draft.write(entry.task.id, "")
+            draft.clearFiles(entry.task.id)
+            draft.clearImages(entry.task.id)
+          }
+        } else {
+          client.setQueriesData<Session[]>({ queryKey: ["sessions"] }, rows => rows?.map(row => row.id === entry.key ? { ...row, archived: true } : row))
+        }
+      } catch (error) {
+        result.failed.push(`${entry.title || entry.key}：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    if (result.done && current?.session_id && selectionVersion.current === version && items.some(entry => entry.key === current.session_id)) {
+      if (usePanel.getState().tab === "summary") usePanel.setState({ tab: null })
+      if (action === "delete") setTrail({ items: [undefined], index: 0 })
+      select(undefined)
+    }
+    setChanging(undefined)
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ["sessions"] }),
+      client.invalidateQueries({ queryKey: ["sessions", "all"] }),
+      client.invalidateQueries({ queryKey: ["sessions", "overview"] }),
+      client.invalidateQueries({ queryKey: ["tasks"] }),
+    ])
+    if (result.failed.length) report(result.failed.join("；"))
+    return result
+  }
+
+  async function moveSession({ key, project_id }: Entry, next: string | null) {
+    if (next === (project_id ?? null)) return
+    report("")
+    try {
+      await api.setSessionProject(key, next)
+      refresh()
+      if (next && !usePanel.getState().tab && innerWidth >= 740) usePanel.setState({ tab: "summary" })
+    } catch (error) {
+      report(String(error))
+    }
+  }
+
+  function choose(task?: Task) {
+    setCreatingProject(false)
+    expectOpening(false)
+    selectionVersion.current++
+    report("")
+    if (task?.id !== (creatingProject ? selection : current)?.id) {
+      setTrail(({ items, index }) => ({ items: [...items.slice(0, index + 1), task], index: index + 1 }))
+      const enteringProject = task?.project_id && task.project_id !== current?.project_id
+      if (task && (!tab || (enteringProject && tab === "changes")) && (enteringProject ? innerWidth >= 740 : !current && innerWidth >= 1180)) {
+        usePanel.setState({ tab: "summary" })
+      }
+      if (!task && tab === "summary") usePanel.setState({ tab: null })
+      if (usePanel.getState().turn) usePanel.setState({ turn: "" })
+    }
+    select(task)
+    if (!task) requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus())
+  }
+  function navigate(delta: number) {
+    const index = trail.index + delta
+    if (index < 0 || index >= trail.items.length) return
+    selectionVersion.current++
+    setCreatingProject(false)
+    const next = trail.items[index]
+    if (!next && tab === "summary") usePanel.setState({ tab: null })
+    if (next?.project_id && !tab && innerWidth >= 740) usePanel.setState({ tab: "summary" })
+    select(next)
+    setTrail({ ...trail, index })
+    report("")
+  }
+  // Resolves once the project is showing, to whether this window switched to it.
+  async function switchProject(path?: string, newWindow = false, session?: string, newChat = false): Promise<"here" | "elsewhere" | undefined> {
+    if (path && path === info?.cwd && !newWindow && !newChat) return
+    try {
+      if (path) return (await api.openWorkspace(path, newWindow, session, newChat)).opened
+      await api.chooseWorkspace(newWindow)
+    } catch (error) { report(String(error)) }
+  }
+
+  async function resume({ key, task, cwd: project }: Entry) {
+    if (project && project !== info?.cwd) {
+      await switchProject(project, false, key)
+      return
+    }
+    const version = ++selectionVersion.current
+    try {
+      const next = task ?? await api.resume(key)
+      if (version === selectionVersion.current) choose(next)
+      refresh()
+    } catch (e) { if (version === selectionVersion.current) report(String(e)) }
+  }
+  function showSettings(section: SettingsSection = "models") { setSettingsSection(section); show(true) }
+
+  return <main>
+    <Navigation cwd={cwd} projects={projects.isError ? [] : projects.data} entries={entries} conversations={conversations} current={current}
+      changeSession={changeSession} changing={changing} batchSessions={batchSessions} moveSession={moveSession} forkCurrent={() => { if (current) void forkSession({ key: current.session_id, title: current.title, task: current }) }} forkEntry={entry => { void forkSession(entry) }} forking={!!forking}
+      newTask={() => choose()} newProject={() => {
+        selectionVersion.current++
+        expectOpening(false)
+        report("")
+        if (tab === "summary" || tab === "changes") usePanel.setState({ tab: null })
+        setCreatingProject(true)
+      }} settings={showSettings}
+      hasWorkspace={!!ws} unavailable={projects.isError} switchProject={switchProject}
+      info={info} onSessionRenamed={(id, title) => {
+        select(prev => prev?.session_id === id ? { ...prev, title } : prev)
+        setTrail(({ items, index }) => ({ items: items.map(item => item?.session_id === id ? { ...item, title } : item), index }))
+      }}
+      navigate={navigate} back={trail.index > 0} forward={trail.index < trail.items.length - 1}
+      resume={resume} groups={groups} project={project} creatingProject={creatingProject}/>
+    <article className="main-body">
+      {(problem || fault) && <p className="error">{problem || String(fault)}</p>}
+      <Chat ws={ws} cwd={info?.cwd || ""} key={creatingProject ? "create-project" : current?.session_id ?? "new"} task={current} select={choose} model={current?.model || model || active?.default_model || ""}
+        models={active?.models || []} providers={active?.providers || []} modelDetails={active?.model_details || {}} commands={(info?.skills || []).map(skill => ({ value: "/" + skill.name, detail: skill.description, unavailable: skill.unavailable }))} defaultEffort={active?.effort || "high"} setModel={setModel}
+        toolMode={toolMode || extensions.data?.active.tool_mode || "standard"} setToolMode={setToolMode} fullAccess={!!extensions.data?.active.full_access} opening={opening} info={info} openSettings={showSettings} project={project}
+        forkAt={turn => { if (current) void forkSession({ key: current.session_id, title: current.title, task: current }, turn) }}
+        creatingProject={creatingProject} subagents={extensions.data?.active.subagents} cancelProject={() => {
+          setCreatingProject(false)
+          if (selection && !tab && innerWidth >= (selection.project_id ? 740 : 1180)) usePanel.setState({ tab: "summary" })
+        }}
+        projects={projects.isError ? undefined : projects.data} onProject={(path, newChat) => path === cwd && !newChat ? undefined : switchProject(path, false, undefined, !!newChat)} onNewChat={() => { selectionVersion.current++; choose(undefined) }}/>
+      {settings && <SettingsDialog section={settingsSection} onSectionChange={setSettingsSection} info={info} onClose={() => show(false)} onModelSaved={(name, nextInfo) => {
+        setModel(name)
+        client.setQueryData(["info"], nextInfo)
+        refresh()
+      }} invoke={name => {
+        const id = creatingProject ? PROJECT_DRAFT : current?.id || 0
+        const draft = useDraft.getState()
+        draft.write(id, "/" + name + " " + (draft.drafts[id] || ""))
+        show(false)
+      }} openTask={async (id, session) => {
+        const version = ++selectionVersion.current
+        try {
+          const task = id ? await api.task(id).catch(error => {
+            if (session) return api.resume(session)
+            throw error
+          }) : await api.resume(session!)
+          if (version === selectionVersion.current) { choose(task); show(false) }
+          refresh()
+        } catch (error) { report(String(error)); show(false) }
+      }} onSessionsDeleted={deleted => {
+        if (current?.session_id && deleted.includes(current.session_id)) choose(undefined)
+        refresh()
+      }}/>}
+    </article>
+    {ws && (opened || tab) && <Panel key={ws.id} ws={ws} project={project} task={current?.id} draft={creatingProject ? PROJECT_DRAFT : current?.id} cwd={info?.cwd || ""} branch={current?.worktree?.branch}/>}
+  </main>
+}
+
+void initAppearance()
+createRoot(document.getElementById("root")!).render(<QueryClientProvider client={client}><App/></QueryClientProvider>)

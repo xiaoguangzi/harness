@@ -1,0 +1,6 @@
+{
+  "name": "@harness/sdk",
+  "type": "module",
+  "private": true,
+  "exports": "./src/client.ts"
+}

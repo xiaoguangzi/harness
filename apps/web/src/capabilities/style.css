@@ -1,0 +1,45 @@
+.settings-content .capability-form { gap: 8px; }
+.capability-options + .capability-options { margin-top: calc(var(--section-gap) - 8px); }
+.switch-row, .default-mode, .switch-label, .schedule-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.switch-row, .default-mode, .capability-entry { padding: 14px 0; }
+.settings-group > :is(label,.capability-entry) + :not(form,p) { border-top: 1px solid var(--line); }
+.switch-row, .switch-label { cursor: pointer; }
+:is(.switch-row,.switch-label) > input {
+  position: relative; order: 1; appearance: none; flex: none; width: 32px; height: 20px;
+  border-radius: 10px; background: var(--switch-bg); cursor: pointer; transition: background .15s;
+}
+:is(.switch-row,.switch-label) > input::after { content: ""; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--on-accent); transition: transform .15s; }
+:is(.switch-row,.switch-label) > input:checked { background: var(--switch-checked); }
+:is(.switch-row,.switch-label) > input:checked::after { transform: translateX(12px); }
+:is(.switch-row,.switch-label) > input:focus-visible { outline-offset: 2px; }
+.switch-row > span, .default-mode > span, .capability-entry { display: grid; gap: 3px; min-width: 0; }
+.settings-dialog .default-mode select { max-width: 55%; }
+.settings-content .settings-restart { color: var(--warning); }
+.settings-content .mcp-form { padding-block: 14px; border-top: 1px solid var(--line); }
+.settings-main .mcp-form textarea { min-height: 65px; font-family: var(--mono); }
+
+.schedule-settings .settings-schedule-note { margin-top: calc(5px - var(--section-gap)); }
+.schedule-entry { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; padding-top: 16px; border-top: 1px solid var(--line); }
+.schedule-entry + .schedule-entry { margin-top: calc(16px - var(--section-gap)); }
+.schedule-entry details { color: var(--text-soft); }
+.schedule-entry pre { margin-top: 8px; font-size: 12px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.schedule-row span { flex: none; }
+.memory-tools { border-block: 1px solid var(--line); }
+.memory-bar { display: flex; align-items: center; gap: 8px; padding-block: 14px; }
+.memory-bar input { flex: 1; }
+.memory-form { display: grid; gap: 14px; }
+.memory-entry { border-bottom: 1px solid var(--line); }
+.memory-entry > .memory-form { padding-block: 14px; }
+.memory-entry summary { display: flex; align-items: baseline; gap: 8px; padding: 12px 0; list-style: none; cursor: pointer; }
+.memory-entry summary::-webkit-details-marker { display: none; }
+.memory-entry summary > svg { flex: none; align-self: flex-start; margin-top: 3px; color: var(--muted); transition: transform .15s; }
+.memory-entry[open] summary > svg { transform: rotate(90deg); }
+.memory-entry summary > span { display: grid; gap: 2px; flex: 1; min-width: 0; }
+.memory-entry .memory-type { flex: none; }
+.memory-entry pre { margin-left: 22px; padding: 12px 14px; max-height: 420px; overflow: auto; border-radius: 8px; background: var(--surface-hover); font-family: inherit; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-entry .settings-actions { margin: 10px 0 14px 22px; }
+
+@media (max-width: 540px) {
+  .default-mode { align-items: flex-start; flex-direction: column; }
+  .settings-dialog .default-mode select { max-width: 100%; }
+}

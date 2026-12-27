@@ -1,0 +1,321 @@
+import { useEffect, useRef, useState } from "react"
+import { useQueryClient } from "@tanstack/react-query"
+import { Archive, ArrowLeft, Bell, BookOpen, Bot, CalendarClock, Check, CheckCircle2, ChevronDown, Cpu, Loader2, Plus, Power, Puzzle, Search, Sun, Trash2, X } from "lucide-react"
+import { type Info } from "@harness/sdk"
+import { api } from "./sessions"
+import Capabilities from "./capabilities/Capabilities"
+import AppearanceSettings from "./AppearancePanel"
+import BackgroundPanel from "./BackgroundPanel"
+import NotificationsPanel from "./NotificationsPanel"
+import DeepSeekPanel from "./DeepSeekPanel"
+import ArchivedSessions from "./ArchivedSessions"
+import "./settings.css"
+
+export type SettingsSection = "models" | "skills" | "mcp" | "plugins" | "capabilities" | "memory" | "schedules" | "archived" | "appearance" | "background" | "notifications" | "deepseek"
+type ModelOperation = { kind: "provider" } | { kind: "enabled"; provider: string } | { kind: "model"; provider: string } | { kind: "default"; model: string } | { kind: "title"; model: string | null }
+type ModelNotice = { provider?: string; kind: "success" | "error"; text: string }
+
+const MODEL_PREVIEW_LIMIT = 6
+
+function formatContextWindow(value: number) {
+  if (value >= 1_000_000) return (value / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M"
+  if (value >= 1_000) return Math.round(value / 1_000) + "K"
+  return String(value)
+}
+
+const groups: { label: string; items: { key: SettingsSection; label: string; icon: typeof Cpu; keywords: string }[] }[] = [
+  { label: "应用", items: [
+    { key: "models", label: "模型与服务", icon: Cpu, keywords: "默认模型 API 密钥 协议" },
+    { key: "deepseek", label: "DeepSeek", icon: Search, keywords: "网页搜索 抓取 deepseek_search deepseek_fetch API 密钥" },
+    { key: "background", label: "后台运行", icon: Power, keywords: "常驻 关窗 关闭窗口 熄屏 息屏 锁屏 防止睡眠 休眠 电源 网络" },
+    { key: "notifications", label: "桌面通知", icon: Bell, keywords: "通知 系统通知 提醒 后台 完成 出错 权限 声音" },
+    { key: "appearance", label: "外观", icon: Sun, keywords: "主题 浅色 深色 跟随系统" },
+  ] },
+  { label: "扩展", items: [
+    { key: "plugins", label: "插件", icon: Puzzle, keywords: "市场 目录 安装 Skills 技能 命令 MCP 连接器" },
+    { key: "capabilities", label: "能力", icon: Bot, keywords: "任务能力 权限 完全访问 子代理 工具模式 运行环境" },
+  ] },
+  { label: "工作区", items: [
+    { key: "memory", label: "记忆", icon: BookOpen, keywords: "长期说明 偏好 记住 遗忘 memory" },
+    { key: "schedules", label: "定时任务", icon: CalendarClock, keywords: "计划 重复 执行时间" },
+    { key: "archived", label: "已归档会话", icon: Archive, keywords: "归档 会话 批量 删除 取消归档" },
+  ] },
+]
+
+function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: string, info: Info) => void }) {
+  const client = useQueryClient()
+  const [adding, setAdding] = useState(false)
+  const [pending, setPending] = useState<ModelOperation | null>(null)
+  const operation = useRef(false)
+  const [error, setError] = useState("")
+  const [notice, setNotice] = useState<ModelNotice>()
+  const [modelProvider, setModelProvider] = useState<string>()
+  const [modelName, setModelName] = useState("")
+  const [makeDefault, setMakeDefault] = useState(false)
+  const [availableModels, setAvailableModels] = useState<Array<Record<string, unknown>>>([])
+  const [loadingModels, setLoadingModels] = useState(false)
+  const [contextWindow, setContextWindow] = useState("")
+  const [maxTokens, setMaxTokens] = useState("")
+  const [thinking, setThinking] = useState(true)
+  const [multimodal, setMultimodal] = useState(true)
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const active = info?.config.active as (NonNullable<Info["config"]["active"]> & { title_model?: string | null }) | null | undefined
+  const configured = info?.config.providers || active?.providers || []
+  const busy = pending !== null
+  function begin(next: ModelOperation) {
+    if (operation.current) return false
+    operation.current = true
+    setPending(next)
+    setNotice(undefined)
+    return true
+  }
+  function finish() { operation.current = false; setPending(null) }
+  function saved(nextInfo: Info, selectDefault = false) {
+    client.setQueryData(["info"], nextInfo)
+    const model = nextInfo.config.active?.default_model
+    if (selectDefault && model) onModelSaved(model, nextInfo)
+  }
+  function cancelModel() { setModelProvider(undefined); setModelName(""); setMakeDefault(false); setAvailableModels([]); setContextWindow(""); setMaxTokens(""); setThinking(true); setMultimodal(true) }
+  async function loadModels(provider: string) {
+    setLoadingModels(true)
+    try { const result = await api.listProviderModels(provider); setAvailableModels(result.models) }
+    catch (reason) { setNotice({ provider, kind: "error", text: "获取模型列表失败。" + String(reason) }) }
+    finally { setLoadingModels(false) }
+  }
+  function selectDiscoveredModel(model: string) {
+    setModelName(model)
+    const item = availableModels.find(entry => entry.id === model)
+    const value = item && ["context_window", "context_length", "max_input_tokens"].map(key => item[key]).find(entry => typeof entry === "number")
+    const top = item?.top_provider as Record<string, unknown> | undefined
+    const context = value ?? top?.context_length
+    if (typeof context === "number") setContextWindow(String(context))
+  }
+  async function chooseDefault(provider: string, model: string) {
+    const spec = provider + "/" + model
+    if (spec === active?.default_model || !begin({ kind: "default", model: spec })) return
+    try {
+      const result = await api.defaultModel(spec)
+      saved(result.info, true)
+      setNotice({ provider, kind: "success", text: "默认模型已更新为 " + spec })
+    } catch (reason) { setNotice({ provider, kind: "error", text: "设置默认模型失败。" + String(reason) }) }
+    finally { finish() }
+  }
+  async function chooseTitleModel(model: string | null) {
+    if ((active?.title_model ?? null) === model || !begin({ kind: "title", model })) return
+    try {
+      const result = await api.setTitleModel(model)
+      saved(result.info)
+      setNotice({ kind: "success", text: model ? "自动命名模型已更新为 " + model : "自动命名模型已设为跟随默认模型" })
+    } catch (reason) { setNotice({ kind: "error", text: "设置自动命名模型失败。" + String(reason) }) }
+    finally { finish() }
+  }
+  async function removeModel(provider: string, model: string) {
+    const spec = provider + "/" + model
+    if (!begin({ kind: "model", provider })) return
+    try {
+      const result = await api.deleteModel(provider, model)
+      saved(result.info)
+      setNotice({ provider, kind: "success", text: "已删除模型 " + spec })
+    } catch (reason) { setNotice({ provider, kind: "error", text: "删除模型失败。" + String(reason) }) }
+    finally { finish() }
+  }
+  async function toggleProvider(provider: string, enabled: boolean) {
+    if (!begin({ kind: "enabled", provider })) return
+    try {
+      const result = await api.setProviderEnabled(provider, enabled)
+      saved(result.info)
+      setCollapsed(previous => ({ ...previous, [provider]: !enabled }))
+      if (!enabled && modelProvider === provider) cancelModel()
+      setNotice({ provider, kind: "success", text: enabled ? "已启用服务 " + provider : "已关闭服务 " + provider })
+    } catch (reason) { setNotice({ provider, kind: "error", text: (enabled ? "启用服务失败。" : "关闭服务失败。") + String(reason) }) }
+    finally { finish() }
+  }
+  function feedback(message: ModelNotice) {
+    return <p className={"settings-feedback " + message.kind} role={message.kind === "error" ? "alert" : "status"}>{message.kind === "success" && <CheckCircle2 size={14}/>}<span>{message.text}</span></p>
+  }
+  return <div className="settings-content model-page">
+    <header className="settings-intro"><h2 id="settings-title">模型与服务</h2><p>服务配置保存在用户设置中，供所有项目使用。运行中的任务保持现有配置。</p></header>
+    {notice && !notice.provider && feedback(notice)}
+    {active && !adding && <section className="settings-group">
+      <h3>模型</h3>
+      <div className="default-model-row">
+        <div><strong>默认模型</strong><p>新任务默认使用此模型，共有 {active.models.length} 个可用模型</p></div>
+        <span title={active.default_model}>{active.default_model}</span>
+      </div>
+      <div className="default-model-row">
+        <div><strong>自动命名模型</strong><p>自动生成会话标题时使用此模型；跟随默认模型则使用 {active.default_model}</p></div>
+        <select aria-label="自动命名模型" disabled={busy} value={active.title_model ?? ""}
+          onChange={event => void chooseTitleModel(event.target.value || null)}>
+          <option value="">跟随默认模型</option>
+          {active.models.map(model => <option key={model} value={model}>{model}</option>)}
+        </select>
+      </div>
+    </section>}
+    {adding && <form className="provider-form" autoComplete="off" aria-busy={pending?.kind === "provider"} onSubmit={async event => {
+      event.preventDefault()
+      if (!begin({ kind: "provider" })) return
+      const values = Object.fromEntries(new FormData(event.currentTarget)) as Record<string, string>
+      values.name = values.name.trim(); values.base_url = values.base_url.trim(); values.model = values.model.trim()
+      setError("")
+      try {
+        if (!values.name || !values.base_url || !values.model) throw new Error("请填写服务名称、服务地址和模型 ID。")
+        const result = await api.addProvider(values)
+        saved(result.info, true)
+        const model = result.info.config.active?.default_model
+        if (!model) throw new Error("服务已保存，但没有可用的默认模型。请检查服务配置。")
+        setAdding(false)
+        setNotice({ kind: "success", text: "已添加服务 " + values.name + "，默认模型已更新为 " + model })
+      } catch (reason) {
+        const message = String(reason)
+        setError(values.api_key ? message.split(values.api_key).join("••••") : message)
+      }
+      finally { finish() }
+    }}>
+      <div className="settings-section-heading"><div><h3>添加模型服务</h3><p>保存后会写入用户设置，并设为默认模型。</p></div><button type="button" className="settings-icon-button" aria-label="取消添加服务" disabled={busy} onClick={() => { setAdding(false); setError("") }}><X size={17}/></button></div>
+      <fieldset className="provider-form-fields" disabled={busy}><div className="settings-fields">
+        <label>服务名称<input name="name" autoFocus required pattern="[a-zA-Z0-9._\-]+" placeholder="例如 my-relay"/></label>
+        <label>协议<select name="protocol"><option value="anthropic">Anthropic Messages</option><option value="openai-responses">OpenAI Responses</option></select></label>
+        <label>服务地址<input name="base_url" type="url" required placeholder="https://api.anthropic.com"/></label>
+        <label>模型 ID<input name="model" required placeholder="输入模型名称"/></label>
+        <label>API 密钥<input name="api_key" type="password" autoComplete="new-password" placeholder="可选，支持 ${VAR} 引用"/></label>
+      </div></fieldset>
+      <p className="settings-help">密钥保存在本机 Harness 用户设置中，也可以填写环境变量引用。</p>
+      {error && <p role="alert" className="settings-error">{error}</p>}
+      <div className="settings-form-actions"><button type="button" disabled={busy} onClick={() => { setAdding(false); setError("") }}>取消</button><button className="settings-primary" disabled={busy}>{pending?.kind === "provider" ? <><Loader2 size={14} className="settings-spinner"/>正在保存…</> : "保存并设为默认"}</button></div>
+    </form>}
+    {(!adding || configured.length > 0) && <section className="settings-group provider-list">
+      <div className="settings-section-heading">
+        <h3>已配置服务 <span className="settings-count">{configured.length}</span></h3>
+        {!adding && <button className="settings-secondary" disabled={busy} onClick={() => { setAdding(true); setError(""); setNotice(undefined) }}><Plus size={14}/>添加服务</button>}
+      </div>
+      {configured.length ? configured.map(provider => {
+        const open = provider.enabled && collapsed[provider.name] !== true
+        const toggling = pending?.kind === "enabled" && pending.provider === provider.name
+        const hasDefault = provider.enabled && !!active?.default_model.startsWith(provider.name + "/")
+        const showAll = expanded[provider.name] === true
+        const visibleModels = showAll ? provider.models : provider.models.slice(0, MODEL_PREVIEW_LIMIT)
+        const hiddenCount = provider.models.length - visibleModels.length
+        const protocolLabel = provider.protocol === "anthropic" ? "Anthropic Messages" : provider.protocol === "openai-responses" ? "OpenAI Responses" : provider.protocol
+        return <article className={"provider" + (provider.enabled ? "" : " is-disabled")} key={provider.name} aria-label={provider.name + " 模型服务"}>
+        <div className="provider-heading">
+          <div className="provider-title">
+            <h4>{provider.name}{hasDefault && <span className="settings-count">默认服务</span>}{!provider.enabled && <span className="settings-count">已关闭</span>}</h4>
+            <p className="provider-meta">{protocolLabel} · API 密钥{provider.api_key ? "已配置" : "未配置"} · {provider.models.length} 个模型</p>
+            <p className="provider-url" title={provider.base_url}>{provider.base_url || "未指定服务地址"}</p>
+          </div>
+          <div className="provider-actions">
+            <label className="switch-label provider-switch" title={provider.enabled ? "关闭后模型不再出现在模型选择中" : "启用后恢复使用此服务"}>
+              <input type="checkbox" checked={provider.enabled} disabled={busy} aria-label={"启用 " + provider.name + " 服务"} onChange={event => void toggleProvider(provider.name, event.target.checked)}/>
+              <span>{toggling ? "处理中…" : provider.enabled ? "已启用" : "已关闭"}</span>
+            </label>
+            <button type="button" className="settings-secondary" disabled={busy || !provider.enabled || modelProvider === provider.name} title={provider.enabled ? undefined : "请先启用服务"} aria-label={"为 " + provider.name + " 添加模型"} onClick={() => { setModelProvider(provider.name); setModelName(""); setMakeDefault(false); setNotice(undefined); setExpanded(previous => ({ ...previous, [provider.name]: true })) }}><Plus size={13}/>添加模型</button>
+          </div>
+        </div>
+        {open && <><div className="provider-model-panel">
+          {provider.models.length ? <>
+            <div className="provider-model-list" aria-label={provider.name + " 模型列表"}>{visibleModels.map(model => {
+              const spec = provider.name + "/" + model
+              const selected = active?.default_model === spec
+              const selecting = pending?.kind === "default" && pending.model === spec
+              const details = active?.model_details?.[spec]
+              return <div className={"provider-model-row" + (selected ? " is-default" : "")} key={model}>
+                <div className="provider-model-copy">
+                  <span className="provider-model-name" title={spec}>{model}</span>
+                  {details && <span className="provider-model-details" title={"上下文 " + details.context_window.toLocaleString() + " tokens"}>
+                    {formatContextWindow(details.context_window)}{details.thinking ? " · 思考" : ""}{details.multimodal ? " · 多模态" : ""}
+                  </span>}
+                </div>
+                <div className="provider-model-actions">
+                  {selected ? <span className="provider-model-default"><Check size={13}/>默认</span> : <button type="button" className="provider-model-select" disabled={busy} aria-label={"将 " + spec + " 设为默认模型"} onClick={() => void chooseDefault(provider.name, model)}>{selecting ? <><Loader2 size={12} className="settings-spinner"/>正在设置…</> : "设为默认"}</button>}
+                  <button type="button" className="provider-model-delete" disabled={busy || selected} title={selected ? "请先切换默认模型" : "删除模型"} aria-label={"删除 " + spec} onClick={() => void removeModel(provider.name, model)}><Trash2 size={14}/></button>
+                </div>
+              </div>
+            })}</div>
+            {hiddenCount > 0 && <button type="button" className="provider-models-toggle" aria-expanded={false} onClick={() => setExpanded(previous => ({ ...previous, [provider.name]: true }))}><ChevronDown size={13}/>展开其余 {hiddenCount} 个模型</button>}
+            {showAll && provider.models.length > MODEL_PREVIEW_LIMIT && <button type="button" className="provider-models-toggle" aria-expanded={true} onClick={() => setExpanded(previous => ({ ...previous, [provider.name]: false }))}><ChevronDown size={13}/>收起模型列表</button>}
+          </> : <p className="provider-no-models">尚未配置模型</p>}
+        </div>
+      {modelProvider === provider.name && <form className="provider-model-form" aria-busy={pending?.kind === "model" && pending.provider === provider.name} onSubmit={async event => {
+        event.preventDefault()
+        const model = modelName.trim()
+        if (!model) { setNotice({ provider: provider.name, kind: "error", text: "请输入模型 ID。" }); return }
+        if (provider.models.includes(model)) { setNotice({ provider: provider.name, kind: "error", text: "此服务已配置该模型，可在模型列表中直接设为默认。" }); return }
+        if (!begin({ kind: "model", provider: provider.name })) return
+        let added = false
+        try {
+          const number = (value: string) => value.trim() ? Number(value) : undefined
+          const result = await api.addModel(provider.name, model, { context_window: number(contextWindow), max_tokens: number(maxTokens), thinking, multimodal })
+          saved(result.info)
+          added = true
+          if (makeDefault) {
+            const next = await api.defaultModel(provider.name + "/" + model)
+            saved(next.info, true)
+          }
+          cancelModel()
+          setNotice({ provider: provider.name, kind: "success", text: "已添加模型 " + model + (makeDefault ? "，并设为默认模型。" : "。") })
+        } catch (reason) {
+          if (added) cancelModel()
+          setNotice({ provider: provider.name, kind: "error", text: (added ? "模型已添加，设为默认失败。可在模型列表中重试。" : "添加模型失败。") + String(reason) })
+        }
+        finally { finish() }
+      }}>
+        <div className="provider-model-discovery"><button type="button" className="settings-secondary" disabled={busy || loadingModels} onClick={() => void loadModels(provider.name)}>{loadingModels ? "正在获取…" : "获取模型列表"}</button>{availableModels.length > 0 && <select disabled={busy} value={modelName} onChange={event => selectDiscoveredModel(event.target.value)}><option value="">选择已发现的模型</option>{availableModels.map(item => <option key={String(item.id)} value={String(item.id)}>{String(item.id)}</option>)}</select>}</div>
+        <div className="settings-fields">
+          <label>模型 ID<input name="provider-model" required autoFocus autoComplete="off" spellCheck={false} disabled={busy} value={modelName} placeholder="输入此服务支持的模型名称" onChange={event => setModelName(event.target.value)}/></label>
+          <label>上下文长度<input placeholder="默认" type="number" min="1" value={contextWindow} disabled={busy} onChange={event => setContextWindow(event.target.value)}/></label>
+          <label>最大输出 token<input placeholder="默认" type="number" min="1" value={maxTokens} disabled={busy} onChange={event => setMaxTokens(event.target.value)}/></label>
+        </div>
+        <label className="switch-label"><input type="checkbox" checked={thinking} disabled={busy} onChange={event => setThinking(event.target.checked)}/>支持思考</label>
+        <label className="switch-label"><input type="checkbox" checked={multimodal} disabled={busy} onChange={event => setMultimodal(event.target.checked)}/>支持多模态输入</label>
+        <label className="switch-label"><input type="checkbox" checked={makeDefault} disabled={busy} onChange={event => setMakeDefault(event.target.checked)}/>同时设为默认模型</label>
+        <p className="settings-help">沿用 {provider.name} 的服务地址和密钥，无需重新填写。</p>
+        <div className="settings-form-actions"><button type="button" disabled={busy} onClick={cancelModel}>取消</button><button className="settings-primary" disabled={busy || !modelName.trim()}>{pending?.kind === "model" && pending.provider === provider.name ? <><Loader2 size={14} className="settings-spinner"/>正在保存…</> : "保存模型"}</button></div>
+      </form>}</>}
+      {notice?.provider === provider.name && feedback(notice)}
+      </article>
+      }) : <p className="note">尚无模型服务。添加服务后即可开始新任务。</p>}
+      {info?.config.error && !adding && <details className="settings-diagnostic"><summary>查看模型配置详情</summary><p className="settings-error">{info.config.error}</p></details>}
+    </section>}
+  </div>
+}
+
+export default function SettingsDialog({ section, onSectionChange, info, onClose, onModelSaved, invoke, openTask, onSessionsDeleted }: {
+  section: SettingsSection; onSectionChange: (section: SettingsSection) => void; info?: Info; onClose: () => void
+  onModelSaved: (name: string, info: Info) => void; invoke: (name: string) => void
+  openTask: (id: number | null, session: string | null) => void
+  onSessionsDeleted?: (ids: string[]) => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [query, setQuery] = useState("")
+  useEffect(() => {
+    if (dialog.current && !dialog.current.open) dialog.current.showModal()
+  }, [])
+  const search = query.trim().toLowerCase()
+  const results = groups.map(group => ({
+    ...group,
+    items: group.items.filter(item => [group.label, item.label, item.key, item.keywords].some(text => text.toLowerCase().includes(search))),
+  })).filter(group => group.items.length)
+  return <dialog ref={dialog} className="settings-dialog" aria-label="Harness 设置" onCancel={event => { event.preventDefault(); onClose() }} onClick={event => { if (event.target === event.currentTarget) onClose() }}>
+    <div className="settings-layout">
+      <nav className="settings-nav" aria-label="设置分类">
+        <button className="settings-back" aria-label="关闭设置" onClick={onClose}><ArrowLeft size={16}/>返回聊天</button>
+        <label className="settings-search">
+          <Search size={15}/>
+          <input type="search" aria-label="搜索设置" placeholder="搜索" value={query} onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === "Escape" && query && !event.nativeEvent.isComposing) { event.preventDefault(); setQuery("") }
+            }}/>
+        </label>
+        {results.map(group => <div key={group.label} className="settings-category">
+          <p>{group.label}</p>
+          {group.items.map(({ key, label, icon: Icon }) =>
+            <button key={key} aria-current={(section === "skills" || section === "mcp" ? "plugins" : section) === key ? "page" : undefined} onClick={() => { setQuery(""); onSectionChange(key) }}><Icon size={16}/>{label}</button>
+          )}
+        </div>)}
+        {!results.length && <p className="settings-no-results">未找到相关设置</p>}
+      </nav>
+      <section className="settings-main" aria-labelledby="settings-title"><div className="settings-scroll" key={section}>{section === "models" ? <Models info={info} onModelSaved={onModelSaved}/> : section === "background" ? <BackgroundPanel/> : section === "notifications" ? <NotificationsPanel/> : section === "deepseek" ? <DeepSeekPanel info={info}/> : section === "appearance" ? <AppearanceSettings/> : section === "archived" ? <ArchivedSessions onDeleted={onSessionsDeleted}/> : <Capabilities section={section} info={info} invoke={invoke} openTask={openTask}/>}</div></section>
+    </div>
+  </dialog>
+}

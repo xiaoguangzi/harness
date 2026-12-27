@@ -1,0 +1,789 @@
+import { app, BrowserWindow, dialog, Menu, nativeTheme, net, protocol, session, shell, WebContentsView, type WebContents } from "electron"
+import { spawn } from "node:child_process"
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, stat, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { basename, dirname, join, resolve, sep } from "node:path"
+import { createInterface } from "node:readline"
+import { BrowserManager } from "./browser"
+import { backgroundSettings, loadBackground, releasePower, saveBackground, trackActivity } from "./background"
+import { loadSidebarWidth, saveSidebarWidth, sidebarWidth } from "./sidebar"
+import { loadNotifications, notificationSettings, notifySession, saveNotifications, testNotification } from "./notifications"
+import { isActivelyViewing, parseNotificationPayload, projectLabel } from "./notificationText"
+import { branchState, branches, switchBranch } from "./git"
+import { pathToFileURL } from "node:url"
+
+const origin = "app://harness"
+const root = resolve(__dirname, "../../..")
+const web = join(root, "apps/web/dist")
+const managed = join(process.env.HOME || app.getPath("home"), ".harness/workspaces")
+const EXTERNAL_OPEN_RE = /\.(pdf|docx?|docm|dotx?|dotm|xlsx?|xlsm|xltx?|xltm|xlsb|pptx?|pptm|potx?|potm|ppsx?|ppsm|odt|ods|odp|rtf|pages|numbers|key|csv|tsv|txt|md|markdown|json|xml|ya?ml|png|jpe?g|gif|webp|svg|bmp|heic|mp4|mov|mp3|wav)$/i
+
+async function resolveWorkspaceFile(cwd: string, name: string): Promise<string> {
+  const workspaceRoot = await realpath(cwd)
+  const candidate = resolve(workspaceRoot, name)
+  const file = await realpath(candidate)
+  const boundary = workspaceRoot === sep ? sep : workspaceRoot + sep
+  if (!file.startsWith(boundary) || (await lstat(candidate)).isSymbolicLink()) {
+    throw new Error("文件超出工作区")
+  }
+  return file
+}
+type Connection = { url: string; token: string; workspace_id: string }
+type Runtime = { server: Connection; cwd: string; browser: BrowserManager; window: BrowserWindow; contents: WebContents; view?: WebContentsView; dispose: () => void }
+const windows = new Map<BrowserWindow, Map<string, Runtime>>()
+const activeWorkspaces = new Map<BrowserWindow, Runtime>()
+const runtimeContexts = new Map<WebContents, Runtime>()
+const workspaceSwitches = new Map<BrowserWindow, Promise<void>>()
+const pendingSessions = new Map<WebContents, string>()
+const activeSessions = new Map<WebContents, string | null>()
+// Active workspace plus one recent workspace; older runtimes are released on switch.
+const MAX_RETAINED_WORKSPACES = 2
+let partition = 0
+let quitting = false
+let lastWindow: BrowserWindow | undefined
+const MAX_RECENT_PROJECTS = 20
+let recentProjects: string[] = []
+type Appearance = "dark" | "light" | "system"
+const appearanceModes = new Set<Appearance>(["dark", "light", "system"])
+const appearanceTheme = {
+  dark: { background: "#181818", top: "#202022", bottom: "#202022", border: "#ffffff14", text: "#d4d4d6", muted: "#99999e", hover: "#ffffff14" },
+  light: { background: "#ffffff", top: "#f9f9fa", bottom: "#f1f1f3", border: "#ececee", text: "#1a1c1f", muted: "#696b70", hover: "#00000008" },
+}
+let appearance: Appearance = "system"
+let appearanceWrite = Promise.resolve()
+
+function appearanceFile() {
+  return join(app.getPath("userData"), "appearance.json")
+}
+function isAppearance(value: unknown): value is Appearance {
+  return typeof value === "string" && appearanceModes.has(value as Appearance)
+}
+function resolvedAppearance() {
+  return appearance === "system" ? (nativeTheme.shouldUseDarkColors ? "dark" : "light") : appearance
+}
+async function loadAppearance() {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(appearanceFile(), "utf8"))
+    const mode = parsed && typeof parsed === "object" ? (parsed as { mode?: unknown }).mode : undefined
+    if (isAppearance(mode)) appearance = mode
+  } catch { /* first launch or an unreadable file keeps the system look */ }
+  nativeTheme.themeSource = appearance
+}
+function saveAppearance(mode: Appearance) {
+  appearanceWrite = appearanceWrite.catch(() => {}).then(async () => {
+    await mkdir(dirname(appearanceFile()), { recursive: true, mode: 0o700 })
+    await writeFile(appearanceFile(), JSON.stringify({ mode }), { mode: 0o600 })
+  }).catch(error => { console.error("保存外观设置失败", error) })
+  return appearanceWrite
+}
+// The window chrome matches the palette before the page paints; index.html gets
+// the resolved appearance in <html data-theme> so the first frame is right.
+function applyAppearance(targets = [...runtimeContexts.keys()]) {
+  const resolved = resolvedAppearance()
+  for (const contents of targets) {
+    if (contents.isDestroyed()) continue
+    runtimeContexts.get(contents)?.window.setBackgroundColor(appearanceTheme[resolved].background)
+    void contents.executeJavaScript(
+      `document.documentElement.dataset.theme=${JSON.stringify(resolved)};document.documentElement.dataset.appearance=${JSON.stringify(appearance)};document.documentElement.style.colorScheme=${JSON.stringify(resolved)};window.dispatchEvent(new CustomEvent("harness:appearance-changed",{detail:{mode:${JSON.stringify(appearance)}}}))`,
+    ).catch(() => {})
+  }
+}
+nativeTheme.on("updated", () => {
+  if (appearance === "system") applyAppearance()
+})
+// The project the app opens next time; the list itself stays in the order projects were added.
+let lastProject: string | undefined
+let projectsLoad: Promise<void> | undefined
+let projectsWrite = Promise.resolve()
+
+// Only fixed application events are evaluated in the trusted renderer.
+const events = {
+  projects: "harness:projects-changed", config: "harness:config-changed", session: "harness:open-session",
+  newChat: "harness:new-chat", background: "harness:background-changed", notifications: "harness:notifications-changed",
+}
+
+function showWorkspace(window: BrowserWindow) {
+  if (window.isMinimized()) window.restore()
+  window.show()
+  window.focus()
+}
+
+function updateDockMenu() {
+  if (!app.dock) return
+  app.dock.setMenu(Menu.buildFromTemplate([...activeWorkspaces].map(([window, { cwd }]) => ({
+    label: cwd.startsWith(managed + sep) ? "临时工作区 · " + basename(cwd) : cwd,
+    click: () => showWorkspace(window),
+  }))))
+}
+
+function restoreWorkspace() {
+  const window = lastWindow && !lastWindow.isDestroyed() ? lastWindow : windows.keys().next().value
+  if (window && !quitting) showWorkspace(window)
+}
+
+function notifyWindows(event: keyof typeof events, targets = [...runtimeContexts.keys()]) {
+  const script = `window.dispatchEvent(new Event("${events[event]}"))`
+  for (const contents of targets) {
+    if (!contents.isDestroyed()) void contents.executeJavaScript(script).catch(() => {})
+  }
+}
+
+async function synchronizeModels(source: Connection) {
+  const updated = await Promise.all([...runtimeContexts.values()].map(async ({ contents, server }) => {
+    if (server === source) return contents
+    try {
+      const response = await fetch(server.url + "/api/providers/reload", {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+        headers: { Authorization: "Bearer " + server.token, Origin: origin, "X-Harness": "desktop" },
+      })
+      await response.body?.cancel()
+      if (response.ok) return contents
+    } catch { /* a closing project can disappear during synchronization */ }
+  }))
+  notifyWindows("config", updated.filter((contents): contents is WebContents => !!contents))
+}
+
+function projectsFile() {
+  return join(app.getPath("userData"), "projects.json")
+}
+
+function lastProjectFile() {
+  return join(app.getPath("userData"), "last-project")
+}
+
+async function loadRecentProjects() {
+  projectsLoad ??= (async () => {
+    try {
+      const text = await readFile(projectsFile(), "utf8")
+      const parsed: unknown = JSON.parse(text)
+      if (!Array.isArray(parsed)) return
+      const projects: string[] = []
+      for (const value of parsed) {
+        if (typeof value !== "string") continue
+        try {
+          const path = await realpath(value)
+          if ((await stat(path)).isDirectory() && !projects.includes(path)) projects.push(path)
+        } catch { /* projects can be moved or removed */ }
+        if (projects.length >= MAX_RECENT_PROJECTS) break
+      }
+      recentProjects = projects
+    } catch { /* first launch or unreadable local preference */ }
+    try {
+      const path = await realpath((await readFile(lastProjectFile(), "utf8")).trim())
+      if ((await stat(path)).isDirectory() && path !== managed && !path.startsWith(managed + sep)) lastProject = path
+    } catch { /* first launch or a project that moved */ }
+  })()
+  await projectsLoad
+}
+
+async function saveRecentProjects() {
+  await mkdir(dirname(projectsFile()), { recursive: true, mode: 0o700 })
+  const destination = projectsFile()
+  const temporary = destination + ".tmp"
+  await writeFile(temporary, JSON.stringify(recentProjects), { mode: 0o600 })
+  await rename(temporary, destination)
+  const last = lastProjectFile()
+  await writeFile(last + ".tmp", lastProject || "", { mode: 0o600 })
+  await rename(last + ".tmp", last)
+}
+
+async function rememberProject(path: string) {
+  await loadRecentProjects()
+  // A project stays where it was added: opening one does not reorder the sidebar.
+  if (!recentProjects.includes(path)) recentProjects = [path, ...recentProjects].slice(0, MAX_RECENT_PROJECTS)
+  lastProject = path
+  projectsWrite = projectsWrite.then(saveRecentProjects, saveRecentProjects).catch(() => {})
+  await projectsWrite
+  notifyWindows("projects")
+}
+
+// Only the added projects: the workspaces under `managed` are the app's own scratch
+// spaces, never listed as projects.
+async function listRecentProjects() {
+  await loadRecentProjects()
+  return recentProjects
+    .filter(path => path !== managed && !path.startsWith(managed + sep))
+    .map(path => ({ path, name: basename(path) || path }))
+}
+
+async function openProject(path: string, window: BrowserWindow, newWindow: boolean, conversation?: string, newChat = false): Promise<"here" | "elsewhere"> {
+  const canonical = await realpath(path)
+  if (!(await stat(canonical)).isDirectory()) throw new Error("项目路径必须是文件夹")
+  if (newWindow) {
+    await openWorkspace(canonical, undefined, conversation, false)
+    return "elsewhere"
+  }
+  await switchWorkspace(canonical, window, conversation, newChat)
+  return "here"
+}
+
+function openSession(contents: WebContents, conversation: string) {
+  pendingSessions.set(contents, conversation)
+  notifyWindows("session", [contents])
+}
+
+// True when a focused window is showing this session in front of the user.
+function viewingSession(sessionId: string, cwd: string) {
+  for (const [contents, runtime] of runtimeContexts) {
+    if (runtime.cwd !== cwd || runtime.window.isDestroyed()) continue
+    const window = runtime.window
+    if (isActivelyViewing({
+      focused: window.isFocused(), visible: window.isVisible(), minimized: window.isMinimized(),
+    }, activeSessions.get(contents), sessionId)) return true
+  }
+  return false
+}
+
+function handleDesktopNotification(raw: unknown, cwd: string, contents: WebContents) {
+  const payload = parseNotificationPayload(raw)
+  if (!payload) return
+  if (viewingSession(payload.session_id, cwd)) return
+  notifySession(payload, projectLabel(cwd, managed), () => {
+    void openNotificationTarget(payload.session_id, cwd, contents)
+      .catch(error => console.error("打开通知会话失败", error))
+  })
+}
+
+async function openNotificationTarget(sessionId: string, cwd: string, contents: WebContents) {
+  const runtime = runtimeContexts.get(contents)
+  const window = runtime && !runtime.window.isDestroyed() ? runtime.window : undefined
+  if (runtime && window) {
+    if (activeWorkspaces.get(window) !== runtime) {
+      await switchWorkspace(cwd, window, sessionId)
+      return
+    }
+    showWorkspace(window)
+    if (!contents.isDestroyed()) {
+      contents.focus()
+      openSession(contents, sessionId)
+    }
+    return
+  }
+  const target = lastWindow && !lastWindow.isDestroyed()
+    ? lastWindow
+    : [...windows.keys()].find(candidate => !candidate.isDestroyed())
+  if (target) await switchWorkspace(cwd, target, sessionId)
+  else await openWorkspace(cwd, undefined, sessionId)
+}
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: "app",
+  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+}])
+
+async function startServer(cwd: string, contents: WebContents): Promise<{ connection: Connection; stop: () => void }> {
+  const child = spawn(join(root, app.isPackaged ? "bin/harness" : "target/debug/harness"), ["--desktop"], {
+    cwd, stdio: ["ignore", "pipe", "inherit"],
+    env: { ...process.env, HARNESS_DESKTOP_PARENT_PID: String(process.pid) },
+  })
+  const lines = createInterface({ input: child.stdout })
+  return new Promise((accept, reject) => {
+    let stopping = false
+    let halt = () => {}
+    const timeout = setTimeout(() => {
+      halt()
+      reject(new Error("Rust 服务启动超时"))
+    }, 20000)
+    halt = () => {
+      if (stopping) return
+      stopping = true
+      clearTimeout(timeout)
+      contents.removeListener("destroyed", halt)
+      lines.close()
+      trackActivity(child, false)
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGINT")
+        // A backend that ignores SIGINT must not outlive the released workspace.
+        setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL") }, 3000).unref()
+      }
+    }
+    let ready = false
+    contents.once("destroyed", halt)
+    child.once("error", error => {
+      clearTimeout(timeout)
+      contents.removeListener("destroyed", halt)
+      lines.close()
+      reject(error)
+    })
+    child.once("exit", () => {
+      clearTimeout(timeout)
+      lines.close()
+      trackActivity(child, false)
+      if (!quitting) notifyWindows("background")
+      if (stopping || contents.isDestroyed()) return
+      if (!ready) {
+        return reject(new Error("Rust 服务启动失败，请检查终端日志"))
+      }
+      dialog.showErrorBox("Harness", "本地服务已退出，请重新打开工作区。")
+      contents.close({ waitForBeforeUnload: false })
+    })
+    lines.once("line", line => {
+      clearTimeout(timeout)
+      try {
+        const info: Connection = JSON.parse(line)
+        if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(info.url) || !/^[a-f0-9]{32}$/.test(info.token)
+          || !/^[a-f0-9]{64}$/.test(info.workspace_id)) throw new Error()
+        ready = true
+        // Subsequent lines report aggregate workspace activity, independently
+        // of renderer visibility and the conversation currently selected.
+        lines.on("line", message => {
+          if (quitting || contents.isDestroyed()) return
+          let update
+          try { update = JSON.parse(message) } catch { return }
+          if (update?.notification) {
+            handleDesktopNotification(update.notification, cwd, contents)
+            return
+          }
+          if (typeof update?.active !== "boolean") return
+          trackActivity(child, update.active)
+          notifyWindows("background")
+        })
+        accept({ connection: info, stop: halt })
+      } catch { halt(); reject(new Error("无法连接本地服务")) }
+    })
+  })
+}
+
+async function temporary(first = false) {
+  await mkdir(managed, { recursive: true, mode: 0o700 })
+  const dir = first ? join(managed, "default") : await mkdtemp(join(managed, "ws-"))
+  for (const name of ["inputs", "work", "outputs"]) {
+    await mkdir(join(dir, name), { recursive: true, mode: 0o700 })
+  }
+  return dir
+}
+
+function terminalURL(server: Connection) {
+  return server.url.replace("http:", "ws:") + "/api/workspaces/" + server.workspace_id + "/terminal"
+}
+
+// Only the bundled renderer can use this session. No Node bridge or token in the page.
+async function serve(request: Request, contents: WebContents) {
+  const context = runtimeContexts.get(contents)
+  if (!context) return new Response(null, { status: 503 })
+  const { server, cwd, browser, window } = context
+  const url = new URL(request.url)
+  if (url.host !== "harness") return new Response(null, { status: 403 })
+  const path = url.pathname
+  const get = request.method === "GET"
+  if (get && (path === "/" || /^\/assets\/[\w.-]+$/.test(path))) {
+    const file = join(web, path === "/" ? "index.html" : path)
+    if (path === "/" || file.endsWith(".html")) {
+      const resolved = resolvedAppearance()
+      // index.html carries the resolved palette so the first paint matches the
+      // stored mode; inline scripts are not allowed by its CSP.
+      const html = (await readFile(file, "utf8")).replace("<html ", `<html data-theme="${resolved}" data-appearance="${appearance}" data-sidebar-width="${sidebarWidth().width}" `)
+      return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } })
+    }
+    return net.fetch(pathToFileURL(file).href)
+  }
+  if (get && path === "/desktop/appearance") return Response.json({ mode: appearance })
+  if (get && path === "/desktop/background") return Response.json(backgroundSettings())
+  if (get && path === "/desktop/notifications") return Response.json(notificationSettings())
+  if (get && path === "/desktop/sidebar") return Response.json(sidebarWidth())
+  if (request.method === "POST" && path === "/desktop/sidebar") {
+    const body: unknown = await request.json()
+    const value = body && typeof body === "object" ? (body as { width?: unknown }).width : undefined
+    return Response.json(await saveSidebarWidth(value))
+  }
+  if (request.method === "POST" && path === "/desktop/background") {
+    await saveBackground(await request.json())
+    if (!backgroundSettings().background) {
+      for (const target of windows.keys()) {
+        if (!target.isVisible() && !target.isMinimized()) target.showInactive()
+      }
+    }
+    notifyWindows("background")
+    return Response.json(backgroundSettings())
+  }
+  if (request.method === "POST" && path === "/desktop/appearance") {
+    const body: unknown = await request.json()
+    const mode = body && typeof body === "object" ? (body as { mode?: unknown }).mode : undefined
+    if (!isAppearance(mode)) return Response.json({ error: "无效的外观设置" }, { status: 400 })
+    appearance = mode
+    nativeTheme.themeSource = mode
+    applyAppearance()
+    await saveAppearance(mode)
+    return Response.json({ mode: appearance })
+  }
+  if (get && path === "/desktop/projects") {
+    return Response.json(await listRecentProjects())
+  }
+  if (get && path === "/api/sessions/all") {
+    const response = await fetch(server.url + path, {
+      headers: { Authorization: "Bearer " + server.token, Origin: origin, "X-Harness": "desktop" },
+      signal: request.signal,
+    })
+    if (!response.ok) return response
+    const sessions = new Map<string, Record<string, unknown>>((await response.json()).map((entry: { id: string }) => [entry.id, entry]))
+    const projects = new Map([...runtimeContexts.values()].map(runtime => [runtime.cwd, runtime]))
+    for (const runtime of windows.get(window)?.values() || []) projects.set(runtime.cwd, runtime)
+    await Promise.all([...projects.values()].map(async ({ server, cwd }) => {
+      try {
+        const result = await fetch(server.url + "/api/tasks", {
+          headers: { Authorization: "Bearer " + server.token, Origin: origin, "X-Harness": "desktop" },
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(3000)]),
+        })
+        if (!result.ok) return
+        for (const task of await result.json()) {
+          const saved = sessions.get(task.session_id)
+          sessions.set(task.session_id, {
+            id: task.session_id, title: task.title, model: task.model, created: task.created, updated: task.created,
+            archived: false, task: null, ...saved, cwd, live_task: task,
+          })
+        }
+      } catch {}
+    }))
+    return Response.json([...sessions.values()])
+  }
+  if (get && path === "/desktop/branch") return Response.json(await branchState(cwd))
+  if (get && path === "/desktop/branches") return Response.json(await branches(cwd))
+  const headers = {
+    Authorization: "Bearer " + server.token, Origin: origin,
+    "X-Harness": "desktop", "Content-Type": request.headers.get("Content-Type") || "application/json",
+    "X-Harness-Thinking": request.headers.get("X-Harness-Thinking") === "1" ? "1" : "0",
+  }
+  const prefix = "/api/workspaces/" + server.workspace_id + "/"
+  if (request.method === "POST" && path === "/desktop/browser") {
+    const result = await browser.command(await request.json())
+    return Response.json(result)
+  }
+  if (request.method === "POST" && path.startsWith("/desktop/")) {
+    if (path === "/desktop/open" || path === "/desktop/reopen") {
+      const answer = await dialog.showOpenDialog(window, {
+        properties: ["openDirectory"], defaultPath: path.endsWith("/reopen") ? managed : cwd,
+      })
+      if (!answer.canceled) await openProject(answer.filePaths[0], window, url.searchParams.get("window") === "new")
+    } else if (path === "/desktop/open-project") {
+      const body: unknown = await request.json()
+      const selected = body && typeof body === "object" ? (body as { path?: unknown }).path : undefined
+      if (typeof selected !== "string" || !selected.trim()) throw new Error("需要有效的项目路径")
+      const conversation = body && typeof body === "object" ? (body as { session?: unknown }).session : undefined
+      if (conversation !== undefined && (typeof conversation !== "string" || !/^[\w.-]+$/.test(conversation))) throw new Error("需要有效的会话")
+      const newChat = body && typeof body === "object" ? (body as { newChat?: unknown }).newChat : undefined
+      if (newChat !== undefined && typeof newChat !== "boolean") throw new Error("需要有效的新聊天参数")
+      const opened = await openProject(selected, window, url.searchParams.get("window") === "new", typeof conversation === "string" ? conversation : undefined, newChat === true)
+      return Response.json({ opened })
+    } else if (path === "/desktop/pending-session") {
+      const conversation = pendingSessions.get(contents) ?? null
+      pendingSessions.delete(contents)
+      return Response.json({ session: conversation })
+    } else if (path === "/desktop/notifications/test") {
+      return Response.json({ accepted: await testNotification() })
+    } else if (path === "/desktop/notifications") {
+      const next = await saveNotifications(await request.json())
+      notifyWindows("notifications")
+      return Response.json(next)
+    } else if (path === "/desktop/active-session") {
+      const body: unknown = await request.json()
+      const session = body && typeof body === "object" ? (body as { session?: unknown }).session : undefined
+      if (session !== null && session !== undefined && (typeof session !== "string" || !session.trim())) throw new Error("需要有效的会话")
+      const value = typeof session === "string" ? session : null
+      activeSessions.set(contents, value)
+      return Response.json({ session: value })
+    } else if (path === "/desktop/new") {
+      await openProject(await temporary(), window, url.searchParams.get("window") === "new")
+    } else if (path === "/desktop/terminal") {
+      return Response.json({ url: terminalURL(server) })
+    } else if (path === "/desktop/memory-folder") {
+      // The server names the folders. The page only says which.
+      const result = await fetch(server.url + "/api/memory", { headers, redirect: "error" })
+      if (!result.ok) return result
+      const { folders } = await result.json()
+      const folder = url.searchParams.get("scope") === "user" ? folders.user : folders.project
+      await mkdir(folder, { recursive: true, mode: 0o700 })
+      const error = await shell.openPath(folder)
+      if (error) throw new Error(error)
+    } else if (path === "/desktop/branch") {
+      const body: unknown = await request.json()
+      const branch = body && typeof body === "object" ? (body as { branch?: unknown }).branch : undefined
+      return Response.json(await switchBranch(cwd, branch))
+    } else if (["/desktop/export", "/desktop/reveal", "/desktop/external"].includes(path)) {
+      const name = url.searchParams.get("path") || ""
+      const artifact = url.searchParams.get("artifact") || ""
+      if (path === "/desktop/reveal") {
+        const statRes = await fetch(server.url + prefix + "files/stat?" + new URLSearchParams({ path: name }), { headers, redirect: "error" })
+        if (!statRes.ok) {
+          if (artifact) return Response.json({ error: "工作区原件已移动或删除，可以使用「另存为」导出此版本" }, { status: 404 })
+          return statRes
+        }
+        const file = await resolveWorkspaceFile(cwd, name)
+        shell.showItemInFolder(file)
+      } else if (path === "/desktop/external") {
+        if (!EXTERNAL_OPEN_RE.test(name)) throw new Error("请在文件夹中手动打开此类型的文件")
+        if (artifact) {
+          const result = await fetch(server.url + prefix + "files/download" + url.search, { headers, redirect: "error" })
+          if (!result.ok) return result
+          const safeName = basename(name).replace(/[\/:*?"<>|\x00-\x1f]/g, "_") || "artifact"
+          const dir = await mkdtemp(join(tmpdir(), "harness-artifact-"))
+          const tempFile = join(dir, safeName)
+          await writeFile(tempFile, new Uint8Array(await result.arrayBuffer()), { mode: 0o600 })
+          const answer = await dialog.showMessageBox(window, {
+            type: "question", buttons: ["取消", "打开"], cancelId: 0, defaultId: 1,
+            message: "使用系统默认应用打开此成果快照？", detail: safeName,
+          })
+          if (answer.response === 1) {
+            const error = await shell.openPath(tempFile)
+            if (error) throw new Error(error)
+          }
+        } else {
+          const statRes = await fetch(server.url + prefix + "files/stat?" + new URLSearchParams({ path: name }), { headers, redirect: "error" })
+          if (!statRes.ok) return statRes
+          const entry = await statRes.json()
+          const file = await resolveWorkspaceFile(cwd, name)
+          if (entry.directory || !EXTERNAL_OPEN_RE.test(file))
+            throw new Error("请在文件夹中手动打开此类型的文件")
+          const answer = await dialog.showMessageBox(window, {
+            type: "question", buttons: ["取消", "打开"], cancelId: 0, defaultId: 1,
+            message: "使用系统默认应用打开原件？", detail: file,
+          })
+          if (answer.response === 1) {
+            const error = await shell.openPath(file)
+            if (error) throw new Error(error)
+          }
+        }
+      } else {
+        const answer = await dialog.showSaveDialog(window, { defaultPath: basename(name) })
+        if (answer.canceled || !answer.filePath) return Response.json({ canceled: true })
+        const result = await fetch(server.url + prefix + "files/download" + url.search, { headers, redirect: "error" })
+        if (!result.ok) return result
+        await writeFile(answer.filePath, new Uint8Array(await result.arrayBuffer()))
+      }
+    } else return new Response(null, { status: 403 })
+    return Response.json({})
+  }
+  const workspace = path.startsWith(prefix) ? path.slice(prefix.length) : ""
+  const allowed = get
+    ? /^\/api\/sessions\/[\w.-]+\/trajectory(?:\/export)?$/.test(path) ||
+      /^\/api\/(info|sessions|sessions\/all|sessions\/projects|sessions\/overview|memory|schedules|extensions|mcp-servers|mcp-servers\/[\w.-]+|plugins(?:\/(?:marketplaces|available|details))?|tools|tasks|tasks\/\d+|tasks\/\d+\/(?:events|subagents|subagents\/[\w.-]+|checkpoints|permissions))$/.test(path) ||
+      /^(files(\/(stat|content|office-edit|download|diff))?|events|artifacts|changes|project-changes)$/.test(workspace)
+    : request.method === "PUT" ? workspace === "files/content" || workspace === "files/office-edit" || /^\/api\/(extensions|memory|mcp-servers|schedules\/[\w-]+)$/.test(path)
+    : request.method === "DELETE" ? /^\/api\/(models|tasks\/\d+|mcp-servers\/[\w.-]+|sessions\/[\w.-]+|schedules\/[\w-]+)$/.test(path)
+    : request.method === "POST" && (
+      /^\/api\/(history|memory\/(?:delete|enabled)|chrome|providers|providers\/enabled|providers\/models|models|models\/default|models\/title|deepseek|extensions\/(?:reload|switch|skills)|mcp-servers|mcp-servers\/import|tools|tools\/[\w.-]+|schedules|plugins\/(?:install|uninstall|enable|disable|configure|update|marketplaces\/(?:add|remove))|tasks|tasks\/\d+\/(?:messages(?:\/\d+\/withdraw)?|model|effort|cancel|fork|mode|browser|subagent-model|permissions\/\d+|questions\/\d+|subagents\/[\w.-]+\/stop|checkpoints|rewind)|sessions\/[\w.-]+\/(?:resume|fork|archive|project|title|auto-title))$/.test(path)
+      || /^(files\/(upload|search|move)|artifacts)$/.test(workspace))
+  if (!allowed) {
+    return Response.json({ error: `无法访问 ${request.method} ${path}：桌面代理未授权此接口` }, { status: 403 })
+  }
+  const response = await fetch(server.url + path + url.search, {
+    method: request.method, headers, redirect: "error", signal: request.signal,
+    body: get ? undefined : await request.arrayBuffer(),
+  })
+  if (response.ok && ((request.method === "POST" && ["/api/providers", "/api/providers/enabled", "/api/models", "/api/models/default", "/api/models/title", "/api/deepseek"].includes(path)) ||
+      (request.method === "DELETE" && path === "/api/models"))) {
+    await synchronizeModels(server)
+  }
+  return response
+}
+
+async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversation?: string, newChat = false) {
+  const cwd = await realpath(path)
+  const managedWorkspace = cwd === managed || cwd.startsWith(managed + sep)
+  const window = reuseWindow || new BrowserWindow({
+    width: 1320, height: 840, minWidth: 760, minHeight: 540, show: false,
+    titleBarStyle: "hiddenInset", backgroundColor: appearanceTheme[resolvedAppearance()].background,
+    ...(process.platform === "darwin" && { trafficLightPosition: { x: 16, y: 15 } }),
+    webPreferences: { session: session.fromPartition("harness-ui-" + ++partition), sandbox: true, contextIsolation: true, nodeIntegration: false },
+  })
+  if (!reuseWindow) {
+    windows.set(window, new Map())
+    window.on("focus", () => { lastWindow = window })
+    window.on("resize", () => {
+      const [width, height] = window.getContentSize()
+      for (const runtime of windows.get(window)?.values() || []) runtime.view?.setBounds({ x: 0, y: 0, width, height })
+    })
+    window.on("close", event => {
+      if (quitting || !backgroundSettings().background) return
+      event.preventDefault()
+      lastWindow = window
+      // Retain the renderer, browser, PTY and workspace service together.
+      if (process.platform === "darwin") window.hide()
+      else window.minimize()
+    })
+    window.once("closed", () => {
+      if (lastWindow === window) lastWindow = undefined
+      const runtimes = windows.get(window)
+      windows.delete(window)
+      activeWorkspaces.delete(window)
+      updateDockMenu()
+      for (const runtime of runtimes?.values() || []) runtime.dispose()
+    })
+  }
+  const runtimes = windows.get(window)!
+  let runtime = runtimes.get(cwd)
+  const previous = activeWorkspaces.get(window)
+  const view = runtime?.view || (!runtime && reuseWindow ? new WebContentsView({ webPreferences: {
+    session: session.fromPartition("harness-ui-" + ++partition), sandbox: true, contextIsolation: true, nodeIntegration: false,
+  } }) : undefined)
+  const contents = runtime?.contents || view?.webContents || window.webContents
+  const ui = contents.session
+  try {
+    if (!runtime) {
+      if (view) {
+        const [width, height] = window.getContentSize()
+        view.setBounds({ x: 0, y: 0, width, height })
+        view.setVisible(false)
+        window.contentView.addChildView(view)
+      }
+      contents.setBackgroundThrottling(false)
+      const clipboard = new Set(["clipboard-read", "clipboard-sanitized-write"])
+      const trusted = (url: string) => url === origin || url.startsWith(origin + "/")
+      ui.setPermissionRequestHandler((_contents, permission, reply, details) => {
+        reply(clipboard.has(permission) && trusted(details.requestingUrl))
+      })
+      ui.setPermissionCheckHandler((_contents, permission, requestingOrigin) => {
+        return clipboard.has(permission) && trusted(requestingOrigin)
+      })
+      contents.setWindowOpenHandler(() => ({ action: "deny" }))
+      const preventUnload = (event: Electron.Event) => {
+        showWorkspace(window)
+        const answer = dialog.showMessageBoxSync(window, {
+          type: "warning", buttons: ["继续编辑", "放弃修改"], cancelId: 0, defaultId: 0,
+          message: "工作区有未保存的修改，确定放弃吗？",
+        })
+        if (answer === 1) event.preventDefault()
+        else quitting = false
+      }
+      const prevent = (event: Electron.Event) => event.preventDefault()
+      contents.on("will-prevent-unload", preventUnload)
+      contents.on("will-navigate", prevent)
+      contents.on("will-attach-webview", prevent)
+      const started = await startServer(cwd, contents)
+      const server = started.connection
+      const browser = new BrowserManager(window, server, contents)
+      browser.setActive(false)
+      let disposed = false
+      const dispose = () => {
+        if (disposed) return
+        disposed = true
+        started.stop()
+        browser.shutdown()
+        runtimeContexts.delete(contents)
+        const owner = windows.get(window)
+        if (owner && owner.get(cwd) === runtime) owner.delete(cwd)
+        if (activeWorkspaces.get(window) === runtime) activeWorkspaces.delete(window)
+        pendingSessions.delete(contents)
+        activeSessions.delete(contents)
+        ui.webRequest.onBeforeSendHeaders(null)
+        if (ui.protocol.isProtocolHandled("app")) ui.protocol.unhandle("app")
+        if (!contents.isDestroyed()) {
+          contents.removeListener("will-prevent-unload", preventUnload)
+          contents.removeListener("will-navigate", prevent)
+          contents.removeListener("will-attach-webview", prevent)
+        }
+        ui.setPermissionRequestHandler(null)
+        ui.setPermissionCheckHandler(null)
+        if (view && !window.isDestroyed()) window.contentView.removeChildView(view)
+        // The first workspace shares the window's own WebContents, which cannot
+        // close without closing the window; clear its page instead.
+        if (!view) {
+          if (!window.isDestroyed() && !contents.isDestroyed()) {
+            contents.setBackgroundThrottling(true)
+            contents.stop()
+            void contents.loadURL("about:blank").catch(() => {})
+          }
+        } else if (!contents.isDestroyed()) {
+          contents.close({ waitForBeforeUnload: false })
+        }
+        void ui.closeAllConnections().catch(() => {})
+        void ui.clearData().catch(() => {})
+      }
+      runtime = { server, cwd, browser, window, contents, view, dispose }
+      runtimeContexts.set(contents, runtime)
+      runtimes.set(cwd, runtime)
+      contents.once("destroyed", dispose)
+      ui.protocol.handle("app", req => serve(req, contents).catch(error =>
+        Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 })))
+      ui.webRequest.onBeforeSendHeaders({ urls: ["ws://127.0.0.1/*"] }, (details, reply) => {
+        if (details.url !== terminalURL(server) || details.webContentsId !== contents.id ||
+            details.requestHeaders.Origin !== origin) return reply({ cancel: true })
+        reply({ requestHeaders: { ...details.requestHeaders, Authorization: "Bearer " + server.token } })
+      })
+      if (conversation) pendingSessions.set(contents, conversation)
+      await contents.loadURL(origin + "/")
+    } else if (conversation) {
+      openSession(contents, conversation)
+    } else if (newChat) {
+      notifyWindows("newChat", [contents])
+    }
+    if (previous && previous !== runtime) {
+      previous.browser.setActive(false)
+      previous.view?.setVisible(false)
+    }
+    // Touch the active runtime last so eviction drops the least recently used one.
+    runtimes.delete(cwd)
+    runtimes.set(cwd, runtime)
+    for (const candidate of [...runtimes.values()]) {
+      if (runtimes.size <= MAX_RETAINED_WORKSPACES) break
+      if (candidate !== runtime) candidate.dispose()
+    }
+    activeWorkspaces.set(window, runtime)
+    if (view) {
+      window.contentView.addChildView(view)
+      view.setVisible(true)
+    }
+    runtime.browser.setActive(true)
+    contents.focus()
+    showWorkspace(window)
+    updateDockMenu()
+    if (!managedWorkspace) await rememberProject(cwd)
+  } catch (error) {
+    if (!reuseWindow) window.destroy()
+    else if (!runtimes.has(cwd) || runtime !== previous) {
+      if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false })
+    }
+    throw error
+  }
+}
+
+function switchWorkspace(path: string, window: BrowserWindow, conversation?: string, newChat = false) {
+  const previous = workspaceSwitches.get(window) || Promise.resolve()
+  const pending = previous.catch(() => {}).then(() => openWorkspace(path, window, conversation, newChat))
+  workspaceSwitches.set(window, pending)
+  void pending.finally(() => {
+    if (workspaceSwitches.get(window) === pending) workspaceSwitches.delete(window)
+  }).catch(() => {})
+  return pending
+}
+
+app.on("before-quit", () => { quitting = true })
+app.on("will-quit", releasePower)
+app.on("window-all-closed", () => app.quit())
+
+// The directory asked for, else the project last used or the newest one. Only a first launch
+// without any project starts in the scratch workspace under `managed`.
+async function startupWorkspace() {
+  await loadRecentProjects()
+  for (const path of [lastProject, ...recentProjects]) {
+    if (!path || path === managed || path.startsWith(managed + sep)) continue
+    try {
+      if ((await stat(path)).isDirectory()) return path
+    } catch { /* the project moved or was removed */ }
+  }
+  return temporary(true)
+}
+
+const workspace = process.env.HARNESS_WORKSPACE
+if (!app.requestSingleInstanceLock({ workspace })) {
+  app.quit()
+} else {
+  const startup = app.whenReady().then(async () => {
+    if (process.platform === "win32") app.setAppUserModelId("com.harness.desktop")
+    await Promise.all([loadAppearance(), loadBackground(), loadSidebarWidth(), loadNotifications()])
+    await openWorkspace(workspace || await startupWorkspace())
+  })
+  startup.catch(error => { dialog.showErrorBox("Harness", error.message); app.quit() })
+  app.on("activate", () => {
+    if (![...windows.keys()].some(window => window.isVisible())) restoreWorkspace()
+  })
+  app.on("second-instance", (_event, _args, _cwd, data) => {
+    void startup.then(async () => {
+      if (quitting) return
+      if (data && typeof data === "object" && "workspace" in data && typeof data.workspace === "string" && data.workspace) {
+        const window = lastWindow || windows.keys().next().value
+        if (window) await switchWorkspace(data.workspace, window)
+        else await openWorkspace(data.workspace)
+      } else restoreWorkspace()
+    }).catch(error => dialog.showErrorBox("Harness", error.message))
+  })
+}

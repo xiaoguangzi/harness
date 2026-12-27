@@ -15,7 +15,7 @@
 安装一次，之后即可在任意项目目录运行 `harness`：
 
 ```sh
-cargo install --path .                  # 装到 ~/.cargo/bin；或加 --root ~/.local 装到 ~/.local/bin
+cargo install --path crates/server                  # 装到 ~/.cargo/bin；或加 --root ~/.local 装到 ~/.local/bin
 ```
 
 ```sh
@@ -24,7 +24,6 @@ harness                                 # 交互式 REPL（/exit 退出）
 harness "list the files"                # 一次性模式
 harness -- -v is broken: fix it         # `--` 之后的全部内容都是提示（未知选项会报错）
 harness --continue                      # 继续当前目录最近的会话（见下文）
-harness --web                           # Web UI，地址 http://localhost:8787（见下文）
 harness --worktree=feature "..."        # 在仓库的 git worktree 中工作，分支 harness/feature（见下文）
 harness --sandbox                       # 在操作系统沙箱中运行模型的命令（见下文）
 harness --chrome                        # 让模型通过扩展使用你自己的 Chrome（见下文）
@@ -40,20 +39,19 @@ harness --advisor opus                  # 让模型在关键节点咨询更强�
 harness --help                          # 查看全部选项
 ```
 
-拉取更新后重新执行 `cargo install --path .`。开发时用 `cargo run --release -- <参数>` 效果相同。
+拉取更新后重新执行 `cargo install --path crates/server`。开发时用 `cargo run --release -- <参数>` 效果相同。
 
 | 环境变量 | 默认值 |
 |---|---|
 | `HARNESS_SETTINGS` | 读取这个[配置](#配置)文件，代替 `~/.harness/settings.json`（`--settings FILE` 优先） |
 | `HARNESS_MODEL` | 配置中的 `model`，否则 `anthropic/claude-opus-5` |
 | `HARNESS_SUBAGENT_MODEL` | 配置中的 `subagent_model`，否则与主模型相同 |
-| `HARNESS_MAX_TOKENS` | 配置中的 `max_tokens`，否则 `64000`（可被 provider 或单个模型覆盖） |
-| `HARNESS_EFFORT` | 配置中的 `effort`，否则 `high` |
+| `HARNESS_MAX_TOKENS` | 配置中的 `max_tokens`，否则默认 `64000`，DeepSeek 的 low 为 `8192`、medium 为 `16384`，窗口至少 256,000 Token 时 medium 为 `32768`。provider 和单个模型设置优先 |
+| `HARNESS_EFFORT` | 配置中的 `effort`，否则 DeepSeek 默认 `medium`，其他模型默认 `high` |
 | `HARNESS_ADVISOR_MODEL` | 配置中的 `advisor_model`，否则不使用顾问；`off` 表示关闭（`--advisor` 优先） |
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL` | 隐式的 `anthropic` provider |
 | `OPENAI_API_KEY`、`OPENAI_BASE_URL` | 隐式的 `openai` provider（Responses API） |
 | `HARNESS_SANDBOX` | `1` 或 `0`：开启或关闭[沙箱](#沙箱)（`--sandbox` / `--no-sandbox` 参数优先） |
-| `HARNESS_WEB_TOKEN` | Web UI token（未设置则启动时自动生成） |
 
 ## 脚本调用
 
@@ -83,6 +81,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 |---|---|
 | `model`、`subagent_model`、`effort`、`max_tokens`、`context_window`、`providers` | 模型和 [LLM 网关](#llm-网关) |
 | `advisor_model` | 主模型咨询的[顾问](#顾问advisor) |
+| `memory` | 设为 `false` 时，新会话不使用[记忆](#记忆)和历史对话 |
 | `git_status` | 设为 `false` 时，会话开头不带 [git 快照](#项目说明) |
 | `worktree` | 如何创建 worktree：`root`、`base_ref`、`copy`、`symlink_directories`、`setup`（见[子代理](#子代理subagents)） |
 | `code_mode` | 设为 `false` 时没有 `code` 工具：[Code mode](#code-mode) |
@@ -90,6 +89,8 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `deepseek` | `deepseek_search` 和 `deepseek_fetch` 用的 `api_key`：[网页](#网页) |
 | `mcpServers` | [MCP 服务器](#mcp-服务器) |
 | `sandbox` | [沙箱](#沙箱) |
+| `desktop` | 桌面能力开关与默认工具模式，见下文 |
+| `ssh` | 用户预配置的远程 Shell 目标，见下文 |
 | `permissions` | 哪些工具调用先询问或被拒绝：[权限](#权限) |
 | `shell` | [模型所执行命令的环境](#命令的环境) |
 | `hooks` | [Hooks](#hooks) |
@@ -114,58 +115,108 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 
 `root` 默认为 `~/.harness/worktrees`；相对路径相对于 harness 启动时所在的目录。`base_ref` 为 `head`（默认）或 `default`（`origin/HEAD`，取不到时用 `HEAD`）。`copy`（以及仓库的 `.worktreeinclude`）从主检出复制 gitignore 的文件，`symlink_directories` 从主检出链接目录，`setup` 命令以 `sh -c` 在新 worktree 的根目录运行，和 hook 一样不在沙箱内。setup 失败会让 worktree 创建失败。
 
-## Web UI
+## 桌面本地 API
 
-`harness --web`（或 `--web=ADDR`，默认 `127.0.0.1:8787`）启动浏览器 UI 而非 REPL：
+独立浏览器 UI 与 `--web` 模式已移除，请使用桌面端。桌面端启动 `harness --desktop`，它在临时回环端口提供下述 JSON/SSE API，并在 stdout 打印一行握手（`url`、`token`、`workspace_id`）。Electron 渲染进程只通过自己的 `app://harness` 源访问它；请求需要启动时的 token、必须携带该 `Origin`，改变状态的请求还需要 `X-Harness` 请求头。任务沿用与 CLI 一致的系统提示词、工具和权限规则。
 
-- **任务 (Tasks)**：把任务派发给主代理，或直接派发给某个子代理类型（`explore`、`general-purpose` 或自定义代理），也可指定模型，或让任务在独立的 git worktree 中运行（新任务表单中的 **worktree** 复选框；它的子代理继承同一个 worktree）。任务在后台运行，可以多个并发；每个任务都是独立的会话，流式展示文本、工具调用和结果。每个子代理有一张卡片，显示它的工具调用、状态、报告和停止按钮；任务空闲时，后台子代理的报告会自动开始新的一轮。可以用后续消息继续任务、切换模型、取消任务（运行中的 `bash` 命令和前台子代理会停止，后台子代理继续运行）或删除任务（其子代理也会停止）。`@路径` 提及、`/<skill> args`、`/init` 和 `/compact` 与 REPL 中一致。
-- 助手文本按 Markdown 流式渲染（代码块、列表、表格、链接）；工具调用的摘要行直接显示它的对象（`bash` 命令、文件路径、`grep` 模式）。切换模型和删除任务放在任务头部的 `⋯` 菜单里。输入框旁的上下文用量指示显示任务的上下文窗口使用情况（已用 / 窗口 token 数与百分比，悬停可看剩余 token）；任务摘要包含 `context`，每次模型响应和压缩后事件流会发出 `context` 事件。运行中或等待中的任务会在任务头部和列表中显示已经持续的时间；任务摘要和 `status` 事件包含 `started`（Unix 秒，空闲时为 0）。运行结束后，耗时仍会留在对话记录、任务头部和历史会话行中：任务摘要包含 `elapsed`（上一次完成运行的秒数），结束事件 `done`/`error`/`cancelled` 包含 `elapsed_seconds`，保存的会话文件头也保留 `elapsed`，恢复会话后仍能看到。
-- **工具 (Tools)**：列出所有已注册的工具（内置、技能、MCP、`agent`）及其描述和 schema；填入 JSON 输入即可直接调用。
-- **模型配置 (Models)**：当前生效的 provider 和模型，以及配置文件的表单或原始 JSON 编辑器。保存时会先结合环境变量校验，模型配置随即无需重启生效，空闲任务会切换过去（`mcpServers`、`sandbox`、`hooks` 和 `worktree` 的修改在下次启动时生效）。
-- **插件 (Plugins)**：像桌面端一样浏览和管理插件——已安装插件的启停、配置与卸载，市场的添加与移除，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置。改动写入配置文件，在服务器重启后生效。`/plugins` 这样的页面地址会直接打开这一页。
-- **Agents / Skills / MCP**：发现了哪些内容，以及哪些 MCP 服务器已连接。
-
-即使没有可用的 provider，服务器也会启动，因此可以在浏览器里配置第一个模型。该 API 能执行命令，所以做了防护：每个 API 请求都需要 token，绑定回环地址时也不例外（本机其他用户同样能访问回环端口），启动时会打印带有 token 的 URL（`http://HOST:PORT/#token=...`，浏览器会记住它，之后新开的标签页也能用）；绑定回环地址时，请求还必须使用回环主机名（防 DNS rebinding）；改变状态的请求需要 `X-Harness` 请求头（防跨站请求）。UI 保存的配置文件只有其所有者可读。
+即使没有可用的 provider，服务器也会启动，因此可以在应用里配置第一个模型。该 API 能执行命令，所以做了防护：每个 API 请求都需要握手行里的 token，请求必须来自 `app://harness` 源，改变状态的请求还需要 `X-Harness` 请求头。应用保存的配置文件只有其所有者可读。
 
 | 端点 | 说明 |
 |---|---|
-| `GET /api/info` | 生效的 provider、配置文件、agents、skills、MCP 状态 |
+| `GET /api/info` | 生效的 provider、已配置的 provider（包括已关闭的）、配置文件、agents、skills、MCP 状态 |
+| `POST /api/providers/enabled` `{provider, enabled}` | 启用或关闭一个已配置的 provider，保留其设置和模型；关闭最后一个时服务器仍保持可用 |
 | `POST /api/config` `{text}` | 校验、保存并应用配置文件 |
 | `GET /api/tools`、`POST /api/tools/{name}` `{input}` | 列出 / 调用工具 |
 | `GET/POST /api/tasks` `{prompt, agent?, model?, effort?, subagent_model?, title?, worktree?}` | 列出 / 创建任务（`worktree: true` 为任务创建一个 worktree） |
-| `POST /api/tasks/{id}/fork`、`POST /api/sessions/{id}/fork` | 把一个空闲任务或一个已保存会话复制成新的空闲任务（同时保存为新会话），返回新任务摘要 |
+| `POST /api/tasks/{id}/fork`、`POST /api/sessions/{id}/fork` | 把一个空闲任务或一个已保存会话复制成新的空闲任务（同时保存为新会话），返回新任务摘要；可选的 `{"turn": n}`（从 0 开始的用户消息序号）只保留到该消息的回复为止 |
 | `POST /api/tasks/{id}/messages` `{prompt}`、`/model` `{model}`、`/effort` `{effort}`、`/subagent-model` `{model}`、`/cancel`；`DELETE /api/tasks/{id}` | 驱动任务；`/effort` 与 `/subagent-model` 像 CLI 的 `/model` 一样设置本会话的思考强度和子代理模型（`null` 恢复配置默认）；删除任务时也会删除其已保存的对话 |
-| `GET /api/tasks/{id}/subagents`、`POST /api/tasks/{id}/subagents/{agent_id}/stop` | 列出 / 停止该任务的子代理 |
+| `GET /api/tasks/{id}/subagents`、`GET /api/tasks/{id}/subagents/{agent_id}`、`POST /api/tasks/{id}/subagents/{agent_id}/stop` | 列出 / 查看某个子代理及其对话记录 / 停止该任务的子代理；列表包含随会话保存的子代理 |
 | `POST /api/tasks/{id}/permissions/{question}` `{answer, message?}`、`/mode` `{mode}` | 回答 `permission` 事件（`allow`、`always`、`deny`），或设置该任务的[权限模式](#权限) |
 | `POST /api/tasks/{id}/questions/{question}` `{status, index?, text?}` | 回答 `user_question` 事件：`selected` 加从 0 开始的 index，`custom` 加 text，或 `cancelled`；结束后发出 `user_question_answered`，带 `status`（`selected`、`custom`、`cancelled`，调用已不在时为 `dropped`）和 `answer` |
 | `GET /api/tasks/{id}/events` | server-sent events：先回放该任务的日志，再实时推送（可通过 `Last-Event-ID` 恢复）；`reset` 事件表示之前的内容不再显示（回退之后）；`context` 事件带 `used_tokens`、`context_window_size` 和 `used_percentage` |
 | `GET /api/tasks/{id}/checkpoints`、`POST /api/tasks/{id}/rewind` `{message, code, conversation}` | 任务可以回到的提示，以及执行回退 |
 | `GET /api/sessions`、`POST /api/sessions/{id}/resume`、`DELETE /api/sessions/{id}` | 这个目录下保存的会话——与 CLI 的 `/resume` 列出的是同一批——在任务中继续其中一个，以及删除其中一个 |
+| `GET /api/sessions/projects`、`POST /api/sessions/{id}/project` `{project_id}` | 按 `project_id` 分组的会话（未归属的归入 `null`），以及把会话归到某个项目或用 `project_id: null` 清除归属；返回带 `project_id` 的更新后会话 |
+| `GET /api/sessions/overview` | 项目概览：按 `project_id` 分组列出会话，每个会话带 `status`、`waiting_on_user` 和 `last_text`（没有活动任务的已保存会话列为空闲），每组还有 `running` / `waiting_on_user` 计数 |
 | `GET /api/plugins`、`GET /api/plugins/details?id=…`、`GET /api/plugins/marketplaces`、`GET /api/plugins/available` | 已安装插件的详情（各自会加入什么或为何失败、它们的设置及是否已回答——敏感答案的值不会传出）、从市场取回的单个插件详情、已知市场、以及各市场提供的插件 |
 | `POST /api/plugins/install` `{id, options?, secrets?}`、`/uninstall` `{id, keep_data?}`、`/enable` 与 `/disable` `{id, enabled}`、`/configure` `{id, options?, secrets?}`、`/update`；`POST /api/plugins/marketplaces/add` `{source, auto_update?}`、`/remove` `{name}` | `harness plugin …` 做的事，供桌面端和浏览器控制台使用：`options` 与 `secrets` 代替 CLI 的提问回答插件的 `userConfig`，敏感答案写入 `~/.harness/plugins/secrets.json`；改动在下次启动或服务器重启后生效 |
 
 ## 桌面端
 
-`desktop/` 是用 Go 和 [MyGo](https://github.com/egoist/mygo) 写的原生桌面客户端，界面由 MyGo 自己绘制，不含 webview，也没有 JavaScript 前端。它可以同时打开多个项目，每个项目有自己的 `harness --web` 服务器（启动时带上 `--server` 的项目则连接到已运行的服务器）；切换项目会保留各自的任务、当前对话、草稿和模型选择，后台项目的任务继续运行。用 ⌘O 或侧栏的「+ 打开项目…」可一次添加多个文件夹。按回车发送后，即使项目仍显示「发送中」，也可以立即切换到其他项目发起并行对话。多个项目同时打开时，侧栏按项目列出最近五条对话，运行中和待处理的任务优先显示，每个项目行都有自己的「新对话」按钮。点「展开显示」查看更多，点任意对话直接进入所属项目；输入框里的项目选择器可以切换或打开项目，新对话的草稿会随之进入所选项目。右键项目可关闭，下次本地启动会恢复各项目的会话列表。桌面端流式显示任务的 Markdown 回复、可折叠的工具卡片、权限按钮和 `ask_user_question` 表单，把回复中存在的文件路径变成可点击的 Quick Look 预览入口，并在回复下方以 **交付文件** 列出交付的 Office、PDF 和 Markdown 文档，在输入框的模型与权限选择旁显示上下文窗口用量，在输入框状态行、任务头部和侧栏显示运行中任务已经持续的时间，并在对话记录和历史会话列表中保留完成后的耗时，还能在输入框中开始、继续和停止任务。应用保持单实例并带有原生菜单。
+### Electron 开发版
 
-输入框上方的状态行会显示等待首包、接收响应、模型思考、生成工具参数、生成回复和等待重试等阶段。已接收的字节数包含响应流中的保活消息，每次请求或重试会重新计数。连续 10 秒没有新数据时，状态行会显示已等待的时间。每轮的思考摘要、中间回复、工具记录和图片预览合并到一个入口。运行时可看到最新的思考片段，点击「已用时」可查看完整过程。结束后自动收起，点击最终回答上方的「用时」可按顺序回看。待处理的许可请求和问题始终可见。
-
-任务完成或出错时，应用会发送桌面通知；有操作待批准或问题待回答时，也会按任务归并提醒，所有已打开项目都适用。点击通知会切换到对应项目，打开该任务并定位到最新内容。macOS 需运行打包后的 `.app`，并在系统设置中允许 Harness 发送通知；系统通知不可用或被拒绝时，应用会改用界面提示并提醒窗口注意。**设置 → 通知** 可以开关桌面通知、查看系统权限状态、打开 macOS 通知设置并发送测试通知；偏好保存在本机（macOS 为 `~/Library/Application Support/Harness/preferences.json`），不写入 harness 的 `settings.json`，改动立即生效。
-
-窗口在浅色下使用暖纸色底、深色下使用中性墨色底，配单一的余烬色强调色；侧栏与主画布只有很轻的层次差别，Harness 标记是渐变的字母徽标，次要操作使用安静的文字按钮。
-
-终端和浏览器控制台能做的，桌面端都能做：输入框可以选择**模型**、**思考强度**和**子代理模型**（与 CLI 的 `/model` 一致），并可用 **worktree** 复选框让新会话在独立的 worktree 中运行；`/` 打开命令菜单——内置命令、技能、`/model <模型>` 和 `/effort <级别>`；`@` 按 git 索引补全项目文件——两者都与 CLI 的菜单对齐；**Ctrl+V** 把剪贴板中的图片粘贴进草稿，与 REPL 一致：图片以 `[Image #n]` 占位，随消息发送，只要占位符还在；输入框和发送后的用户消息都会显示可点击的缩略图，点开即可查看大图，回放历史会话时也会显示。**文件 → 设置…**（⌘,）打开两栏设置对话框——左侧分组导航，右侧每节的设置以卡片排列，底部固定保存栏显示配置文件路径——在应用内编辑配置文件：供应商与模型、MCP 服务（表单或粘贴 JSON 均可）、插件浏览器——已安装插件的启停、配置与卸载，市场管理，以及按市场浏览的"发现"列表：安装前预览插件会带来什么，并用表单回答它 `userConfig` 索要的设置——还有服务器报告的 skills、agents 和工具。
-
-在设置里获取供应商的模型列表时会打开一个可搜索的选择框：已经列出的模型保持勾选，只有勾选的模型会写回列表。
+在仓库根目录使用 Node.js 24、pnpm 10 和 Rust 运行。首次启动需要下载 Electron。
 
 ```sh
-cargo build --release          # 桌面端会在 target/ 下找到这个程序
-cd desktop
-go run .                       # 工作区：desktop/ 所在的仓库
-go tool mygo build -skip-dmg   # 生成 build/Harness.app
+pnpm install --frozen-lockfile
+pnpm desktop
 ```
 
-参数、连接已有服务器和打包方式见 [desktop/README.md](desktop/README.md)。
+`pnpm desktop` 启动后会交还终端，可以关闭启动它的 Bash 窗口。默认关闭桌面窗口后，工作区、草稿和正在执行的任务仍会保留。在 macOS 上点击程序坞图标恢复窗口，右键选择工作区，按 `⌘Q` 退出并停止任务。其他平台关窗时最小化到任务栏。再次运行 `pnpm desktop` 会复用已有实例。调试时可以在构建后用 `pnpm --filter @harness/desktop start:foreground` 查看终端日志。
+
+在 **设置 → 后台运行** 中可关闭关窗常驻，并选择熄屏时的行为。默认仅在至少一个项目有运行中或等待中的任务时阻止电脑自动睡眠。等待定时任务时可以选择「只要 Harness 在运行」，空闲时也会耗电。选择「跟随系统」可关闭防睡眠。屏幕仍可正常熄灭和锁定。合盖、手动睡眠、断网或退出应用仍可能中断任务。此设置只作用于桌面端。
+
+在 macOS 上，将 `HARNESS_TEST_CHROME` 设为 Chrome for Testing 应用包内的可执行文件路径，运行 `pnpm test:desktop` 即可包含真实扩展测试。测试使用临时浏览器配置和本地网页，由模拟模型服务发出工具调用，交替读取 Chrome 和 Electron 页面。
+
+桌面端启动时优先打开上次使用的工作区，其次是最新添加的工作区。首次启动且还没有工作区时，进入临时目录 `~/.harness/workspaces/default`，它不会作为额外工作区列出。也可用 `HARNESS_WORKSPACE="$PWD" pnpm desktop` 打开当前目录。新桌面端读取已有模型设置，添加服务会更新用户配置和默认模型；模型设置中每个已配置服务都有开关，关闭后停用该服务并收起其模型列表，不会删除配置。新会话保存在 `~/.harness/data.db`，CLI 和旧版 Web 的会话仍保存在 JSONL 中。详见[重构记录](docs/refactor.md)。
+
+在侧栏顶部切换本机工作区，或展开「其他工作区」直接打开其中的会话。切换时保留原工作区的草稿、后台任务和已打开的文件。用 `⌘N` 新建聊天、`⌘K` 搜索当前工作区会话、`⌘B` 切换侧栏。其他平台使用 Ctrl。在 Git 仓库的普通聊天输入框中，可通过工作区选项查看和切换分支。
+
+选择「新建项目」，填写目标和可选名称。进入项目后，主对话负责拆分工作、汇总进展。点击对话内的任务名或右侧「任务」查看具体会话。子任务提问可以在主对话回答，权限请求需要进入对应任务查看并审批。窄窗口通过标题栏的「任务」打开面板。「更改」按任务列出已加载会话的文件工具改动，打开历史会话后可查看其保存的改动。
+
+「最近聊天」只列出未归入项目的对话。打开普通会话，在标题菜单选择「移动到项目…」即可加入当前工作区的项目或移出。项目名称取自主对话标题。缺少协调者记录的旧分组仍可打开，保留其原有的会话角色。
+
+每轮的思考、工具调用和中间进度默认收在「执行过程」里。标题里的次数按实际执行的工具调用计算，脚本内的调用逐个计入，脚本本身不重复计数，运行中、失败和未完成的调用另外标出，子代理的次数也这样计算。随时可以展开查看调用详情，点击文件名在右侧预览。任务结束时自动收起，重新打开会话时也默认收起。最终回答、待审批操作和提问直接显示。向上滚动会暂停跟随，点击向下箭头回到最新消息。宽屏下打开会话时，右侧摘要显示当前任务跟踪的更改，点击项目行可查看差异。
+
+本轮有文件改动时，回复下方会列出文件、增删行数和新增标记。点击文件名可展开这一轮的差异，点击「查看变更」会在侧栏打开「变更」并定位到这一轮；侧栏还可在轮次选择器里切换其他轮次，或查看整个任务的修改和编辑器保存。多次修改同一文件只算本轮的净变化。卡片和轮次列表跟踪工作区内通过 `write`、`edit` 等文件工具完成的写入，不统计 Bash、外部编辑器或 MCP 的改动。旧会话只有修改前快照时只列文件。二进制文件和超过 2 MiB 的文件不显示文本差异。
+
+从「资料空间」打开工作区，预览报告、审查修改或发布带版本的本地成果。打开的文件可用预览顶部的 × 或文件标签上的 × 关闭，有未保存的修改时会先确认。拖入聊天的普通文件在发送时复制到工作区并引用，也可点击文件名提前上传并预览。`~/.harness/workspaces/` 下的临时空间关闭后保留。交互终端直接在本机执行手动输入的命令，Agent 的 Bash 调用默认需确认，开启完全访问后不再确认。
+
+工作区的「浏览器」支持打开 HTTP(S) 网站。新标签默认使用临时存储，创建前可选择「此项目保留」或「跨项目保留」来保留登录状态。网页直接下载的文件可在「下载管理」里确认保存。
+
+在 **Standard** 和 **Full** 模式下，直接描述网页任务即可。Agent 优先用内置浏览器测试本地应用、访问公开页面。需要已有登录状态或已分享的标签页时，可以通过[扩展](#chrome)使用本机 Chrome。两者可以在同一轮任务中配合使用，例如「对比我在 Chrome 里分享的线上页面和 localhost:3000」。
+
+在「设置 → 能力」勾选「允许自动使用本机 Chrome」，保存后重新打开工作区。桌面设置 `desktop.chrome` 未指定时沿用用户配置中的 `chrome`，默认关闭。关闭自动使用后，仍可单次指定 Chrome。
+
+- `/chrome 查看我分享的标签页` 或 `/browser 测试本地登录页` 可直接作为第一条消息发送。该轮只提供指定的浏览器工具，下一轮恢复自动选择。
+- 单独输入 `/browser` 打开内置浏览器，`/chrome` 查看扩展连接。连接多个 Chrome 实例时，在会话中输入 `/chrome select <实例 ID>` 选择，`/chrome reconnect` 重连。
+
+让 Agent 用内置浏览器打开网页时，当前对话会自动展开浏览器。勾选「跟随 Agent」还可以查看后台浏览过程。Agent 只能操作本轮创建的临时标签。本轮成功结束后，最后展示的前台标签会留给你继续浏览。点击「接管」暂停后续浏览器操作，点击「交还控制」后继续。交还前请检查页面内容，后续快照或截图可能发给模型。
+
+侧栏的「插件」统一管理技能、MCP 连接器和插件包。输入 `/plugins` 打开全部内容，`/skills` 和 `/mcp` 直接筛选。三类加载开关默认关闭。更改自动应用到当前工作区，正在运行的任务会等本轮结束再更新工具。其他已打开的工作区可点击「重新加载扩展」或使用 `/reload-plugins`。
+
+- **技能**支持添加独立的 `SKILL.md`、逐项停用和填入聊天框。加载目录包括 `~/.harness/skills`、`~/.claude/skills`、`~/.agents/skills`，另读用户的 `.harness/commands` 和 `.claude/commands`。桌面技能不能注册 hooks 或改变权限。
+- **MCP 连接器**可编辑或导入用户的 `mcpServers`，查看工具、重试失败连接或停用单个服务。加载已开启时，保存后自动连接。MCP 进程在沙箱外运行，请只添加可信命令。逐项停用记录保存在 `desktopDisabledSkills` 和 `desktopDisabledMcpServers`，仅影响桌面端。
+- **插件包**与 CLI 共用加载器和缓存。先选择市场，再预览和安装插件。插件技能与命令需要同时开启「技能」，插件子代理受「能力」中的子代理开关控制。桌面端不加载插件 hooks、MCP/LSP 服务器和 `bin/`，也不读取项目指令、项目技能、插件或代理。
+
+「能力」管理完全访问、子代理和默认工具模式，重新打开工作区后生效。完全访问下，Bash、SSH 和文件修改无需逐条确认，用户的 `permissions` 规则仍然生效。自定义代理从 `~/.harness/agents` 和 `~/.claude/agents` 读取。用户和插件提供的代理均移除自动记忆、后台启动、初始提示和工作树隔离。
+
+桌面端为每个 MCP 服务设置八秒启动总预算，覆盖初始化和工具发现。超时会保留失败状态并清理 stdio 子进程，窗口仍可打开。CLI 保持原有连接超时。
+
+新任务默认使用 **Standard**。**Minimal** 提供 Bash 与后台命令控制，**Standard** 增加文件工具、Code Mode、浏览器、成果、已启用的 Skills、[记忆](#记忆)和历史搜索，**Full** 再提供已启用的 MCP、内置子代理和配置的 SSH 目标。工具模式与权限审批独立，在服务配置重载、历史恢复和分叉后保持。CLI 当前可恢复旧版和 Full JSONL 会话，Minimal 与 Standard 会话需在桌面端继续。
+
+任务运行时可以追加指令。消息先列在输入框上方，模型读到后才进入对话；读到之前可以撤回修改。模型会先回应这条消息再继续工作。消息不会一直等下去：前台命令在消息到达 5 秒后仍未结束就转到后台继续，脚本会停在这条命令处；模型如果 10 秒后还只是在思考，这次请求会放弃，带上消息重新发起。已经发出的其他操作仍可能继续。点击输入框里的圆环可以查看上下文占用，并在空闲时手动压缩。侧栏摘要以紧凑图标和状态统计显示子代理进度，展开后可查看每个子代理的详情与停止按钮；子代理状态和对话记录随会话保存，重启后仍然显示。定时任务按工作区隔离，[记忆](#记忆)按仓库隔离。
+
+### 项目历史
+
+项目任务面板中的「搜索历史对话」可搜索当前工作区当前项目未归档会话的原文，支持中文短词。模型在项目中也可以用 `session_search` 和 `history_read` 搜索。移动或删除会话会改变搜索范围。
+
+定时任务支持一次或重复执行，仅在对应工作区后台运行期间触发，沿用正常审批，不唤醒电脑，也不自动启动应用。错过的重复时段合并为一次补跑，上次仍在运行时推迟下一次。领取时段后发生崩溃可能跳过该次。暂停或删除定时任务会阻止未来触发，已经启动的会话需单独停止。
+
+设置中的「能力」页显示本机执行与操作系统命令沙箱状态。用户可通过 `sandbox.enabled` 启用 macOS Seatbelt 或 Linux bubblewrap，交互终端与 MCP 进程有各自的执行边界。SSH 是 Full 模式中的独立远程 Shell 工具，文件工具、预览与检查点继续操作本机。在用户配置中添加目标后重新打开工作区。
+
+```json
+{
+  "desktop": { "skills": false, "mcp": false, "subagents": true, "plugins": false, "tool_mode": "standard", "full_access": false },
+  "ssh": {
+    "targets": {
+      "build": { "host": "build.example.com", "user": "alice", "directory": "/srv/project" }
+    }
+  }
+}
+```
+
+远端需安装 Bash，主机密钥信任及无交互密钥或 agent 认证需先建立。SSH 使用固定 OpenSSH 选项、严格主机密钥检查并关闭转发。本机命令沙箱同样约束 SSH 客户端。当前不提供远端沙箱、文件同步或脱离连接进程的恢复，取消会关闭连接，远端自行脱离连接的进程仍可能继续。
 
 ## LLM 网关
 
@@ -199,12 +250,13 @@ go tool mygo build -skip-dmg   # 生成 build/Harness.app
 |---|---|
 | `protocol` | `anthropic`（`POST {base_url}/v1/messages`）或 `openai-responses`（`POST {base_url}/v1/responses`）；`base_url` 中已有的 `/v1` 不会重复拼接 |
 | `api_key` | 以 `x-api-key`（Anthropic）或 `Authorization: Bearer`（OpenAI）发送；可用 `"auth": "bearer"` / `"x-api-key"` 覆盖 |
+| `enabled` | 默认 `true`；设为 `false` 后保留该 provider 及其模型配置，但不再用于 `/model`、模型选择器和新请求。桌面端模型设置中有对应开关，关闭后自动收起模型列表 |
 | `headers` | 额外的请求头。请求带有 `User-Agent: harness/<version>`，同时服务多个 agent 的网关（比如 magpie）据此把 harness 的用量单独统计；在这里设置 `User-Agent` 会替换它 |
 | `max_tokens` | 输出上限：顶层、按 provider 或按模型设置 |
 | `context_window` | 模型的上下文窗口（token 数）：顶层、按 provider 或按模型设置；会话在窗口占满前会被[压缩](#上下文压缩)。不设置时，常见模型用它们自己的窗口（Claude Opus 4.6 及以后、Sonnet 4.6 及以后、Haiku 5.5 和 Fable 为 1M；更早的 Claude 模型为 200k；GPT-5 为 400k；网关加了前缀如 `anthropic/claude-…` 也能识别），其他模型为 `200000`；网关允许的更小时请手动设置 |
-| `effort` | 顶层或按模型设置：`low`、`medium`、`high`（默认）、`xhigh` 或 `max`。以 Anthropic 的 `output_config.effort` 或 OpenAI 的 `reasoning.effort` 发送；`extra_body` 仍可覆盖它，例如对不支持 effort 的模型用 `{"output_config": null}` |
+| `effort` | 顶层或按模型设置：`low`、`medium`、`high`、`xhigh` 或 `max`。以 Anthropic 的 `output_config.effort` 或 OpenAI 的 `reasoning.effort` 发送；`extra_body` 仍可覆盖它，例如对不支持 effort 的模型用 `{"output_config": null}` |
 | `extra_body` | 合并进每个请求体，也可按模型设置；`null` 会移除默认键，例如对不支持自适应思考的模型用 `{"thinking": null}`，或对拒绝加密推理的网关用 `{"include": null}` |
-| `multimodal` | 按模型设置，默认 `true`：该模型是否接受图片和 PDF。设为 `false` 后，用户发送的图片/PDF 会被拦截并提示；工具返回的图片/PDF 在请求里替换为文字占位。桌面端供应商对话框和 Web 模型配置页都能按模型编辑 `max_tokens`、`context_window`、`effort`、`price`、`extra_body` 和 `multimodal` |
+| `multimodal` | 按模型设置，默认 `true`：该模型是否接受图片和 PDF。设为 `false` 后，用户发送的图片/PDF 会被拦截并提示；工具返回的图片/PDF 在请求里替换为文字占位。桌面端供应商对话框能按模型编辑 `max_tokens`、`context_window`、`effort`、`price`、`extra_body` 和 `multimodal` |
 | `fallbacks`、`eager_input_streaming` | 仅 Anthropic 的 API 特性；`api.anthropic.com` 默认开启，网关默认关闭 |
 | `advisor` | 仅 Anthropic：设置了顾问时请求带上 [advisor](#顾问advisor) 工具。`api.anthropic.com` 默认开启，网关默认关闭（网关可能不转发它） |
 | `tool_result_media` | 仅 Anthropic：工具返回的图片和 PDF（`read`、MCP 工具）放在 `tool_result` 里。`api.anthropic.com` 默认开启；网关默认关闭，此时它们放在同一条消息里、紧跟工具结果之后，因为很多网关会丢掉工具结果里的图片 |
@@ -229,7 +281,7 @@ harness provider add relay-b --protocol openai-responses --base-url https://rela
 harness provider model add relay-b/gpt-5 --context-window 400000 --effort high --default   # 另有 --max-tokens
 harness provider default relay-a/claude-opus-5
 harness provider sync relay-b --include 'gpt-*' --exclude '*-mini'   # 列出它的 /v1/models 给出的模型
-harness provider list              # 另有：remove <name>、model remove <provider>/<model>
+harness provider list              # 另有：remove <name>、enable <name>、disable <name>、model remove <provider>/<model>
 ```
 
 对已有的 provider 执行 `add` 只修改选项给出的部分（不带选项时重新逐项询问，直接回车保留原值）。密钥按输入原样保存，所以写 `${VAR}`（在 shell 中用单引号）可以不把它写进文件；`--api-key ''` 表示不设密钥。没有可用的默认模型时，`add` 把它的第一个模型设为默认模型。每次修改后，如果配置还不能使用（例如没有默认模型），会说明原因。
@@ -245,7 +297,7 @@ harness provider add magpie-openai --protocol openai-responses --base-url http:/
 harness provider sync magpie-openai --include 'codex/*'
 ```
 
-会话中途可用 `/model <provider>/<model>` 直接切换模型，或输入无参数的 `/model` 并回车打开模型面板：第一行显示主模型和子代理默认模型，Tab 切换列表设置的是哪一个，↑/↓ 选择模型（模型多到一屏放不下时可输入文字筛选；Enter 采用高亮的模型，仅筛选不会改变设置），←/→ 调整共同的会话 effort（`auto`、`low`、`medium`、`high`、`xhigh`、`max`）。列表下方显示 effort、协议以及配置的上下文/输出上限；Enter 一次应用所有预览修改，Esc 放弃修改，仅影响本次会话。子代理默认模型可设置为跟随主模型，也可独立选择；代理自身指定的模型仍优先，已有子代理保留原模型。重定向输入时仍打印 provider、模型列表和实际生效的设置。`/effort <level>` 修改本次会话剩余部分的推理强度（`/model` 切换后保留），`/effort auto` 恢复为配置值。历史始终以 Anthropic 形式保存，请求 OpenAI 时再转换（`function_call` / `function_call_output`、`input_image`、`input_file`）；请求是无状态的（`store: false`），推理项会以其加密内容重放。绑定模型的块（Anthropic thinking、OpenAI reasoning）只会发回产生它们的那个模型。子代理可以通过 `subagent_model` 或代理自身的 `model` 使用不同的网关。
+会话中途可用 `/model <provider>/<model>` 直接切换模型，或输入无参数的 `/model` 并回车打开模型面板：第一行显示主模型和子代理默认模型，Tab 切换列表设置的是哪一个，↑/↓ 选择模型（模型多到一屏放不下时可输入文字筛选；Enter 采用高亮的模型，仅筛选不会改变设置），←/→ 调整共同的会话 effort（`auto`、`low`、`medium`、`high`、`xhigh`、`max`）。列表下方显示 effort、协议以及配置的上下文/输出上限；Enter 一次应用所有预览修改，Esc 放弃修改，仅影响本次会话。子代理默认模型可设置为跟随主模型，也可独立选择；代理自身指定的模型仍优先，已有子代理保留原模型。重定向输入时仍打印 provider、模型列表和实际生效的设置。`/effort <level>` 修改本次会话剩余部分的推理强度（`/model` 切换后保留），`/effort auto` 恢复为配置值。历史始终以 Anthropic 形式保存，请求 OpenAI 时再转换（`function_call` / `function_call_output`、`input_image`、`input_file`）；请求是无状态的（`store: false`），推理项会以其加密内容重放。如果网关不提供加密内容，DeepSeek 模型之前的推理会以明文传回，否则它每次调用工具后都要从头规划。绑定模型的块（Anthropic thinking、OpenAI reasoning）只会发回产生它们的那个模型。子代理可以通过 `subagent_model` 或代理自身的 `model` 使用不同的网关。
 
 ## 顾问（Advisor）
 
@@ -263,7 +315,7 @@ harness --advisor opus                  # 仅本次运行
 - **何时调用**：只靠工具自带的描述，模型在编码任务中调用顾问偏少，所以按 Anthropic advisor 文档的建议，主模型是 Sonnet 时会告诉它何时咨询（摸清情况后、动手做实质工作之前，卡住或想换思路时，宣布任务完成之前）并认真对待建议；是 Haiku 时用文档为它准备的更严格的一段（第一次改动之前必须先咨询）；是 Opus 或 Fable 时什么都不加，因为文档发现 Opus 自己就会以合适的频率调用，并建议不要默认添加指引。这段话在顾问开始生效时放进下一条消息，而不是系统提示词（系统提示词为提示词缓存保持不变）；顾问不再生效时（`/advisor off`、换成它无法咨询的模型）也会告诉模型，`/clear` 或压缩之后会重新告知。子代理只依据工具自带的描述。
 - **搭配**：与 API 的检查一致，顾问必须不弱于被咨询的模型：Opus 5 / 5.5 接受 Fable 或 Opus 5 / 5.5 作顾问，Sonnet 5.5 接受 Fable、Opus 5 / 5.5 或 Sonnet 5.5，Fable 5.2 只接受 Fable 5.2，Haiku 4.5 可以被咨询但不能当顾问。不符合的搭配或 harness 不认识的模型不会带上顾问，`/advisor` 会说明原因。子代理继承顾问，并按自己的模型检查搭配。
 - **适用范围**：仅 Anthropic provider，`api.anthropic.com` 默认开启。能把请求原样转发给 Anthropic API 的网关需要在 provider 上设置 `"advisor": true`。如果 API 拒绝顾问（HTTP 400 且错误提到 advisor），请求会去掉顾问重发并给出警告；重发成功的话，本次运行中该模型之后的请求也不再带它。
-- **会话中的显示**：顾问阅读期间状态栏显示 `Advising (model)…`（响应在此期间暂停），之后显示 `● advisor(model)` 和 `⎿ Advisor reviewed the conversation`；咨询失败时显示 `Advisor unavailable (<error_code>)`，模型不带建议继续。较新的顾问模型返回加密的建议，只有主模型能读；明文建议（较早的顾问模型）显示在调用下方和 Ctrl+O 中。`stream-json` 会输出 `advisor`、`advisor_result` 和 `advisor_refused` 事件，Web UI 也会在任务中显示。
+- **会话中的显示**：顾问阅读期间状态栏显示 `Advising (model)…`（响应在此期间暂停），之后显示 `● advisor(model)` 和 `⎿ Advisor reviewed the conversation`；咨询失败时显示 `Advisor unavailable (<error_code>)`，模型不带建议继续。较新的顾问模型返回加密的建议，只有主模型能读；明文建议（较早的顾问模型）显示在调用下方和 Ctrl+O 中。`stream-json` 会输出 `advisor`、`advisor_result` 和 `advisor_refused` 事件，桌面端也会在任务中显示。
 - **费用**：每次咨询都会按顾问模型的价格读取整个会话。顾问的 token 单独统计（`usage.iterations`），`/usage` 将其列在顾问模型名下；上下文大小取主模型最后一次请求的值，所以咨询不会让压缩提前。顾问的内容块保留在历史中，只发回调用它的模型；换成其他模型时，明文建议转为文本，加密建议则不发送。Prompt hook 提问时不带顾问。
 
 ## 用 `@` 附加文件
@@ -280,7 +332,7 @@ harness --advisor opus                  # 仅本次运行
 | `@report.docx` / `@budget.xlsx` / `@deck.pptx` | 带行号的提取文本（标题、段落、表格、含公式与缓存值的单元格、幻灯片及图表和备注） |
 | `@"name with spaces.txt"` | 带引号的路径 |
 
-Office 文件（Word、Excel、PowerPoint，以及旧格式/OpenDocument 的 `.doc`/`.xls`/`.ppt`/`.odt`/`.ods`/`.odp`/`.rtf`；在安装了 LibreOffice 且沙箱关闭时先转换，开启沙箱时先用 `bash` 转换）同样由 `read` 的原生提取器读取，带行号并支持 `offset`/`limit` 分页；不会把它们标记为已读以便 `edit`/`write` 改写。生成新文件时，优先使用 `office_create` 快速原生生成：它从经过校验的语义模型创建可编辑的 `.docx`、`.xlsx` 或 `.pptx`。模型只给出内容，版式由渲染器决定：幻灯片版式（要点、卡片、指标、对比、表格、图表、时间线、议程、章节页、引言、结束页）并按页面自动适配字号；报告区块（刊头或封面、目录、标题、列表、表格、指标、卡片、对比、时间线、提示框、引言、代码、图表）；带标题、列类型、合计行和数据条的工作表；可编辑的原生图表；以及六套主题（默认的 `clay` 为暖色纸面、衬线标题和陶土色强调；另有 `ocean`、`indigo`、`forest`、`ember`、`slate`）。报告里“术语：说明”式的列表会排成卡片、对照行或步骤，成绩类表格会自动带上条形。字体取自生成文件那台机器的系统字体：macOS 为苹方，衬线标题用 Charter 配宋体-简；Windows 为微软雅黑，衬线标题用 Cambria 配宋体；其他系统为 Noto 字体。不要再手写 Office XML 或绕道生成 shell 脚本；工具会返回输出路径，桌面端会将它列为交付文件。表格里的字符串一律按数据写入，公式须显式写成 `{"formula": "B{row}*C{row}"}`。超过 20 MB 的 PDF，或在 `multimodal` 关闭的模型上读取的 PDF，会退回到用 `pdftotext` 提取文本，而不是发送文档块。提及可以出现在句中且无需空格（`看看@src/main.rs的代码`）；尾部标点会被忽略。只有真实存在的路径才会被附加，紧跟在电子邮件风格字符之后的 `@` 会被原样保留，因此 `me@example.com` 仍是普通文本。在 REPL 中，输入 `@` 会在提示符下方打开文件菜单：先列出当前目录，然后随输入搜索项目文件（git 仓库中是 `git ls-files` 的输出，仓库外则遍历目录），最佳匹配优先（路径前缀、文件名、子串，然后模糊匹配）。↑/↓ 选择，Tab 或 Enter 填入路径，目录会保持打开以列出其中条目。被 git 忽略的条目默认隐藏，除非你输入到该目录里（`@target/`）。附加的文本文件会计入已读，满足 `edit` 和 `write` 工具的要求（只附加部分内容时，即按行范围或超过行数上限，只满足 `edit`）。REPL 还会在 `~/.harness/history` 中保存行编辑历史。
+Office 文件（Word、Excel、PowerPoint，以及旧格式/OpenDocument 的 `.doc`/`.xls`/`.ppt`/`.odt`/`.ods`/`.odp`/`.rtf`；在安装了 LibreOffice 且沙箱关闭时先转换，开启沙箱时先用 `bash` 转换）同样由 `read` 的原生提取器读取，带行号并支持 `offset`/`limit` 分页；不会把它们标记为已读以便 `edit`/`write` 改写。创建、编辑与验收 `.docx`、`.pptx`、`.xlsx` 和 `.pdf` 交付物时，Harness 内置 `office` 工具（Standard 与 Full 工具模式均可用）、四套 Office 技能规范（`skills/office/{docx,pptx,xlsx,pdf}/SKILL.md`，可通过 `harness office install-skills` 安装为斜杠技能），以及标准 stdio MCP 服务（`harness office-mcp`）。新架构不再局限于硬编码固定模板，而是在 `~/.harness/office` 下托管隔离的 Python（`python-docx`/`python-pptx`/`openpyxl`/`reportlab`/`pypdf`/`matplotlib`）与 Node（`pptxgenjs`/`docx`/`exceljs`）创作运行时及中文/CJK 安全排版助手，并提供一键 `verify`/`render` 质量门禁：自动完成 OOXML 完整性检查、Excel 无头 LibreOffice 公式重算与零错误扫描、PPTX/DOCX/PDF 版式与中文字体审计，并直接返回带编号的视觉拼图供多模态模型快速复核。超过 20 MB 的 PDF，或在 `multimodal` 关闭的模型上读取的 PDF，会退回到用 `pdftotext` 提取文本，而不是发送文档块。提及可以出现在句中且无需空格（`看看@src/main.rs的代码`）；尾部标点会被忽略。只有真实存在的路径才会被附加，紧跟在电子邮件风格字符之后的 `@` 会被原样保留，因此 `me@example.com` 仍是普通文本。在 REPL 中，输入 `@` 会在提示符下方打开文件菜单：先列出当前目录，然后随输入搜索项目文件（git 仓库中是 `git ls-files` 的输出，仓库外则遍历目录），最佳匹配优先（路径前缀、文件名、子串，然后模糊匹配）。↑/↓ 选择，Tab 或 Enter 填入路径，目录会保持打开以列出其中条目。被 git 忽略的条目默认隐藏，除非你输入到该目录里（`@target/`）。附加的文本文件会计入已读，满足 `edit` 和 `write` 工具的要求（只附加部分内容时，即按行范围或超过行数上限，只满足 `edit`）。REPL 还会在 `~/.harness/history` 中保存行编辑历史。
 
 ### 粘贴图片
 
@@ -296,7 +348,7 @@ macOS 通过 `osascript` 读取剪贴板（应用放入的任意图片格式均�
 
 每个已完成的工具调用会与自己的结果相邻显示，同一批并发调用多次使用同名工具也能明确对应。正常对话默认只显示简短预览。按 Ctrl+O 或执行 `/output`，可连续浏览展开的整段会话：用户问题、思考、回复和所有保留的工具结果放在一起，命令下方直接显示输出。按 `i` 或 Tab 显示/隐藏完整 JSON 输入与 Call ID；↑/↓ 或 `j`/`k` 逐行滚动，PgUp/PgDn 或空格/`b` 翻页，Home/End 或 `g`/`G` 跳到开头/末尾，按 `/` 输入关键词并回车搜索，`n`/`N` 查找下一处/上一处。搜索输入中 Esc 取消搜索；其他时候 Esc、`q` 或 Ctrl+O 关闭视图。打开时定位到底部并跟随新输出，向上滚动后暂停跟随，按 `G` 恢复；操作提示固定在屏幕底部。模型运行期间同样可用，不会提交或丢弃输入草稿。`/resume` 恢复已保存的会话内容，`/clear` 清空视图。完整文本仍受工具自身的输出上限约束，例如 `bash` 最多返回 30,000 字节（见[大输出](#大输出)）；图片和文档附件在此文本视图中只显示说明。
 
-模型遇到重要选择或缺失的需求时，可以调用 `ask_user_question`，让你直接选择后继续当前任务。交互式 REPL 会用问题面板替换输入框：先是问题，然后是带编号的选项，说明显示在各自标签下方，最后一项（“Type something.”）用于自定义回答。↑/↓ 或 Tab 切换选项，Enter 提交，直接打字切到自定义回答；回答之后显示在会话中该调用的下方（`⎿ Answered: …`）；Esc 取消且不做选择，Ctrl+C 中断当前轮。长问题和说明用 PgUp/PgDn 滚动查看，原来未发送的草稿会保留。每次工具调用问一个问题，提供 2–6 个选项，或者只收自由文本；始终可以自定义回答。终端把同时到达的问题（包括子代理的问题）逐个显示。Web UI 在会话中把问题显示为一张卡片：带编号的选项及其说明，加一个用于自定义回答的“其他回答”输入框（按 1–N 选择，Enter 提交）；回答后卡片只保留问题和答案。刷新页面后仍可回答等待中的问题。此功能独立于工具审批，默认 `bypassPermissions` 和规划模式下均可用。一次性/JSON 运行或重定向输入时立即返回 `unavailable`，由模型在回复里说明问题；取消或无法交互都不代表同意。
+模型遇到重要选择或缺失的需求时，可以调用 `ask_user_question`，让你直接选择后继续当前任务。交互式 REPL 会用问题面板替换输入框：先是问题，然后是带编号的选项，说明显示在各自标签下方，最后一项（“Type something.”）用于自定义回答。↑/↓ 或 Tab 切换选项，Enter 提交，直接打字切到自定义回答；回答之后显示在会话中该调用的下方（`⎿ Answered: …`）；Esc 取消且不做选择，Ctrl+C 中断当前轮。长问题和说明用 PgUp/PgDn 滚动查看，原来未发送的草稿会保留。每次工具调用问一个问题，提供 2–6 个选项，或者只收自由文本；始终可以自定义回答。终端把同时到达的问题（包括子代理的问题）逐个显示。桌面端在会话中把问题显示为一张卡片：带编号的选项及其说明，加一个用于自定义回答的“其他回答”输入框（按 1–N 选择，Enter 提交）；回答后卡片只保留问题和答案。刷新页面后仍可回答等待中的问题。此功能独立于工具审批，默认 `bypassPermissions` 和规划模式下均可用。一次性/JSON 运行或重定向输入时立即返回 `unavailable`，由模型在回复里说明问题；取消或无法交互都不代表同意。
 
 交互面板显示在输入框的位置，外形也与输入框一致：一条带面板标题的横线（长列表或长文本还会在右侧标出当前滚动位置）、内容、一条横线，最后一行只列出此刻有用的按键。宽度足够时每项的说明显示在名称旁边，放不下时在列表下方完整显示选中项的说明；名称前的标记表示当前生效的选项（`✓`）或状态（`●` 开启/运行中，`✗` 失败，`○` 关闭）。↑/↓（或 PgUp/PgDn）选择，Enter 确认，→ 或 Tab 在该项还有更多内容时展开详情（↑/↓ 滚动，Esc 或 ← 返回），Esc 取消或返回。一屏放不下的列表可以滚动，并按输入的文字筛选；较短的列表不提供筛选。无参数的选择类命令会打开这样的面板：`/effort`、`/advisor`、`/permissions`、`/resume`、`/rewind`、`/stop`、`/provider` 和 `/plugins`。`/help` 显示命令，按 Tab 切换到快捷键；它和 `/skills` 可将选中的命令填入输入框，便于补充参数后执行。`/tools`、`/agents`、`/mcp` 和 `/tasks` 打开可浏览的列表，Enter 展开选中项的详情；`/usage`（用进度条显示上下文占用，并按模型列出 token）和 `/sandbox` 是只读页面。没有可显示的内容时 `/stop`、`/tasks` 和 `/skills` 只给出提示；`/rewind` 仅在代码有改动且可以恢复时提供恢复代码的选项。带参数的命令和重定向输入改为逐行打印；命令做了什么、或为什么没做，显示在命令行下方的 `⎿` 之后。`/clear`、`/compact`、`/init`、`/reload-plugins` 和 `/exit` 继续直接执行。
 
@@ -312,6 +364,7 @@ macOS 通过 `osascript` 读取剪贴板（应用放入的任意图片格式均�
 | `/resume [id]` | 继续当前目录下之前的会话（见[恢复会话](#恢复会话)） |
 | `/fork [id]` | 把当前会话或指定已保存会话复制成一个新会话；不切换当前会话，打印新会话的 id（见面板外的说明） |
 | `/rewind` | 回到之前某条提示之前，恢复代码、对话或两者（见[回退](#回退)） |
+| `/memory` | 查看[记住的内容](#记忆)和文件位置；`/memory tidy` 让模型提出整理方案，`/memory on`、`/memory off` 开关记忆 |
 | `/init [说明]` | 让模型编写项目的 `AGENTS.md`，已有时改进它（见[项目说明](#项目说明)） |
 | `/usage` | 按模型显示 REPL 启动以来用掉的 token（请求数、输入、缓存读取与写入、输出；包括子代理和上下文压缩，`/clear` 和 `/resume` 后不清零）、已知[价格](#llm-网关)的模型大约花了多少钱，以及当前会话大约占用了多少上下文窗口 |
 | `/tools` | 浏览工具；Enter 显示完整说明和输入参数 schema |
@@ -354,7 +407,7 @@ macOS 通过 `osascript` 读取剪贴板（应用放入的任意图片格式均�
 
 ## 命令的环境
 
-每条 `bash` 命令都在工作目录中新起一个 `bash -c` 进程运行，所以 `cd`、`export`、`source` 只对这一条命令有效。启动一条命令只需几毫秒（`/sandbox` 会显示沙箱额外增加的开销），与一次模型请求相比微不足道，因此不使用常驻 Shell：命令可以并发执行，超时只会杀掉这条命令及其启动的进程，一条命令的改动也不会影响后续命令，或其他子代理、Web 任务的命令。
+每条 `bash` 命令都在工作目录中新起一个 `bash -c` 进程运行，所以 `cd`、`export`、`source` 只对这一条命令有效。启动一条命令只需几毫秒（`/sandbox` 会显示沙箱额外增加的开销），与一次模型请求相比微不足道，因此不使用常驻 Shell：命令可以并发执行，超时只会杀掉这条命令及其启动的进程，一条命令的改动也不会影响后续命令，或其他子代理、桌面任务的命令。
 
 `bash -c` 不读取任何启动文件，所以 harness 启动时会在后台运行一次你的登录 Shell（`$SHELL -l -i -c 'env -0'`，在 home 目录中运行，不连接终端），并把它最终得到的环境变量交给每条命令：例如 nvm、pyenv、conda 或 Homebrew 在 `~/.profile`、`~/.bashrc` 或 `~/.zshrc` 中设置的 `PATH`，以及 `JAVA_HOME` 之类的变量；即使 harness 不是从这样的 Shell 启动的也一样。第一条命令会等待它完成，最多 5 秒；如果失败或超时，命令就使用 harness 自身的环境，并在第一条命令的结果中说明原因。设置 `"shell": {"snapshot": false}` 可以关闭这个功能。MCP 服务器、语言服务器和 hooks 仍使用 harness 自身的环境。
 
@@ -381,11 +434,11 @@ Host *
 
 ## 后台命令
 
-`bash` 加上 `run_in_background: true` 会启动一个持续运行的命令（如开发服务器、watcher 或耗时的构建），并立即返回它的 ID（`shell_1`）。`bash_output` 返回它自上次查看以来的输出（stdout 和 stderr 合在一起，最多返回最新的 30000 字节；最多保留 1 MB）以及它是否仍在运行；`kill_shell` 停止它及其启动的进程。自行退出的命令会通知模型，模型空闲时会因此开始新的一轮，与后台子代理的报告相同。后台命令与其他 `bash` 命令一样受沙箱和文件修改规则约束，每个会话最多同时运行 8 个。`/tasks` 浏览任务，`/stop shell_1` 停止一个，`/stop` 可选择停止一个或全部任务（会告知模型）；`/clear`、`/resume`、删除 Web 任务或退出程序都会杀掉它们。
+`bash` 加上 `run_in_background: true` 会启动一个持续运行的命令（如开发服务器、watcher 或耗时的构建），并立即返回它的 ID（`shell_1`）。`bash_output` 返回它自上次查看以来的输出（stdout 和 stderr 合在一起，最多返回最新的 30000 字节；最多保留 1 MB）以及它是否仍在运行；`kill_shell` 停止它及其启动的进程。自行退出的命令会通知模型，模型空闲时会因此开始新的一轮，与后台子代理的报告相同。后台命令与其他 `bash` 命令一样受沙箱和文件修改规则约束，每个会话最多同时运行 8 个。`/tasks` 浏览任务，`/stop shell_1` 停止一个，`/stop` 可选择停止一个或全部任务（会告知模型）；`/clear`、`/resume`、删除桌面任务或退出程序都会杀掉它们。
 
-有限的后台命令默认使用 `background_kind: "task"`。单次 CLI 模式会等待它们和后台子代理收尾后才退出；交互 CLI 和 Web 界面会区分“等待后台任务”和“完成”。开发服务器、watcher 使用 `background_kind: "service"`，并指定 `resource`（如 `service:web`）；常驻服务不阻止任务进入空闲，但需要单独检查是否就绪。
+有限的后台命令默认使用 `background_kind: "task"`。单次 CLI 模式会等待它们和后台子代理收尾后才退出；交互 CLI 和桌面端会区分“等待后台任务”和“完成”。开发服务器、watcher 使用 `background_kind: "service"`，并指定 `resource`（如 `service:web`）；常驻服务不阻止任务进入空闲，但需要单独检查是否就绪。
 
-下一步依赖结果时，调用 `wait_tasks`：`task_ids` 可以混合 shell ID 和子代理 ID；`mode` 为 `any`（任意一个完成）或 `all`（默认，全部完成）；`timeout_ms` 默认 60000，最大 300000。等待会挂起工具，不通过反复请求模型轮询；返回状态和已完成结果，并撤销尚未交给模型的同一条完成通知。等待超时、收到用户新消息或等待被打断，都不会杀掉后台任务；不再需要时明确停止。`bash_output` 仍用于即时读取增量输出。汇报成功前必须收集并检查必要的结果。
+下一步依赖结果时，调用 `wait_tasks`：`task_ids` 可以混合 shell ID 和子代理 ID，省略时等待所有运行中的任务；`mode` 为 `any`（任意一个完成）或 `all`（默认，全部完成）；`timeout_ms` 默认 300000，限制在 10000 到 600000 之间。等待会挂起工具，不通过反复请求模型轮询；返回各任务的状态和已结束命令的输出，子代理的报告紧随其后，在同一次请求中送达。每个结果只交给模型一次。等待超时、收到用户新消息或等待被打断，都不会杀掉后台任务；不再需要时明确停止。`bash_output` 仍用于即时读取增量输出。汇报成功前必须收集并检查必要的结果。
 
 工具结果完成后会及时显示，并按调用 ID 配对；交给模型时仍是一批完整、按调用顺序排列的结果。独立读取可以并发，未知写入工具和默认命令在工作区上串行。后台命令会持有资源锁直到退出或被停止；命令或文件修改等待后台命令持有的锁超过一分钟会被拒绝，并告诉模型是哪条命令占着（等它结束、停掉它，或把常驻服务改用 `service` 和自己的 `resource` 重新启动），而不是随那条命令一直挂着。只有能够与工作区安全并行的任务才应声明其他 `resource`，如 `host:aliyun`；相同资源的命令会串行。已知目标原文时，`edit` 可直接对当前文件做唯一匹配。前提是代理有无须询问的 Read 权限、没有工具调用前后钩子，也没有尚未展示的子目录指令。批量替换、纯空白匹配和整文件匹配仍需先读。文件自上次读取后有变动时会拒绝编辑，`write` 覆盖已有文件前仍须完整读取。这些锁协调 harness 内的工具，不控制外部程序或未声明的远程资源；不自动推断命令依赖；同时修改文件的子代理可以用 [worktree 隔离](#子代理subagents)分开：每个工作目录是一个独立的工作区，worktree 中的子代理与主代理、其他 worktree 并行运行命令和修改文件，只有修改主检出中的文件，或调用可能改动状态的 MCP 工具（服务器是整个进程共用的）时才需要等待。各 worktree 共用仓库的 `.git`，同时在多个 worktree 里运行 git 命令可能碰到锁文件。
 
@@ -397,7 +450,7 @@ Host *
 
 `web_fetch` 为模型读取公开网页（文档、issue、错误信息的解释），与 Claude Code 的 `WebFetch` 相当，不过它返回网页本身，而不是由小模型对网页作答。HTML 会转成 Markdown，开头是网页标题，去掉脚本、样式、图片、导航和页脚；其他文本（JSON、纯文本、XML）原样返回，其余内容（图片、PDF）会被拒绝。文本按响应头或网页自身声明的字符集（GBK、Shift_JIS 等）解码，未声明时按 UTF-8。`http` 网址会改用 `https` 获取。同一站点内的重定向会跟随，最多 5 次；跳到其他主机的不跟随，而是告诉模型它指向哪里，需要的话再去获取。超过 40,000 字节的网页与[大输出](#大输出)一样，只返回开头和结尾，全文放在文件里；超过 10 MB 的会被截断。请求 30 秒超时。
 
-- 它只访问公开地址：不访问 `localhost`、不带点的主机名、`.local` 主机名，回环、私有、链路本地和共享（100.64/10）地址，也不访问解析到这些地址的公网域名，每次请求和每次重定向之前都会检查。这让模型无法借它访问本机或局域网中的 web UI 或其他服务，但有两点限制：连接时会再解析一次域名，两次解析之间改变答案的域名能绕过；在自己解析域名的代理之后（TUN 代理的 fake-IP DNS 对所有域名都返回 198.18.x.x），这里看不到真实地址。
+- 它只访问公开地址：不访问 `localhost`、不带点的主机名、`.local` 主机名，回环、私有、链路本地和共享（100.64/10）地址，也不访问解析到这些地址的公网域名，每次请求和每次重定向之前都会检查。这让模型无法借它访问本机或局域网中的桌面本地 API 服务器或其他服务，但有两点限制：连接时会再解析一次域名，两次解析之间改变答案的域名能绕过；在自己解析域名的代理之后（TUN 代理的 fake-IP DNS 对所有域名都返回 198.18.x.x），这里看不到真实地址。
 - 它不修改文件，但网址可能把数据带出去，所以不算只读工具：`default` 模式下会询问，只读子代理拿不到它，plan 模式下也是询问（它属于调研），而不是拒绝。规则按域名写，与 Claude Code 一致：`WebFetch(domain:docs.rs)`、`WebFetch(domain:*.github.com)`；在本会话中允许时，建议的规则是该网页的域名。
 - 开启[沙箱](#沙箱)且 `network` 关闭时，它不会获取网页，与命令一样。
 
@@ -437,37 +490,50 @@ harness chrome uninstall
 - 超过 50,000 字节的页面与[大输出](#大输出)一样，只返回开头和结尾，全文放在文件里，模型可以用 `grep` 在其中找元素。
 - 调试器挂着时，页面弹出的对话框（`alert`、`confirm`、`prompt`、离开有未保存修改的页面）会被自动确认，下一个结果会说明；否则它留在标签页里等你处理，调用会超时并提示可能有对话框开着。
 - 尚未支持：读取其他站点的 iframe（同站 iframe 和开放的 shadow tree 可以读）、上传文件、网络请求记录（通过 `chrome_javascript` 执行 `performance.getEntriesByType("resource")` 可以拿到大部分）、录屏，以及 Windows。
-- `cargo test chrome::live -- --ignored` 会在当前连着的浏览器里，用这些工具操作一个它自带的页面。
 
 ## Code mode
 
-除非配置中写了 `"code_mode": false`，模型还有一个 `code` 工具：它写一段 JavaScript，把其他工具当作 async 函数调用，一连串或一大批调用只要一个来回，并且回到模型的只有脚本打印的内容和最后一个表达式的值，而不是每个工具的结果。与 Claude Code 的 REPL 一样，各次脚本共用一个上下文：一次存进变量的结果，下一次可以直接用，不必再读文件或再跑命令。
-
-开启且允许 Code Mode 时，模型默认通过 `code` 调用 `read`、`grep` 和 `glob`。可用 `await search('symbol', 'src')` 搜索（默认带两行上下文，显示前 40 行），用 `await view('src/main.rs', 30, 20)` 查看指定范围（起始行和行数默认分别为 1 和 60），也可直接调用脚本内的 `tools.*` 函数。脚本失败后，本轮恢复直接查询工具，不自动重试脚本。编辑、写入、构建和测试仍可按权限直接调用。设置 `"code_mode": false` 可切回纯直接调用。
+除非配置中写了 `"code_mode": false`，模型还有一个 `code` 工具：它写一段 JavaScript，把其他工具当作 async 函数调用，一连串或一大批调用只要一个来回，并且回到模型的只有脚本打印的内容和最后一个表达式的值，而不是每个工具的结果。
 
 ```js
-const [defined, calls] = await Promise.all([
-  tools.grep({pattern: "fn run_nested", path: "src"}),
-  tools.grep({pattern: "run_nested\\(", path: "src", output_mode: "content"}),
-]);
-print(defined);
-`${calls.split("\n").length} lines call it`
+const files = await tools.grep({pattern: "oldName", path: "src"});
+await Promise.all(files.map(path => tools.edit({path, old_string: "oldName", new_string: "newName", replace_all: true})));
+({files, check: $`cargo check`.nothrow()})
 ```
 
-- 脚本在 harness 内置的 QuickJS 解释器中运行，每个会话（以及每个子代理）一个持久的上下文，跑在单独的线程上，内存上限 256 MB。脚本顶层声明的变量和函数会留给下一次：顶层的 `let` 和 `const` 会变成 `var`，所以再次声明同名变量就是替换它。支持顶层 `await`。`/clear` 和 `/resume` 会换一个新的上下文；fork 出的子代理有自己的上下文。按旧写法写成 async 函数体、用 `return` 返回值的脚本仍然能运行，但它声明的东西不会保留。脚本按调用顺序逐个运行。
-- 没有 Node 或浏览器 API、文件系统、网络和定时器：脚本只能通过 `tools["name"](input)` 接触外部，入参与直接调用该工具相同，结果是直接调用时看到的文本（`bash` 是命令输出，`read` 带行号）。列表类结果例外，免得脚本自己解析：`glob` 给出路径数组；`grep` 给出路径数组、每个路径对应匹配数的对象（`count` 模式）或拼成一个字符串的匹配行（`content` 模式），没有匹配时为空，而不是 "No files found" 这样的提示。在脚本中调用时，`glob` 和 `grep` 没有默认的 `head_limit`：除非脚本自己限定数量，否则拿到全部匹配。如果 hook 改写或追加了输出，脚本拿到的是那段文本。调用失败则以 `Error` reject。`ALL_TOOLS` 列出每个可调用工具的 `{name, description, input_schema}`。`print` / `console.log` 向结果追加一行，脚本最后一个表达式的值放在最后（是 promise 则等它完成）。
-- 脚本发出的每个工具调用都和模型直接调用一样执行：规整入参、PreToolUse hook、[权限](#权限)（ask 规则照样询问）、工作区和文件锁、`/rewind` 检查点、PostToolUse hook。REPL 和 Web 界面会像显示直接调用那样逐个显示这些调用（改动的文件显示为 diff），排在 `code` 调用自己的结果之前；模型给出的 `description`（用几个词说明脚本做什么）作为 `code` 调用的标签。hook 要求停止回合时，脚本先停，随后回合也停止。`code` 调用本身不需要权限。同时发起的调用（`Promise.all`）并发执行。这些调用不进入会话历史，所以恢复的会话里只显示 `code` 调用。
-- 脚本不能调用 `agent`、`message_agent`、`stop_agent`、`fork_session`、`wait_tasks`、`skill`、`tool_search`、`ask_user_question` 和 `code`。子代理的 `code` 只能调用该子代理拥有的工具；只读子代理只在它是只读工具时才会拿到它。
-- 工具输出完整地交给脚本（最多 8 MB），不像给模型的[大输出](#大输出)那样截断，脚本可以从中挑出需要的部分；内容与直接调用时相同，因此 `read` 仍带行号并对长文件分页。脚本自己的结果超过 12,000 字节时缩短。嵌套读取发现的目录指令会随筛选后的结果一起返回。脚本中的调用返回的图片和 PDF（用 `read` 读图片或 PDF）会随结果一起交给模型，最多 8 张图片和 4 个 PDF，超出的数量会在结果中注明。
-- `timeout_ms`（默认 120000，最大 600000）限制整个脚本的运行时间，包括其中的工具调用，以及排在前面的脚本占用的等待时间；脚本结束时未 await 的调用会被取消，与中断回合时相同。
+**模型能看到哪些工具。** 命令（`bash`、`bash_output`、`kill_shell`）、文件改动（`edit`、`write`）以及向用户提问、加载技能的工具，既可以直接调用，也可以在脚本里调用。[子代理](#子代理subagents)的工具和 `wait_tasks` 只能直接调用。`read`、`grep`、`glob` 和其余工具只通过 `code` 提供；没有 `bash` 的代理例外，它也能直接使用前三个。脚本失败时工具列表不变：工具定义一变，整个会话的提示缓存就会失效。
+
+**脚本里有什么。**
+
+- `tools.name(input)` 的入参与直接调用相同。`code` 工具的描述会给出每个不能直接调用的工具的 TypeScript 签名和返回类型；`ALL_TOOLS` 列出所有工具的 `{name, signature, description, input_schema}`，用于 MCP 工具太多、描述里放不下的情况。
+- ``$`git log -n ${count} -- ${path}` `` 通过 `bash` 运行命令。每个值都会成为一个加好引号的参数（数组则为多个），因此无法改变命令本身。结果是 `{stdout, stderr, exitCode, ok}`，退出码非零时抛错，加上 `.nothrow()` 则不抛；还支持 `.text()`、`.lines()`、`.json()` 和 `.timeout(ms)`。被拒绝或超时的调用总会抛错。
+- `search(pattern, path, context, limit)`、`view(path, offset, limit)`、`views([...])` 和 `glob(pattern, path, limit)` 是查询的简写。`views` 返回数组，读不了的文件在对应位置给出错误。
+- `glob` 给出路径数组；`grep` 给出路径数组、匹配数对象（`count`）或匹配行文本（`content`）；`tools.bash` 给出输出，没有输出时为 `""`；MCP 工具有结构化内容时给出该内容。列表被截断时（默认 1,000 条路径、500 行），无论脚本打印什么，模型都会得到提示。如果 hook 改动了输出，脚本拿到的是 hook 给出的文本。
+- `print` / `console.log` 向结果追加内容，最后一个表达式的值放在最后，其中的 promise 会等它完成。多行文本按原样显示，不会变成转义后的 JSON。
+- `setTimeout`、`clearTimeout` 和 `sleep(ms)`。没有 Node 或浏览器 API、文件系统和网络。
+
+**如何运行。**
+
+- 脚本在 harness 内置的 QuickJS 解释器中运行，每个会话（以及每个子代理）一个持久的上下文，跑在单独的线程上，内存上限 256 MB。顶层的变量和函数会留给下一次脚本：`let` 和 `const` 会变成 `var`，所以可以再次声明同名变量。使用 `return` 或重复声明 `class` 的脚本在自己的作用域里运行，不会留下任何东西。`/clear` 和 `/resume` 会换一个新的上下文。脚本按调用顺序逐个运行。
+- 脚本发出的每个调用都和模型直接调用一样执行：规整入参、PreToolUse hook、[权限](#权限)（ask 规则照样询问）、工作区和文件锁、`/rewind` 检查点、PostToolUse hook。REPL 和桌面端会像显示直接调用那样逐个显示它们；模型给出的 `description` 作为 `code` 调用的标签，`code` 调用本身不需要权限。hook 要求停止回合时，脚本先停，随后回合也停止。这些调用不进入会话历史，所以恢复的会话里只显示 `code` 调用。
+- 子代理的 `code` 只能调用该子代理拥有的工具；只读子代理只在它是只读工具时才会拿到它。
+- 脚本失败时会说明哪些改动已经成功，避免重复执行。语法错误会显示出错的那一行。
+- 工具输出完整地交给脚本（最多 8 MB），不像给模型的[大输出](#大输出)那样截断。脚本自己的结果超过 36,000 字节时缩短。嵌套读取发现的目录指令会随筛选后的结果一起返回。调用返回的图片和 PDF 会随结果一起交给模型，最多 8 张图片和 4 个 PDF，超出的数量会在结果中注明。
+- `timeout_ms`（默认 120000，最大 600000）限制脚本自身的执行时间和定时器，不计算等待工具调用的时间。脚本结束时，它发起但尚未完成的调用不会被取消，结果随脚本输出一起返回。
 
 ## 上下文压缩
 
-`read`、`grep`、`glob`、`code` 和 `bash` 成功返回至少 2 KiB 的纯文本时，如果前 32 条消息已有相同内容（包括整段包含在旧结果中的带行号片段），只给模型发送引用。工具仍实际执行。达到自动压缩阈值的 75% 时，如果能释放至少阈值的八分之一，harness 会在本地缩短旧输出。最近六条消息、错误、媒体、目录指令和 hook 反馈都会保留，保存的会话仍可回放完整结果。此操作可能让部分提示缓存失效，腾出足够空间时可以省去请求模型总结的开销。
+压缩分成生成摘要和继续对话两次请求。生成摘要时，harness 沿用上次成功请求的系统提示、工具定义、顺序和推理强度，保留会话标识和待总结的历史，只在末尾追加一条总结指令。之后保存新记忆、重新加载工具或设置、浏览器专用回合结束、桌面端释放已完成任务的消息，都不影响这份前缀。手动 `/compact [重点]`、自动压缩和 `/btw` 共用这套逻辑。切换模型后会重新计算。模型没有写出可用的摘要（例如调用了工具或超出输出上限）时，会在同一前缀上重试一次。上次压缩后没有新内容时，`/compact` 不发送请求。重启后的会话没有内存中的请求快照，会按当前工具和权限构建请求。缓存命中还取决于网关路由和缓存有效期。
 
-当一次请求之后，模型 `context_window` 剩下的空间不够放一次完整回复（`max_tokens`）再加窗口 5% 的余量时，模型先总结会话，再用摘要替换历史，做法与 Codex 相同。窗口 256k、`max_tokens` 为默认的 64k 时，阈值约为 179k token；窗口 1M 时约为 886k。摘要通过一次普通请求获得（system 提示词和工具不变，缓存前缀仍然命中），请求末尾是一段总结提示：进展和决定、用户的约束、涉及的文件、遇到的错误及修复、剩余工作和下一步。新的历史只有一条消息：用户自己发过的消息（包括回合进行中发送的，不含 hook 反馈、报告和附件；从最新往前，原文保留约 2 万 token），然后是摘要，以及最近读过的 5 个文件的当前内容（每个约 5k token 以内，总共不超过窗口的 10%）。assistant 回复、工具结果和附件都会丢弃，只有重新附上的文件仍算作已读过：`edit` 可以改，完整附上时才满足 `write`。
+当输入预计达到 `context_window` 减去 `max_tokens` 和窗口 5% 余量时，harness 自动压缩。阈值至少为窗口的一半。默认预留 64k 输出时，256k 和 1M 窗口的阈值分别约为 179k 和 886k。工具仍实际运行。`read`、`grep`、`glob`、`code` 和 `bash` 新返回的成功纯文本至少有 2 KiB、且与前 32 条消息中的结果或带行号片段相同时，可以引用之前的结果。接近阈值时不会提前改写旧输出。
 
-压缩发生在一轮开始前（新消息原样保留在摘要之后），也发生在同一轮的工具调用之间，所以长任务会自己继续下去；REPL 会显示 `✻ Compacted the conversation: context 172.4k → about 9.8k`。`/compact [重点]` 可以手动压缩。如果总结请求本身也超长，会去掉最早的几轮对话再试；如果压缩后上下文仍然太满，或同一轮里第三次又被填满，这一轮会报错停止，而不是无限循环。压缩可以像普通一轮一样打断，打断后历史保持原样。保存的会话同时保留压缩前的回放记录，恢复时会在压缩处显示 `✻ Conversation compacted`。新的历史还会写明摘要取代了每个工具各多少次调用（`bash ×12, read ×30`），展开的对话记录（Ctrl+O）也会在每次压缩处标出这些数字。
+DeepSeek 在至少 12 条消息后还会考虑提前压缩。上一轮主请求实际输入达到 16 万 Token 才会触发，缓存命中率至少 80% 时推迟到 24 万。提前压缩失败或被 hook 阻止后，本回合不再提前尝试。手动压缩、窗口上限和超窗恢复优先。
+
+如果网关先报告上下文超长，harness 会尝试自动压缩已有历史并重发一次。只有摘要请求也被明确拒绝为超长时，才在重试副本上从末尾开始缩短大段成功输出，尽量保留已缓存的前缀，必要时按完整对话或工具调用和结果对移除最早的内容，最多重试四次。生成摘要失败或被中断时，原历史保持不变。达到阈值时首次摘要失败，本回合会带着完整历史继续，再次失败才报错。长回合可以多次压缩，只有连续三次压缩后不到 8 条消息又填满时才停止。系统提示、工具和新消息本身已放不下时，不生成摘要，直接报错。
+
+新的模型上下文包含摘要、工具次数、加载过的技能名、待办清单，以及用户原话（最多约 2 万 Token）、最近读过的文件（每个最多 20,000 字节，总量约为窗口的 10%，DeepSeek 最多约 1.6 万 Token）和最后六条消息中可见回复与纯文本工具结果的摘录（最多约 3,000 Token）。后三项共用一份预算，不超过剩余空间的一半，通常也不超过原历史的一半，短会话压缩后不会因附带文件而变大。过长的单条消息保留首尾。摘录只作引用，隐藏推理和附件不在其中。回合中途压缩时，还会保留当前提问的图片（最多 4 张），重新告知计划模式，并让模型接着做。没有重新附上的文件也保留读取记录，子目录的 `AGENTS.md` 会随下次读取再次提供。尚未回答的新问题原样放在摘要之后。恢复会话时可以回看完整历史，模型只接收最后一次压缩以来的内容。
+
+压缩完成后，桌面端和终端会显示压缩前后大小、摘要耗时及服务返回的用量。命中率按缓存读取量除以包含缓存的输入总量计算。轨迹会区分「生成压缩摘要」和「压缩后首轮」。替换历史后的第一条短请求可能需要为变化的内容重建缓存。`stream-json` 的 `usage` 和最终总量包含摘要请求，`compact` 事件中的 `usage` 是这次压缩的明细，不能重复相加。
 
 ## 恢复会话
 
@@ -480,9 +546,9 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 | `harness -r <id>` / `--resume=<id>` | 继续指定会话；id 的唯一前缀即可 |
 | `/resume`、`/resume <id>` | 在 REPL 内做同样的事 |
 
-它们可以与一次性模式组合：`harness -c "now run the tests"` 或 `harness -r <id> "..."`（一次性模式下 `--resume` 需要给出 id）。恢复的会话沿用原来的 id；若上次使用的模型仍在配置中，则切换回该模型；在 REPL 中会重新显示最后几轮。推理块会被保留，因此仍会发回给产生它的模型。恢复时会清空已读记录，精确的局部编辑仍可直接匹配。Web UI 的任务也以同样方式保存：新建任务时，web UI 会列出这个目录下保存的会话，可以在新任务中（主代理上）继续其中一个，并显示它之前的内容；已经在某个任务中打开的会话会直接打开那个任务。
+它们可以与一次性模式组合：`harness -c "now run the tests"` 或 `harness -r <id> "..."`（一次性模式下 `--resume` 需要给出 id）。恢复的会话沿用原来的 id；若上次使用的模型仍在配置中，则切换回该模型；在 REPL 中会重新显示最后几轮。推理块会被保留，因此仍会发回给产生它的模型。恢复时会清空已读记录，精确的局部编辑仍可直接匹配。桌面任务也以同样方式保存：新建任务时，桌面端会列出这个目录下保存的会话，可以在新任务中（主代理上）继续其中一个，并显示它之前的内容；已经在某个任务中打开的会话会直接打开那个任务。
 
-复制会话的方式：CLI 里输入 `/fork [id]`（不带 id 复制当前会话，带 id 复制已保存会话）会创建一个新会话并打印它的 id，当前会话不变；桌面端在任务或历史会话的右键菜单、对话操作菜单里有 **Fork**，也可以输入 `/fork`；Web UI 在任务的 `⋯` 菜单里有 **Fork 新会话**，历史会话列表里每项旁边有 **Fork** 按钮。后两者会直接打开一个新的空闲任务。主代理还可以用 `fork_session` 工具复制会话：不传 `session_id` 时复制当前会话，只包含这一轮开始之前已完成的对话；传入已保存会话的 id 或唯一前缀则复制那个会话（沿用它的工作目录；Web UI/桌面端的按钮则在当前工作目录复制）。新会话有自己的 id、标题后加 `(fork)`，沿用原消息和模型，不开始新一轮，也不改动原会话，可以照常用 `/resume <id>` 继续，也会出现在 Web UI 和桌面端的历史会话列表里。它不复制文件的回退检查点；正在运行的任务要先等它空闲才能通过按钮 Fork。
+复制会话的方式：CLI 里输入 `/fork [id]`（不带 id 复制当前会话，带 id 复制已保存会话）会创建一个新会话并打印它的 id，当前会话不变；桌面端的每个已保存会话行和会话菜单里有 **分叉会话**（整段复制），每轮结束后的最终回复下有 **从此回复后分叉**（保留到这条回复为止，包含该回复），输入框也可以输入 `/fork` 复制整段会话；这些操作会直接打开一个新的空闲任务。主代理还可以用 `fork_session` 工具复制会话：不传 `session_id` 时复制当前会话，只包含这一轮开始之前已完成的对话；传入已保存会话的 id 或唯一前缀则复制那个会话（沿用它的工作目录；桌面端的按钮则在当前工作目录复制）。新会话有自己的 id、标题后加 `(fork)`，沿用原消息和模型，不开始新一轮，也不改动原会话，可以照常用 `/resume <id>` 继续，也会出现在桌面端的历史会话列表里。它不复制文件的回退检查点；正在运行的任务要先等它空闲才能通过按钮 Fork。
 
 ## 回退
 
@@ -498,7 +564,7 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 - 一轮运行期间从输入框发送的消息属于这一轮的提示；为后台子代理的报告运行的一轮不产生检查点。
 - 上下文压缩会连同之前的对话一起移除更早的检查点：只能回退到压缩之后的提示。
 - 回退对话会清空已读记录，批量修改和整文件覆盖需要重新读取。
-- 检查点随会话一起保存，保留的文件版本在 `~/.harness/file-history/<id>/`（仅所有者可读），因此 `--continue` 或 `/resume` 之后仍然可用。回退到第一条提示的会话不再保存。在 web UI 中，任务 `⋯` 菜单里的 `回退…` 会列出它的提示，可以回到其中一个之前，恢复代码、会话或两者；该提示会回到消息输入框中。
+- 检查点随会话一起保存，保留的文件版本在 `~/.harness/file-history/<id>/`（仅所有者可读），因此 `--continue` 或 `/resume` 之后仍然可用。回退到第一条提示的会话不再保存。在桌面端，任务 `⋯` 菜单里的 `回退…` 会列出它的提示，可以回到其中一个之前，恢复代码、会话或两者；该提示会回到消息输入框中。
 
 ## 权限
 
@@ -530,8 +596,8 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 | `plan` | 只运行只读的调用（包括只读的命令），其余都拒绝，并告诉模型先调研、再给出计划；离开 plan 模式时会告诉它可以动手了 |
 
 - 启动或等待其他工作的工具（`agent`、`message_agent`、`stop_agent`、`wait_tasks`、`bash_output`、`kill_shell`）从不询问；它们启动的子代理的调用会询问，因为子代理共享所在会话的权限和模式。后台子代理的询问和主代理的一样显示。
-- 在 REPL 中，询问会占据输入框的位置：显示 `Allow bash(make)?` 和需要询问的原因（编辑还会显示改动的行；标题只显示了命令或 `code` 脚本的一部分时会显示全文，其他工具（如 MCP 工具）的输入除非标题已完整显示，否则逐字段列出，最多 12 行，其余可在询问时按 Ctrl+O 查看），按 1 允许，按 2 允许并在本会话中放行同类调用（如 `Bash(make:*)`、`Edit`；复合命令会为每段尚未放行的命令各加一条规则，最多五条；规则无法覆盖整条命令时不提供这一项），按最后一项或 Esc 拒绝并让模型换个做法。在 web UI 中，询问显示在任务里，带有按钮和完整命令或输入。会先运行 `PermissionRequest` [hook](#hooks)，它可以代你决定。无法询问时（一次性模式、重定向的输入、fork 运行的技能），调用会被拒绝，并告诉模型怎样才能被允许。
-- 用 Shift+Tab、`/permissions` 或 `--permission-mode 模式` 切换模式；当前模式不是启动时的模式时，会显示在输入框下方。web UI 在 `⋯` 菜单中按任务设置。
+- 在 REPL 中，询问会占据输入框的位置：显示 `Allow bash(make)?` 和需要询问的原因（编辑还会显示改动的行；标题只显示了命令或 `code` 脚本的一部分时会显示全文，其他工具（如 MCP 工具）的输入除非标题已完整显示，否则逐字段列出，最多 12 行，其余可在询问时按 Ctrl+O 查看），按 1 允许，按 2 允许并在本会话中放行同类调用（如 `Bash(make:*)`、`Edit`；复合命令会为每段尚未放行的命令各加一条规则，最多五条；规则无法覆盖整条命令时不提供这一项），按最后一项或 Esc 拒绝并让模型换个做法。在桌面端，询问显示在任务里，带有按钮和完整命令或输入。会先运行 `PermissionRequest` [hook](#hooks)，它可以代你决定。无法询问时（一次性模式、重定向的输入、fork 运行的技能），调用会被拒绝，并告诉模型怎样才能被允许。
+- 用 Shift+Tab、`/permissions` 或 `--permission-mode 模式` 切换模式；当前模式不是启动时的模式时，会显示在输入框下方。桌面端在 `⋯` 菜单中按任务设置。
 
 ## 沙箱
 
@@ -578,7 +644,7 @@ REPL 和一次性模式的每个会话都会在每一批工具调用之后以及
 - 远程 OAuth 登录请运行 `harness mcp login NAME` 并打开输出的网址。PKCE 回调监听本机回环地址，凭据保存在 `~/.harness/oauth/` 下并自动刷新。用 `harness mcp status NAME` 检查，或用 `harness mcp logout NAME` 清除本地登录。插件服务器名为 `plugin:插件名:服务器名`。
 - 服务器配置支持 `oauth`、`oauth_resource`、`scopes`、`headersHelper`、`enabled_tools`、`disabled_tools` 和按工具审批。缺失的环境变量会被报告。权限规则和钩子可使用缩短前的完整工具名。
 - 每个字符串中的 `${VAR}` / `${VAR:-default}` 都会从环境变量展开。
-- 服务器在启动时于后台并发连接：REPL 立即可用（启动信息会显示还有几个服务器在连接），第一次请求前才等待它们连完，这样一个对话从一开始就有相同的工具，prompt cache 的前缀也保持不变。one-shot 模式和 Web UI 会先等连接完成再开始。连接失败的服务器会被报告并跳过；`/mcp` 会显示每个服务器连接用了多久。
+- 服务器在启动时于后台并发连接：REPL 立即可用（启动信息会显示还有几个服务器在连接），第一次请求前才等待它们连完，这样一个对话从一开始就有相同的工具，prompt cache 的前缀也保持不变。one-shot 模式和桌面端会先等连接完成再开始。连接失败的服务器会被报告并跳过；`/mcp` 会显示每个服务器连接用了多久。
 - 连接断开时（服务器退出，或 HTTP 会话过期），下一次调用会重新建立连接，工具列表沿用最初获取的那份。被断线打断的调用只有在工具标记为只读（`readOnlyHint`）时才会自动重试；否则会告诉模型这次调用可能已经生效。重连失败后的 10 秒内，调用会直接失败，之后才会再次尝试重连。
 - `/reload-plugins` 会保留配置没有变化的插件 MCP 服务器继续运行，不会重新启动它们。
 - 工具以 `mcp__<server>__<tool>` 形式暴露。超过 API 64 个字符上限的名字会从服务器名的末尾截短，并以整个名字的哈希结尾，同一服务器的工具因此不会重名。文本、内嵌文本资源和 PNG/JPEG/GIF/WebP 图片会传回给模型。
@@ -628,8 +694,8 @@ Hooks 在 agent 循环的特定时机运行你自己的命令：拦截危险命�
 | `PreCompact` | 会话[压缩](#上下文压缩)之前 | `manual`（`/compact`）、`auto` | 阻止压缩（退出码 2 或 `decision: "block"`）；自动压缩被阻止时跳过压缩、请求照常发出，可能超出上下文窗口 |
 | `PostCompact` | 压缩之后 | `manual`、`auto` | 不影响执行；会收到摘要 |
 | `SessionStart` | 会话的第一个请求之前，以及 `/clear`、`/resume` 或压缩之后 | `startup`、`clear`、`resume`、`compact` | 补充上下文 |
-| `SessionEnd` | 发过请求的会话结束时：`/clear` 或 `/resume` 替换它之前、退出 REPL 时、one-shot 运行结束时、删除其 web 任务时 | `clear`、`resume`、`prompt_input_exit`、`other` | 不影响执行；默认只有 1.5 秒，可用 `timeout` 设置（最多 60 秒） |
-| `Notification` | 一个回合结束后，REPL 提示符或 web 任务等你输入已满 60 秒时 | `idle_prompt` | 不影响执行；会收到 `notification_type` 和 `message`，可用来弹出桌面通知 |
+| `SessionEnd` | 发过请求的会话结束时：`/clear` 或 `/resume` 替换它之前、退出 REPL 时、one-shot 运行结束时、删除其桌面任务时 | `clear`、`resume`、`prompt_input_exit`、`other` | 不影响执行；默认只有 1.5 秒，可用 `timeout` 设置（最多 60 秒） |
+| `Notification` | 一个回合结束后，REPL 提示符或桌面任务等你输入已满 60 秒时 | `idle_prompt` | 不影响执行；会收到 `notification_type` 和 `message`，可用来弹出桌面通知 |
 | `PermissionRequest` | 就某个工具调用询问你之前（见[权限](#权限)） | 工具名 | 代你决定：`hookSpecificOutput.decision.behavior` 为 `"allow"` 或 `"deny"`（可带给模型的 `message`）；它还会收到 `permission_suggestions` |
 
 - hook 以 `sh -c <command>` 在工作目录中运行（worktree 子代理的是它的 worktree，输入中的 `cwd` 也是它），不在沙箱内，`$CLAUDE_PROJECT_DIR` 和 `$HARNESS_PROJECT_DIR` 都设为 harness 启动时所在的目录。给出 `args`（字符串列表）时，`command` 带着这些参数直接启动、不经过 shell，参数不会被展开或切分（插件 hook 中的 `${CLAUDE_PLUGIN_ROOT}` 等仍会替换）。事件以 JSON 从 stdin 传入：`session_id`、`transcript_path`（保存的会话文件）、`cwd`、`hook_event_name`、`model`、`permission_mode`（会话的[权限模式](#权限)）、子代理中的 `agent_id` 和 `agent_type`，以及事件自己的字段（`tool_name`、`tool_use_id`、`tool_input`、`tool_response` 或 `error`；`prompt`；`stop_hook_active`、`last_assistant_message`；`trigger`、`custom_instructions`、`compact_summary`；`source`、`reason`）。
@@ -637,7 +703,7 @@ Hooks 在 agent 循环的特定时机运行你自己的命令：拦截危险命�
 - 工具也可以用 Claude Code 的名字匹配，hook 看到的也是这些名字：`bash` 是 `Bash`，`read` / `edit` / `write` / `grep` / `glob` / `lsp` 是 `Read` / `Edit` / `Write` / `Grep` / `Glob` / `LSP`，`web_fetch` 是 `WebFetch`，`deepseek_search` 是 `WebSearch`，`agent` 是 `Agent`（或 `Task`）；MCP 工具仍是 `mcp__<server>__<tool>`。只由名字组成的 matcher（`Edit|Write`）做精确匹配，其他的按正则表达式匹配（`mcp__fs__.*`），空串或 `*` 匹配全部。文件工具的 `path` 也会以 `file_path` 给出，`updatedInput` 用哪个都可以。
 - `permissionDecision: "ask"` 会让这次调用先询问用户（见[权限](#权限)），`"allow"` 则不询问直接运行，除非被 deny 规则拒绝或 ask 规则要求询问；plan 模式下它对会改动东西的调用不起作用。
 - `prompt` 类型的 hook（`{"type": "prompt", "prompt": "…", "model": "…", "timeout": 30}`）不运行命令，而是询问模型：当前会话的模型，或者 `model` 指定的、provider 认识的模型（Claude Code 的 `haiku` 之类别名不算）。事件的输入 JSON 替换 prompt 中的 `$ARGUMENTS`（没有占位符时附在末尾），模型回答 `{"ok": true}` 或 `{"ok": false, "reason": "…"}`；`ok: false` 等同于退出码 2 加上该原因，所以 Stop 上的 prompt hook 能让模型继续干活。默认 30 秒，可用 `timeout` 设置；它的请求不计入 `/usage`。
-- 匹配同一事件的所有 hook 同时运行，最多同时 12 个；同一条命令列出两次只运行一次。hooks 在子代理（用 `SubagentStop` 代替 `Stop`）和 web 任务中同样生效。
+- 匹配同一事件的所有 hook 同时运行，最多同时 12 个；同一条命令列出两次只运行一次。hooks 在子代理（用 `SubagentStop` 代替 `Stop`）和桌面任务中同样生效。
 - hook 给模型的内容放在 `<hook-feedback>` 块中；给你的内容（`systemMessage`、拒绝原因、运行失败）显示为 `⚑` 开头的一行。
 - `if` 用 Claude Code 的权限规则语法把工具事件的 hook 限定到部分调用：`Bash(git commit:*)` 或 `Bash(git push *)`（命令，或复合命令中的某一段，以此开头，去掉权限规则会越过的包装命令和赋值后也算；`*` 匹配任意内容）、`Edit(src/**/*.ts)`（文件路径），或只写工具名。`async: true` 的 hook 在后台运行，不阻塞调用；它给模型的内容随下一个请求发出。`asyncRewake: true` 同样在后台运行，若以退出码 2 结束，则用 `rewakeMessage` 加上 hook 给出的原因唤醒模型，模型空闲时会单独开一个回合。
 - 首次 `UserPromptSubmit` 前会先运行 `SessionStart`。新增事件包括 `UserPromptExpansion`、`PreSkillShellCommand`、`PostToolBatch`、`PermissionDenied`、`StopFailure`、`Interrupt`、`PreModelRequest` 和 `PostModelRequest`。模型请求按每次尝试记录。`Skill` 的输入包含 `skill` 和 `args`。
@@ -652,9 +718,36 @@ Hooks 在 agent 循环的特定时机运行你自己的命令：拦截危险命�
 
 不会查找其他文件（`CLAUDE.md`、上级目录中的文件）。
 
-在 git 仓库中，会话的第一条消息（REPL 的第一个会话、`/clear` 之后、每个新的 web 任务；子代理不带）还会像 Claude Code 一样附上仓库的快照：当前分支、主分支（`origin/HEAD`）、`git status --short`（最多 40 行）和最近 5 个提交，并注明这是会话开始时的状态。它放在消息里而不是系统提示词里，因为系统提示词的缓存前缀要与同一项目的其他会话共享。为此运行的 git 不会占用 index 锁，也不运行 fsmonitor 程序；对话记录和已保存会话的列表里不显示它。在配置中设置 `"git_status": false` 可以关闭。
+在 git 仓库中，会话的第一条消息（REPL 的第一个会话、`/clear` 之后、每个新的桌面任务；子代理不带）还会像 Claude Code 一样附上仓库的快照：当前分支、主分支（`origin/HEAD`）、`git status --short`（最多 40 行）和最近 5 个提交，并注明这是会话开始时的状态。它放在消息里而不是系统提示词里，因为系统提示词的缓存前缀要与同一项目的其他会话共享。为此运行的 git 不会占用 index 锁，也不运行 fsmonitor 程序；对话记录和已保存会话的列表里不显示它。在配置中设置 `"git_status": false` 可以关闭。
 
-harness 在会话开始、`/clear` 或 `/resume` 后以及新建 Web 任务时读取项目说明。`/init` 让模型创建或精简 `AGENTS.md`，建议用不到 40 行短句写下核实过的常用命令和项目特有的约束。模型会参考代码、README 和其他代理的说明（Claude Code、Cursor、Copilot），并保留这些文件不动。用 `/init <说明>` 指定其他要涵盖的内容。一次性模式（`harness /init`）和 Web UI 中同样可用。
+harness 在会话开始、`/clear` 或 `/resume` 后以及新建桌面任务时读取项目说明。`/init` 让模型创建或精简 `AGENTS.md`，建议用不到 40 行短句写下核实过的常用命令和项目特有的约束。模型会参考代码、README 和其他代理的说明（Claude Code、Cursor、Copilot），并保留这些文件不动。用 `/init <说明>` 指定其他要涵盖的内容。一次性模式（`harness /init`）和桌面端同样可用。
+
+## 记忆
+
+需要跨会话保留的内容存成 Markdown 文件，每条事实一个文件，可以随时查看、修改和删除：
+
+- `~/.harness/memory/user/`：关于你和你的工作习惯，用于所有项目
+- `~/.harness/memory/<仓库名>-<哈希>/`：关于某个仓库，它的工作树和子目录共用（不在 git 中时按目录区分）
+
+```markdown
+---
+name: 分叉入口位置
+description: 分叉按钮应放在哪里；修改消息操作前先看。
+type: feedback
+---
+
+从模型回复结束处分叉，不放在用户输入下方：……
+```
+
+会话开始时带上名称和说明的列表（最多 24 KB），模型需要时用 `memory_read` 读取全文。列表在本次会话中保持不变，因此保存记忆不会使提示缓存失效。没有 frontmatter 的文件也能用，以第一行作为说明。
+
+当你要求记住某事、纠正它的做法，或说明长期偏好和决定时，模型用 `memory_save` 保存。它被要求不保存代码、git 历史或 `AGENTS.md` 中已有的内容、当前任务的进度和机密，形似密钥或密码的文本会被拒绝。保存无需确认，删除（`memory_delete`）需要确认，两者都会在对话中显示原来的内容，也都遵守 `permissions` 规则。后台不会从对话中自动提取内容。子代理没有记忆工具。
+
+用 `/memory`、桌面设置中的「记忆」或直接在文件中查看和修改。`/memory tidy`（「让 Harness 整理」）让模型找出过时、重复和多余的记忆，先提出方案，同意后才修改。`"memory": false`、`/memory off` 或设置中的开关会对新会话关闭记忆，同时关闭桌面端项目的历史搜索工具。`--bare` 也不带记忆。
+
+桌面端打开工作区时会一次性导入旧版本的笔记，原始数据保留在 `~/.harness/data.db`。
+
+必须始终遵守的规则应写进 [`AGENTS.md`](#项目说明)，记忆用来保留过程中出现的信息。
 
 ## 技能（Skills）
 
@@ -682,12 +775,12 @@ Claude Code 的命令（技能的旧形式）同样可用：`.harness/commands/`
 
 ## 子代理（Subagents）
 
-用 `harness --agent NAME` 或在 Web 界面选择代理。定义可设置 `maxTurns`、`background`、`color`、`skills`（预加载说明）及 `memory`（`.harness` 下的 `user`、`project` 或 `local` 范围）。自定义主代理可用 `initialPrompt` 追加初始提示，插件代理忽略该项。未带提供商前缀的 Claude 模型名沿用已配置的模型。取消流式请求后保留已显示的回答。
+用 `harness --agent NAME` 或在桌面端选择代理。定义可设置 `maxTurns`、`background`、`color`、`skills`（预加载说明）及 `memory`（`.harness` 下的 `user`、`project` 或 `local` 范围）。自定义主代理可用 `initialPrompt` 追加初始提示，插件代理忽略该项。未带提供商前缀的 Claude 模型名沿用已配置的模型。取消流式请求后保留已显示的回答。
 
 
-主代理可以用 `agent` 工具委派一个自包含的任务。子代理在自己的全新会话中运行，有自己的系统提示和工具集，只有最终报告会返回，从而把漫长的搜索挡在主上下文之外。同一次响应中启动的多个子代理并行运行。
+主代理可以用 `agent` 工具把任务交给子代理。子代理在自己的会话中工作，有自己的系统提示和工具集，只有最终报告会返回，从而把漫长的搜索挡在主上下文之外。同一次响应中启动的多个子代理并行运行。`agent`、`message_agent`、`stop_agent` 和 `wait_tasks` 只能直接调用，不能写进 [`code`](#code-mode) 脚本，脚本超时或出错因此不会丢掉报告。
 
-- **`explore`**（内置）：只有 `grep` 和 `glob` 工具的代码库搜索代理。用于“X 在哪里 / 哪些文件用了 Y”这类问题。
+- **`explore`**（内置）：在本地文件中查明问题，不做修改。工具有 `grep`、`glob`、`read` 和只读的 `code`。
 - **`general-purpose`**（内置）：拥有主代理全部工具（`bash`、`edit`、`write`、MCP 工具等，受同一沙箱约束）的编码代理，用于多步调研或范围明确的修改。子代理共享工作目录，因此主代理会被要求给每个修改文件的子代理分配各自的文件。
 - **`fork`**（内置）：主代理的一个副本，带着整段会话、相同的 system 提示词、工具和模型启动，用于需要会话中已有信息的支线任务。它的请求与主代理以相同的前缀开头，会从提示词缓存读取，所以即使上下文很长，启动 fork 也很便宜。它的第一条消息先回应启动它的那次回复中的工具调用（启动它的那个调用会说明它是 fork），再给出任务。为了保持前缀相同，它的工具列表里也有子代理工具，但在 fork 里调用会被拒绝。
 - **自定义代理**：`.harness/agents/` 或 `.claude/agents/`（项目或 `~`）中的 Markdown 文件（先找到的优先，与内置代理同名的文件会覆盖内置项）：
@@ -715,13 +808,24 @@ Claude Code 的命令（技能的旧形式）同样可用：`.harness/commands/`
 
 ### 后台子代理与后续追问
 
-- **前台**（默认）：`agent` 调用会等待报告。中断本轮会停止该子代理。
-- **后台**（`run_in_background: true`）：调用立即返回子代理的 `agent_id`，主代理继续工作。子代理完成后，报告随主代理的下一次请求送达：在一轮之中，就跟在当时正在运行的工具调用结果之后（如果模型正在写回答，它会继续而不是结束本轮）；本轮结束之后，则单独开始一轮。REPL 在提示符为空时开始这一轮；已经输入的内容不会丢失，报告改为随你的这条消息一起送达。一次性模式会等后台子代理结束再退出（期间显示每个子代理最近的一次调用），Web 任务在空闲时开始这一轮。中断本轮时后台子代理继续运行。
-- **后续追问**：每个子代理都保留自己的会话。`message_agent` 让已完成或已停止的子代理带着原有上下文处理一条新消息（等待其报告，或在后台运行）；仍在运行的子代理会在下一步收到这条消息，主代理同时得知它的进度（工具调用次数、耗时、最近的一次调用）。`stop_agent` 停止子代理，它已做的修改会保留。
-- `/tasks` 列出本会话的子代理；`/stop <id>` 停止一个，`/stop` 停止所有运行中的。你停止的子代理会随你的下一条消息告知主代理。Web UI 中每张子代理卡片都有停止按钮。
-- 同时运行的代理（主代理、它的子代理、Web 任务）逐个修改文件：如果某个文件在本代理读过之后被另一个代理改过，`edit` 和 `write` 会拒绝修改，而不是覆盖对方的改动（依据修改时间、大小和内容哈希判断，因为 Linux 常给相隔一毫秒的两次写入同一个时间）。`write` 覆盖文件前必须完整读过该文件：部分读取（带 `offset` / `limit`，或超出单次读取上限）只允许对看到的部分使用 `edit`。`edit` 和 `write` 先写同目录下的临时文件再重命名，所以读方不会看到写了一半的文件；已有文件的权限会保留，符号链接仍是符号链接。
-- **worktree 隔离**：`agent` 调用带上 `isolation: "worktree"`，或代理定义的 frontmatter 写了 `isolation: worktree`（调用未覆盖时），子代理就在自己的 git worktree 中工作：从当前检出的提交新建分支 `harness/<name>`（`worktree.base_ref: "default"` 使用 `origin/HEAD`，取不到时用 `HEAD`），默认放在 `~/.harness/worktrees`（`worktree.root` 可改），并且位于仓库中相同的子目录。它只能看到已提交的文件，看不到未提交的改动。它会得到匹配 `worktree.copy` 或仓库 `.worktreeinclude` 的 gitignore 文件、主检出中 `worktree.symlink_directories` 的目录，再运行 `worktree.setup` 命令。它受约束：`edit` 和 `write` 拒绝主检出或其他 worktree 中的路径，`bash` 不能 `cd` 进去，也不能用 `git` 指向那里（开启沙箱时写权限也只在当前 worktree 和提交所需的共享 git 元数据，主检出的 index/HEAD、config 和 hooks 保持只读）；只有开启沙箱时，自己打开绝对路径的程序才会被拦住；MCP 工具和 hooks 同样不在沙箱内，仍可能写绝对路径。一轮结束时，什么都没改的 worktree 会被删除，除非子代理还有后台命令在那里运行；分支本身有提交时永远不删。进程被强行杀死会留下 worktree；下一个创建 worktree 的进程会清理其中没有改动的（连同分支），并清除目录已被删掉的 worktree 的登记和没有提交的分支（所有权文件在 `~/.harness/worktree-owners`，对沙箱隐藏；只有 worktree 的 `.git` 仍指向原仓库时才会在其中运行 git，且关闭 fsmonitor，清理时还关闭 hooks）。否则报告会说明改动在哪里（文件、提交、实际检出的分支、未跟踪文件）以及如何审阅、合并和删除，由主代理决定；没做完就被停止的子代理会原样保留 worktree，并告诉主代理它在哪里。用 `message_agent` 追问时会继续在同一个 worktree 中工作；已保存的会话恢复时回到它启动时所在的目录，不会自动回到 worktree。`harness --worktree[=NAME]` 可以在 worktree 中启动会话；Web 或桌面任务也可以在 worktree 中启动，其子代理会继承。它需要一个至少有一次提交的 git 仓库；它的 `lsp` 工具会为 worktree 自己的根目录启动语言服务器。
-- 每个会话最多同时运行 8 个子代理，保留最近的 32 个用于后续追问。它们只存在于内存中：`/clear`、`/resume`、删除 Web 任务或退出程序都会停止并遗忘它们。
+- **前台**（默认）：`agent` 调用会等待报告。等待期间你发来消息，结束的是等待，不是子代理：主代理先读你的消息，报告稍后送达。中断本轮会停止它正在等待的子代理，主代理会随你的下一条消息得知，并可以让它们继续。
+- **后台**（`run_in_background: true`）：调用立即返回子代理的 `agent_id`，主代理继续工作。子代理完成后，报告随主代理的下一次请求送达：在一轮之中，就跟在当时正在运行的工具调用结果之后（如果模型正在写回答，它会继续而不是结束本轮）；本轮结束之后，则单独开始一轮。REPL 在提示符为空时开始这一轮；已经输入的内容不会丢失，报告改为随你的这条消息一起送达。一次性模式会等后台子代理结束再退出（期间显示每个子代理最近的一次调用），桌面任务在空闲时开始这一轮。中断本轮时后台子代理继续运行。
+- **报告**：每份报告只送达主代理一次，要么作为等待它的调用的结果，要么随之后的消息到达。退出程序前没送到的报告，会在恢复会话后随你的下一条消息送达。
+- **后续追问**：每个子代理都保留自己的会话，并随主会话一起保存。`message_agent` 让已完成、失败或已停止的子代理带着原有的上下文、模型、工具和 worktree 继续，重启之后也可以；仍在运行的子代理会在下一步读到这条消息。两种情况下调用都会等待随后的报告，带 `run_in_background` 则立即返回。`stop_agent` 停止子代理，它已做的修改会保留。`agent_id` 由类型和序号组成，例如 `explore-2`。
+- `/tasks` 列出本会话的子代理；`/stop <id>` 停止一个，`/stop` 停止所有运行中的。你停止的子代理会随你的下一条消息告知主代理。桌面端每张子代理卡片都有停止按钮。
+- 同时运行的代理（主代理、它的子代理、桌面任务）逐个修改文件：如果某个文件在本代理读过之后被另一个代理改过，`edit` 和 `write` 会拒绝修改，而不是覆盖对方的改动（依据修改时间、大小和内容哈希判断，因为 Linux 常给相隔一毫秒的两次写入同一个时间）。`write` 覆盖文件前必须完整读过该文件：部分读取（带 `offset` / `limit`，或超出单次读取上限）只允许对看到的部分使用 `edit`。`edit` 和 `write` 先写同目录下的临时文件再重命名，所以读方不会看到写了一半的文件；已有文件的权限会保留，符号链接仍是符号链接。
+- **worktree 隔离**：`agent` 调用带上 `isolation: "worktree"`，或代理定义的 frontmatter 写了 `isolation: worktree`（调用未覆盖时），子代理就在自己的 git worktree 中工作：从当前检出的提交新建分支 `harness/<name>`（`worktree.base_ref: "default"` 使用 `origin/HEAD`，取不到时用 `HEAD`），默认放在 `~/.harness/worktrees`（`worktree.root` 可改），并且位于仓库中相同的子目录。它只能看到已提交的文件，看不到未提交的改动。它会得到匹配 `worktree.copy` 或仓库 `.worktreeinclude` 的 gitignore 文件、主检出中 `worktree.symlink_directories` 的目录，再运行 `worktree.setup` 命令。它受约束：`edit` 和 `write` 拒绝主检出或其他 worktree 中的路径，`bash` 不能 `cd` 进去，也不能用 `git` 指向那里（开启沙箱时写权限也只在当前 worktree 和提交所需的共享 git 元数据，主检出的 index/HEAD、config 和 hooks 保持只读）；只有开启沙箱时，自己打开绝对路径的程序才会被拦住；MCP 工具和 hooks 同样不在沙箱内，仍可能写绝对路径。一轮结束时，什么都没改的 worktree 会被删除，除非子代理还有后台命令在那里运行；分支本身有提交时永远不删。进程被强行杀死会留下 worktree；下一个创建 worktree 的进程会清理其中没有改动的（连同分支），并清除目录已被删掉的 worktree 的登记和没有提交的分支（所有权文件在 `~/.harness/worktree-owners`，对沙箱隐藏；只有 worktree 的 `.git` 仍指向原仓库时才会在其中运行 git，且关闭 fsmonitor，清理时还关闭 hooks）。否则报告会说明改动在哪里（文件、提交、实际检出的分支、未跟踪文件）以及如何审阅、合并和删除，由主代理决定；没做完就被停止的子代理会原样保留 worktree，并告诉主代理它在哪里。用 `message_agent` 追问时会继续在同一个 worktree 中工作；已保存的会话恢复时回到它启动时所在的目录，不会自动回到 worktree。`harness --worktree[=NAME]` 可以在 worktree 中启动会话；桌面任务也可以在 worktree 中启动，其子代理会继承。它需要一个至少有一次提交的 git 仓库；它的 `lsp` 工具会为 worktree 自己的根目录启动语言服务器。
+- 每个会话最多同时运行 8 个子代理。`/clear`、`/resume`、删除桌面任务或退出程序会停止运行中的子代理。它们随所属会话保存（CLI 在 `~/.harness/sessions/<id>.subagents/` 下），工作期间至少每 30 秒保存一次，恢复会话后仍然可用。旧版本没有保存对话的子代理只能查看，不能继续。
+
+### 会话编排
+
+在 Full 工具模式并启用子代理时，桌面任务的主代理还会得到六个 `session_*` 工具，用来操作同一工作区里的其他会话（任务）：`session_create`、`session_list`、`session_send`、`session_wait`、`session_read` 和 `session_stop`。一个会话可以把工作分发给其他会话、给运行中或空闲的会话发消息（在下一步引导它，或开始新一轮）、等待一轮结束、读取它的最新回复或最近的消息，以及停止正在运行的一轮（已保存的会话保留）。子代理不会得到这些工具。
+
+- **项目归属**：每个会话都可以属于一个项目（`project_id`，在 `POST /api/tasks` 创建任务时指定，或用 `POST /api/sessions/{id}/project` 修改）。`session_create` 默认继承调用会话的项目，也可以自己传 `project_id`；`session_list` 可按项目或运行状态筛选；工具结果带有每个任务的 `project_id`。
+- **不阻塞**：`session_create` 立即返回新的 `session_id` 和 `task_id`，新会话并行运行。它这一轮结束时，带状态和最新回复的 `<session-notification>` 报告会推入创建它的会话的收件箱，在调用方空闲时为其开始一轮（与后台子代理的报告相同）。`session_wait` 始终不阻塞，立即返回状态快照；创建者在取回已完成子会话的快照（`active: false`）时会确认掉该子会话尚未消费的完成报告，避免再次唤醒创建者，第三方会话查询不会消费创建者的报告。同一会话的重复完成报告会替换尚未消费的条目，而不是排队多条。
+- **工作区与项目**：*工作区*是桌面打开的文件夹（侧栏顶部切换）；*项目*是按 `project_id` 归组的一组会话（侧栏的「项目」列表与概览）。两者不是一回事：一个工作区里可以有多个项目。
+- **协调者入口**：项目从独立的「新建项目」入口创建，而不是普通聊天。它创建一个协调者任务（`POST /api/tasks` 带 `orchestrator: true`），只拿到 `session_*` 工具和只读文件工具，自己不改文件、不跑命令：提示词要求它把每项工作都用 `session_create` 派发出去（每项独立工作一个会话），未指定时自动生成项目 id，派发的会话继承该项目。普通聊天也保留 `session_*`，用于把独立的事交给会话；提示词会告诉模型什么时候用子代理（本对话内、临时报告），什么时候用会话（独立可见的对话）。
+- **项目概览**：`GET /api/sessions/overview` 提供项目级视图：按 `project_id` 分组列出会话，每个会话带 `status`、是否 `waiting_on_user`（有待处理的权限确认或提问）、`last_text` 与 `orchestrator` 标记，每组还有 `running` 和 `waiting_on_user` 计数。
 
 ## 插件（Plugins）
 
@@ -778,8 +882,8 @@ harness --check-plugins                           # 全部加载一遍，说明�
 - 插件的 `userConfig` 声明它需要的设置（`type`：`string`、`number`、`boolean`、`directory` 或 `file`；`title`、`description`、`default`、`sensitive`）。`install` 和 `configure` 会逐项询问；答案存入配置的 `pluginConfigs`，但 `sensitive` 的存到 `~/.harness/plugins/secrets.json`（仅你可读）。它们替换 hook 命令、MCP 与语言服务器配置中的 `${user_config.<key>}`，非敏感的也替换技能、命令和代理文本（模型会读到）中的；hook、MCP 与语言服务器还会以 `CLAUDE_PLUGIN_OPTION_<KEY>` 环境变量拿到它们。缺少答案且没有默认值的插件照常加载，但会给出警告，提示运行 `harness plugin configure`。
 - 插件代理按 Claude Code 的方式获得 `tools`，即这份列表就是代理能用的全部工具：除非声明 `permission: read-only`，否则可以写（`bash`、`edit`、`write`），不写 `tools` 则获得除子代理工具外的全部工具。这和你的[自定义代理](#子代理subagents)默认只读不同：插件是你启用的，它的代理也是按这套规则写的。harness 没有的工具（`TodoWrite`、`NotebookEdit`）会被跳过；`WebFetch` 对应 `web_fetch`，`WebSearch` 对应 `deepseek_search`。由于插件的技能、命令和代理用的是 Claude Code 的工具名（`Task`、`Bash`、`Read` 等），系统提示词（插件代理的也一样）会说明每个名字在这里对应哪个工具，以及哪些没有对应工具。
 - 插件支持 MCP 包（`.mcpb`、`.dxt`）和 OAuth。`userConfig` 校验类型、`multiple`、`options`、`min` 和 `max`。同名插件会给出警告。暂未支持自动安装依赖、输出样式、监控、频道、主题、工作流、插件默认设置和 ChatGPT 连接器。
-- `/plugins`（以及 Web UI 的环境页）列出每个插件提供的内容、被略过的部分，或它未能加载的原因。`harness --check-plugins`（也可加 `--plugin-dir`，用来试正在编写的插件）不启动会话，加载所有已启用插件、启动它们的 MCP 服务器、检查语言服务器的命令是否存在，说明哪些加载了、哪些被略过及原因；有插件或服务器失败时以非零退出码退出。
-- `/reload-plugins` 重新读取配置，重新加载插件、技能、命令、代理和 hook，以及插件的 MCP 服务器。一个会话的工具和系统提示词保持不变（这是提示词缓存的前缀），所以新内容对下一个会话生效：当前会话还是空的则立即生效，否则从 `/clear` 或 `/resume` 起生效。provider、沙箱和你自己的 MCP 服务器需要重启才生效，Web UI 也需要重启。
+- `/plugins`（以及桌面端的环境页）列出每个插件提供的内容、被略过的部分，或它未能加载的原因。`harness --check-plugins`（也可加 `--plugin-dir`，用来试正在编写的插件）不启动会话，加载所有已启用插件、启动它们的 MCP 服务器、检查语言服务器的命令是否存在，说明哪些加载了、哪些被略过及原因；有插件或服务器失败时以非零退出码退出。
+- `/reload-plugins` 重新读取配置，重新加载插件、技能、命令、代理和 hook，以及插件的 MCP 服务器。一个会话的工具和系统提示词保持不变（这是提示词缓存的前缀），所以新内容对下一个会话生效：当前会话还是空的则立即生效，否则从 `/clear` 或 `/resume` 起生效。provider、沙箱和你自己的 MCP 服务器需要重启才生效，桌面端也需要重启。
 - 插件会运行命令（hook、MCP 与语言服务器、命令中的 `!` 行），因此只有你的配置和命令行可以启用插件，项目不行。
 
 ### 从零安装一个插件
@@ -832,40 +936,47 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
 
 ## 目录结构
 
-- `tests/mcp_oauth.rs` — 本地 OAuth 与 MCP 集成测试
+- `apps/desktop/`、`apps/web/`、`packages/sdk/` — Electron 主进程、React 界面和共用 HTTP/SSE 客户端
+- `crates/server/src/storage.rs` — 桌面 SQLite 会话后端
+- `crates/workspace/src/` — 本地工作区
+  - `scheduling.rs` — 共享工作区、文件及显式资源的执行锁
+  - `workdir.rs` — 子代理自己的工作目录（它的 worktree），工具据此解析相对路径
+  - `spill.rs` — 太大无法返回的输出：给模型开头和结尾，全部内容写入文件
 
-- `src/main.rs` — 启动：配置、`harness plugin`、`harness provider`、`harness chrome` 和 `--check-plugins`、沙箱，然后是 `setup.rs` 构建的内容；最后进入 CLI 或 web 前端
-- `src/setup.rs` — 会话由什么构成：插件及其技能、代理、hook、MCP 与语言服务器（由 `/reload-plugins` 重建）、用户的 MCP 服务器、工具集和系统提示词；`--check-plugins`；后台自动更新
-- `src/util.rs` — 共享的小工具：`~/.harness` 的位置、`${VAR}` 展开、JSON 合并、截短文本与时长、随机 token、`--bare`、工作目录锁
-- `src/settings.rs` — 配置文件：位置、`--settings`、解析为各个部分、原地修改
-- `src/cli/` — 终端前端：启动与 REPL 主循环（`mod.rs`）、一次性模式（`one_shot.rs`）、内置命令及输入行的解析（`parse.rs`）、运行一轮并在其下保留输入框（`turn.rs`）、选择、恢复（并重新显示其结尾）和保存会话（`sessions.rs`）、命令逐行打印的内容（`print.rs`）、`--output-format json` / `stream-json`（`json.rs`）、`!命令`、`/btw`、`/copy` 和 `/export`（`actions.rs`）、询问工具调用（`approve.rs`）、模型提问面板（`question.rs`）、状态栏（`status_line.rs`）、`/rewind`（`rewind.rs`）、斜杠命令打开的键盘面板（`dialog.rs`）、各个无参数命令在面板中显示的内容及在一轮运行期间执行命令（`commands.rs`）、设置模型和 effort 的 `/model` 面板（`model.rs`）、共享的标准输出句柄，让旋转指示器和输入框始终画在输出下方（`output.rs`）、实时显示一轮的进度（`terminal.rs`）、工具调用及其结果的显示方式（`calls.rs`）、保留工具返回结果（`tool_output.rs`）、可搜索的展开会话视图（`transcript.rs`）、一轮运行期间的输入框：其文本、渲染和排队的消息（`input.rs`）、一轮运行期间读取的按键：Esc 和编辑输入框（`keys.rs`）、在调用下方以带行号的 diff 显示文件改动（`diff.rs`）、流式 Markdown 渲染（`markdown.rs`）、显示宽度辅助（`text.rs`）、着色用的具名颜色与样式（`style.rs`）、提示符下方的菜单：命令、项目文件搜索（`menu.rs`）、共享屏幕布局与原生滚动历史（`screen.rs`）、提示符输入、菜单按键、补全、历史、多行输入、Ctrl+V 粘贴和 Esc Esc（`repl.rs`）、从剪贴板读取图片或复制的文件（`clipboard.rs`）
-- `src/web/` — web 前端（`--web`）：axum 服务器与 JSON/SSE API（`mod.rs`）、后台任务及其事件日志（`tasks.rs`）、单页 UI（`index.html`，内嵌于二进制）
-- `desktop/` — 用 Go 与 MyGo 绘制的原生桌面客户端：服务器的启动与进程管理（`server.go`、`proc_*.go`）、JSON API 与 SSE 读取（`api.go`、`stream.go`）、应用状态与事件处理（`model.go`）、已打开项目及其保存的状态（`projects.go`）、界面（`view.go`）、输入框及其 `/` 命令与 `@` 文件补全菜单（`composer.go`、`completion.go`）、模型与列表对话框（`panels.go`）、设置编辑器（`settings.go`），以及启动、菜单和对话框（`main.go`）；见其 [README](desktop/README.md)
-- `src/agent/` — 代理循环：请求 → 运行工具 → 发送结果 → 循环直到 `end_turn`，以及一轮前后的 hook、失败或取消后对历史的修复 (`mod.rs`)
+- `crates/server/src/main.rs` — 启动：配置、`harness plugin`、`harness provider`、`harness chrome` 和 `--check-plugins`、沙箱，然后是 `setup.rs` 构建的内容；最后进入 CLI 或桌面本地 API
+- `crates/core/src/setup.rs` — 会话由什么构成：插件及其技能、代理、hook、MCP 与语言服务器（由 `/reload-plugins` 重建）、用户的 MCP 服务器、工具集和系统提示词；`--check-plugins`；后台自动更新
+- `crates/core/src/util.rs` — 共享的小工具：`~/.harness` 的位置、`${VAR}` 展开、JSON 合并、截短文本与时长、随机 token、`--bare`
+- `crates/core/src/settings.rs` — 配置文件：位置、`--settings`、解析为各个部分、原地修改
+- `crates/server/src/cli/` — 终端前端：启动与 REPL 主循环（`mod.rs`）、一次性模式（`one_shot.rs`）、内置命令及输入行的解析（`parse.rs`）、运行一轮并在其下保留输入框（`turn.rs`）、选择、恢复（并重新显示其结尾）和保存会话（`sessions.rs`）、命令逐行打印的内容（`print.rs`）、`--output-format json` / `stream-json`（`json.rs`）、`!命令`、`/btw`、`/copy` 和 `/export`（`actions.rs`）、询问工具调用（`approve.rs`）、模型提问面板（`question.rs`）、状态栏（`status_line.rs`）、`/rewind`（`rewind.rs`）、斜杠命令打开的键盘面板（`dialog.rs`）、各个无参数命令在面板中显示的内容及在一轮运行期间执行命令（`commands.rs`）、设置模型和 effort 的 `/model` 面板（`model.rs`）、共享的标准输出句柄，让旋转指示器和输入框始终画在输出下方（`output.rs`）、实时显示一轮的进度（`terminal.rs`）、工具调用及其结果的显示方式（`calls.rs`）、保留工具返回结果（`tool_output.rs`）、可搜索的展开会话视图（`transcript.rs`）、一轮运行期间的输入框：其文本、渲染和排队的消息（`input.rs`）、一轮运行期间读取的按键：Esc 和编辑输入框（`keys.rs`）、在调用下方以带行号的 diff 显示文件改动（`diff.rs`）、流式 Markdown 渲染（`markdown.rs`）、显示宽度辅助（`text.rs`）、着色用的具名颜色与样式（`style.rs`）、提示符下方的菜单：命令、项目文件搜索（`menu.rs`）、共享屏幕布局与原生滚动历史（`screen.rs`）、提示符输入、菜单按键、补全、历史、多行输入、Ctrl+V 粘贴和 Esc Esc（`repl.rs`）、从剪贴板读取图片或复制的文件（`clipboard.rs`）
+- `crates/server/src/web/` — 桌面本地 API：axum JSON/SSE 服务器（`mod.rs`）、后台任务及其事件日志（`tasks.rs`）、历史对话搜索（`history.rs`）、查看记忆与导入旧记忆（`memory.rs`）；独立浏览器 UI 已移除
+- `crates/core/src/agent/` — 代理循环：请求 → 运行工具 → 发送结果 → 循环直到 `end_turn`，以及一轮前后的 hook、失败或取消后对历史的修复 (`mod.rs`)
   - `calls.rs` — 一次响应中的工具调用：PreToolUse hook、权限、并发运行、PostToolUse hook，按调用顺序汇总结果
-  - `inbox.rs` — 收件箱，把期间到达的内容（如后台子代理的报告）交给模型
+  - `inbox.rs` — 收件箱，把期间到达的内容（用户消息、后台子代理的报告等）交给模型
+  - `steer.rs` — 运行中插入的消息：如何向模型标明、最多等多久，以及没有回应时的提醒
   - `deferred.rs` — 当 MCP 工具的定义会占满上下文的十分之一时，把它们延后到 `tool_search` 之后加载，并告诉模型它们的名字
   - `usage.rs` — `/usage` 显示的按模型统计的 token 数，与子代理共享
-  - `compact.rs` — 上下文压缩：何时压缩、总结请求、替换会话的新历史
-- `src/llm/` — LLM 网关
+  - `compact/` — 上下文压缩：何时压缩与替换历史（`mod.rs`）、总结请求（`summary.rs`）、替换会话的新历史（`handoff.rs`）、Token 估算（`size.rs`）
+  - `fold.rs` — 折叠重复的工具结果，缩短旧的会话快照
+- `crates/core/src/llm/` — LLM 网关
   - `config.rs` — 由配置和环境变量得到 provider、模型 spec 解析、按 provider/模型的设置
   - `manage.rs` — `harness provider` 与 `/provider …`：通过修改配置添加和移除 provider 与列出的模型、从网关的模型列表同步模型、设置默认模型
   - `anthropic.rs` — Messages API 后端（SSE 转内容块、thinking、提示词缓存、拒答回退、advisor 工具）
   - `advisor.rs` — 顾问：别名、哪些模型可以给哪些模型当顾问、`--advisor`、解析顾问结果块
-  - `openai.rs` — Responses API 后端（历史 ⇄ 输入/输出项转换、加密推理）
+  - `openai.rs` — Responses API 后端（历史 ⇄ 输入/输出项转换、推理回传）
   - `http.rs` — POST（开启时用 gzip 压缩）、SSE 读取器；标记哪些失败（连接断开、过载、可重试的状态码）之后 `llm::Client` 会重发请求，以及要等多久
-- `src/prompt/` — 系统提示词：主代理的模板（`system.md`）及其工具、环境和 `AGENTS.md`，子代理的提示词（`mod.rs`）；`/init` 的要求（`init.md`）
-- `src/session/` — 会话保存：会话文件、`--continue` / `--resume` 参数 (`mod.rs`)
+- `crates/core/src/memory.rs` — [记忆](#记忆)：文件、提示词中的列表和 `memory_*` 工具
+- `crates/core/src/prompt/` — 系统提示词：主代理的模板（`system.md`）及其工具、环境、`AGENTS.md` 和记忆，子代理的提示词（`mod.rs`）；`/init` 的要求（`init.md`）
+- `crates/core/src/session/` — 会话保存：会话文件、`--continue` / `--resume` 参数 (`mod.rs`)
   - `checkpoint.rs` — `/rewind` 的检查点：`edit` 和 `write` 修改的文件在每条提示之前的版本，随会话保存；恢复它们
-- `src/mentions.rs` — `@路径` 的解析与展开为附件块；粘贴图片的附件块
-- `src/security/` — 限制模型工具调用的机制
+- `crates/core/src/mentions.rs` — `@路径` 的解析与展开为附件块；粘贴图片的附件块
+- `crates/core/src/security/` — 限制模型工具调用的机制
   - `permissions.rs` — 权限：配置中的规则、各个模式、哪些调用直接运行、询问或拒绝，以及通过前端询问
   - `shell.rs` — 为规则解读 `bash` 命令：拆分复合命令、去掉包装命令、识别只读的命令
   - `sandbox.rs` — 操作系统沙箱：配置、Seatbelt 配置文件与 bwrap 参数、`read`、`edit` 和 `write` 检查的路径规则
-- `src/subagent/` — 子代理定义（`explore`、`general-purpose`、自定义文件）、权限、`agent`、`message_agent` 和 `stop_agent` 工具 (`mod.rs`)
+- `crates/core/src/subagent/` — 子代理定义（`explore`、`general-purpose`、自定义文件）、权限、`agent`、`message_agent` 和 `stop_agent` 工具 (`mod.rs`)
   - `worktree.rs` — 子代理和会话的 git worktree、相关设置、隔离约束、创建、结算与删除
   - `runtime.rs` — 一个会话的子代理：前台与后台运行、后续追问、停止、向主代理收件箱报告
-- `src/extensions/` — 配置及其启用的插件加进来的东西
+- `crates/core/src/extensions/` — 配置及其启用的插件加进来的东西
   - `mcp.rs` — MCP 客户端：服务器配置、连接、`mcp__*` 工具适配器
   - `mcp/oauth.rs` — OAuth 发现、PKCE 登录、凭据存储和刷新
   - `lsp.rs` — 插件语言服务器的 LSP 客户端：配置、按需启动、基于 stdio 的 JSON-RPC、诊断；`lsp` 工具
@@ -876,30 +987,27 @@ harness /hello:greet                          # 或在 REPL 中输入 /hello:gre
     - `fetch.rs` — 从 git 或 npm 拉取到 `~/.harness/plugins` 的市场和插件，按版本存放；更新它们，并删除没有运行中进程使用的旧版本
     - `archive.rs` — 归档下载、大小限制和解包
     - `manage.rs` — `harness plugin` 与 `/plugins …`：通过修改配置（及敏感设置文件）安装、启用、配置和移除插件与市场
-- `src/chrome/` — 通过扩展使用用户自己的 Chrome：`--chrome`、相关文件的位置、消息的帧格式（`mod.rs`）
+- `crates/core/src/chrome/` — 通过扩展使用用户自己的 Chrome：`--chrome`、相关文件的位置、消息的帧格式（`mod.rs`）
   - `tools.rs` — `chrome_*` 工具：schema、输入检查，以及把扩展的回答转成工具输出
   - `client.rs` — harness 这一端：找到浏览器的 host、token、请求及其回答
   - `host.rs` — Chrome 启动的 native messaging host：对扩展走 stdio，对 harness 进程走 Unix socket
   - `install.rs` — `harness chrome`：写出扩展、向找到的浏览器注册 host、查看状态
   - `extension/` — 内嵌在二进制里的扩展：负责标签组、调试器、输入和截图的 service worker（`background.js`），读取页面和填写表单的脚本（`page.js`），`manifest.json`
-  - `live_test.rs`、`fixture.html` — 在真实浏览器上测试这些工具（默认忽略的测试）
-- `src/tools/` — `Tool` trait、注册表和 `FileTracker`（共享的读/改/写状态）
-  - `bash.rs` — 通过 `bash -c` 运行命令（超时、大输出经 `spill.rs` 保存）；拒绝自行修改文件的命令（写文件的内联 Python/Node/Perl 脚本、`sed -i`、写入文件的 heredoc 或 `echo`），这些修改应走 `edit` / `write`
-  - `code/` — `code` 工具（code mode）：工具本身与可调用的工具、超时、带上调用所返回图片的结果（`mod.rs`）；单独线程上持久的 QuickJS 上下文，带 `tools`、`print` 和 `ALL_TOOLS`（`engine.rs`）
+- `crates/core/src/tools/` — `Tool` trait、注册表和 `FileTracker`（共享的读/改/写状态）
+  - `bash.rs` — 通过 `bash -c` 运行命令（超时、大输出经 `spill.rs` 保存）；拒绝自行修改文件的命令（写文件的内联 Python/Node/Perl 脚本、`sed -i`、写入文件的 heredoc 或 `echo`），这些修改应走 `edit` / `write`；当文件工具或 `code` 可用时，也拒绝用于读取、搜索和列出文件的 shell 命令（`grep`、`rg`、`find`、`sed`、`cat`、`head`、`tail`、`ls`、`wc`、`awk`、`git grep`、`git ls-files`），这些应走文件工具或 `code`
+  - `code/` — `code` 工具（code mode）：工具本身与可调用的工具、超时、带上调用所返回图片的结果（`mod.rs`）；单独线程上持久的 QuickJS 上下文（`engine.rs`）；脚本能看到的 `tools`、`$`、简写和 `print`（`prelude.js`）；由工具 schema 生成的 TypeScript 签名（`signature.rs`）；把顶层 `let`/`const` 改为 `var`（`rewrite.rs`）
   - `read.rs` — 读取文本文件并带行号（`offset` / `limit` 分页）、提取 Office 文档文本，或读取图片、PDF 供模型查看（PDF 可用 `pdftotext` 回退提取文本）
   - `office.rs` — 原生 OOXML 提取（docx/xlsx/pptx 的表格、公式与缓存值、日期、图表、备注、批注）、经 LibreOffice 的旧格式/OpenDocument 转换，以及 PDF 文本提取
+  - `office_author/` — 内置 `office` 创作工具、托管 Python/Node 运行时、LibreOffice 公式重算、版式/OOXML 校验与视觉拼图渲染（同时通过 `harness office-mcp` 提供标准 MCP 服务）
   - `edit.rs` — 把文件中一段精确且唯一的文本替换掉（`replace_all` 则替换全部出现），修改的开销只取决于改动本身；唯一的局部匹配可直接编辑，同一次回复中对同一文件的多个修改按顺序生效
   - `write.rs` — 原子地创建或覆盖文件（写临时文件再重命名）；已存在的文件必须先被完整读取且此后未被修改
-  - `scheduling.rs` — 共享工作区、文件及显式资源的执行锁
   - `question.rs` — `ask_user_question`：校验问题与回答，路由到会话前端
-  - `progress.rs` — 交给 CLI 和 Web 的工具等待事件
+  - `progress.rs` — 交给 CLI 和桌面端的工具等待事件
   - `wait.rs` — 等待一个或多个后台命令、子代理
   - `fork.rs` — `fork_session` 工具：把当前会话或一个已保存会话复制成新的独立会话
   - `snapshot.rs` — 登录 Shell 的环境，启动时为模型执行的命令采集一次
   - `shells.rs` — 后台命令（`bash` 的 `run_in_background`）：每个会话各自的一组，`bash_output` 和 `kill_shell` 工具，退出时通知收件箱
   - `todo.rs` — `todo_write` 工具：模型的待办清单，每次整体发送（未注册，保留以便重新启用）
-  - `workdir.rs` — 子代理自己的工作目录（它的 worktree），工具据此解析相对路径
-  - `spill.rs` — 太大无法返回的输出：给模型开头和结尾，全部内容写入文件
   - `grep.rs` — 通过 ugrep 的正则搜索（PCRE，遵循 `.gitignore`，`files_with_matches` / `content` / `count` 模式）
   - `glob.rs` — 通过 ugrep 按 glob 模式查找文件（`.gitignore` 与沙箱规则同 `grep`；支持 `{a,b}`；最近修改的在前，最多 `head_limit` 个，默认 100）
   - `tool_search.rs` — `tool_search`：按名字、服务器前缀或关键词加载延后的工具，以 `tool_reference` 块作答
