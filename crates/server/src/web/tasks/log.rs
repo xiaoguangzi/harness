@@ -18,6 +18,7 @@ pub(super) const MAX_DONE_LOG_BYTES: usize = 512 * 1024;
 #[derive(Clone)]
 pub(crate) struct Sequenced {
     pub seq: usize,
+    pub live: bool,
     pub data: Arc<str>,
     pub thinking: bool,
 }
@@ -43,6 +44,7 @@ impl Page {
             let (flag, data) = line.split_at_checked(1).ok_or(io::ErrorKind::InvalidData)?;
             events.push_back(Sequenced {
                 seq,
+                live: false,
                 data: data.into(),
                 thinking: flag == "1",
             });
@@ -91,6 +93,7 @@ impl EventLog {
         }
         let event = Sequenced {
             seq: self.next,
+            live: false,
             data: value.to_string().into(),
             thinking: matches!(value["type"].as_str(), Some("thinking" | "thinking_end")),
         };

@@ -1,4 +1,5 @@
 /target
+.DS_Store
 
 # Python runtime/evaluation artifacts
 **/__pycache__/

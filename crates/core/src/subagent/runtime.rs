@@ -8,6 +8,14 @@
 //! model gets each report once, whether it waited, was interrupted while it
 //! did, or the app quit in between.
 //!
+//! Delivering a message ([`Subagents::send`]) and waiting for a report
+//! ([`Subagents::wait`]) are separate: a message to a running subagent joins
+//! its inbox (`Delivery::Steer` asks it to yield at a safe boundary,
+//! `Delivery::Queue` waits for a natural turn boundary), while one to an idle
+//! subagent starts a new run. Waiting ends without ending the run when the
+//! parent gets new input. `collect` adds the tool-call semantics: foreground
+//! while waiting, and stopped if the waiting turn is cancelled.
+//!
 //! Interrupting the turn stops the runs a call waits for; the others go on.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,9 +32,9 @@ use super::{ForkBase, MAX_RESULT_BYTES, Reporter};
 use crate::agent::{Agent, Inbox, Observer, UsageLog};
 use crate::extensions::hooks::Hooks;
 use crate::llm::{Client, Message};
+use crate::runtime::{Delivery, Runtime};
 use crate::session::Autosave;
 use crate::session::checkpoint::FileHistory;
-use crate::tools::shells::Shells;
 use crate::tools::{ToolOutput, spill, truncate};
 
 /// Subagents of one conversation that may run at once.
@@ -174,7 +182,7 @@ struct Live {
     agent: tokio::sync::Mutex<Agent>,
     /// The child's own inbox: messages sent to it while it runs.
     inbox: Arc<Inbox>,
-    shells: Arc<Shells>,
+    runtime: Arc<Runtime>,
     /// The worktree context of the conversation that started it, for a
     /// subagent without a worktree of its own (a conversation working in
     /// one).
@@ -202,6 +210,35 @@ struct Saving {
 pub struct Run {
     pub child: Arc<Child>,
     run: u64,
+}
+
+/// What delivering a message to a subagent did.
+pub enum Sent {
+    /// The subagent was running: the message waits in its inbox and is read
+    /// at its next safe boundary (`Delivery::Steer`) or natural turn
+    /// boundary (`Delivery::Queue`).
+    Joined { run: Run, progress: String },
+    /// The subagent was not running: a new run started with the message.
+    Started(Run),
+}
+
+impl Sent {
+    pub fn run(&self) -> Run {
+        match self {
+            Sent::Joined { run, .. } | Sent::Started(run) => run.clone(),
+        }
+    }
+}
+
+/// How a wait for a subagent's report ended.
+pub enum WaitOutcome {
+    /// The run ended and this wait took its report out of the parent's inbox.
+    Report(ToolOutput),
+    /// The run ended, but its report already went to another call or message.
+    Claimed,
+    /// New input for the parent ended the wait; the run goes on in the
+    /// background and its report arrives in a later message.
+    Detached { progress: String },
 }
 
 impl Run {
@@ -350,7 +387,7 @@ impl Subagents {
         let child = Arc::new(Child {
             position: children.iter().map(|c| c.position + 1).max().unwrap_or(0),
             agent_type: agent_type.to_string(),
-            parent_tool_call_id: crate::tools::progress::call_id(),
+            parent_tool_call_id: crate::runtime::call_id(),
             color: agent.color.clone(),
             description: description.to_string(),
             model: agent.model().to_string(),
@@ -397,9 +434,36 @@ impl Subagents {
         agent.set_usage(self.usage.clone());
         agent.set_file_history(self.history.clone());
         agent.set_hooks(self.hooks.lock().unwrap().for_subagent(id, agent_type));
+        // Resource waits and conflicts name the session, parent task and
+        // subagent that holds or asks for them.
+        let parent = crate::runtime::current();
+        let parent_identity = parent
+            .as_ref()
+            .map(|runtime| runtime.identity())
+            .unwrap_or_default();
+        let session = agent.hooks().session_id();
+        let runtime = agent.runtime().clone();
+        runtime.set_identity(crate::runtime::Identity {
+            session: (!session.is_empty())
+                .then_some(session)
+                .or(parent_identity.session),
+            task: parent_identity.task,
+            agent: Some(id.to_string()),
+            agent_type: Some(agent_type.to_string()),
+        });
+        // A subagent's call phases, waits and processes reach the parent
+        // task's runtime events as soon as they change, not on the next poll.
+        if let Some(parent) = parent {
+            let parent = Arc::downgrade(&parent);
+            runtime.on_change(move || {
+                if let Some(parent) = parent.upgrade() {
+                    parent.changed();
+                }
+            });
+        }
         Arc::new(Live {
             inbox: agent.inbox().clone(),
-            shells: agent.shells().clone(),
+            runtime,
             isolation: super::worktree::current_isolation(),
             workdir: crate::tools::workdir::current(),
             worktree,
@@ -440,29 +504,32 @@ impl Subagents {
         }))
     }
 
-    /// Sends `message` to subagent `id`: one that runs reads it at its next
-    /// step, any other runs again on it, as `loaded` if it was not in
-    /// memory. The run whose report will answer it, and how far that is if
-    /// it was running already.
+    /// Sends `message` to subagent `id` without waiting for its report: one
+    /// that runs reads it from its inbox at its next safe boundary
+    /// (`Delivery::Steer`) or natural turn boundary (`Delivery::Queue`); one
+    /// that is not running starts a new run on it, as `loaded` if it was not
+    /// in memory.
     pub fn send(
         &self,
         id: &str,
         message: String,
+        mode: Delivery,
         loaded: Option<(Agent, Option<Worktree>)>,
-    ) -> Result<(Run, Option<String>)> {
+    ) -> Result<Sent> {
         // Runs start under this lock only.
         let children = self.children.lock().unwrap();
         let child = find(&children, id)?;
         {
             let state = child.state.lock().unwrap();
-            if state.status == Status::Running
-                && let Some(live) = &state.live
-            {
+            if state.status == Status::Running {
+                let Some(live) = &state.live else {
+                    bail!("subagent {id} is running but not loaded; try again in a moment");
+                };
                 child.log(json!({"type": "user", "text": message.as_str()}));
                 // The run takes this lock to finish, so it still reads this.
                 let text = format!("A message from the agent that started you:\n\n{message}");
                 live.inbox
-                    .push_message(vec![json!({"type": "text", "text": text})], None);
+                    .send_message(vec![json!({"type": "text", "text": text})], None, mode);
                 let run = Run {
                     run: state.run,
                     child: child.clone(),
@@ -471,7 +538,7 @@ impl Subagents {
                 if let Some((_, Some(tree))) = loaded {
                     tree.leave();
                 }
-                return Ok((run, Some(progress)));
+                return Ok(Sent::Joined { run, progress });
             }
         }
         check_capacity(&children)?;
@@ -488,12 +555,50 @@ impl Subagents {
         drop(children);
         drop(resting);
         child.save(None);
-        Ok((run, None))
+        Ok(Sent::Started(run))
+    }
+
+    /// Waits for `run` to end, without marking it foreground or stopping it
+    /// if the wait is dropped. A message from the user ends the wait, not
+    /// the run.
+    pub async fn wait(&self, run: &Run) -> WaitOutcome {
+        let child = &run.child;
+        let _waiting = crate::runtime::waiting(vec![child.id.clone()]);
+        let finished = tokio::select! {
+            biased;
+            () = run.finished() => true,
+            () = self.shared.parent.input_wanted() => false,
+        };
+        if !finished {
+            let state = child.state.lock().unwrap();
+            return WaitOutcome::Detached {
+                progress: child.progress(&state),
+            };
+        }
+        let first = self.shared.parent.acknowledge(&run.key());
+        let state = child.state.lock().unwrap();
+        let output = state
+            .output
+            .clone()
+            .filter(|_| first && state.run == run.run);
+        match output {
+            Some(output) => WaitOutcome::Report(ToolOutput {
+                content: format!(
+                    "{}\n\n(agent_id: {} · {})",
+                    output.content,
+                    child.id,
+                    child.progress(&state)
+                ),
+                ..output
+            }),
+            None => WaitOutcome::Claimed,
+        }
     }
 
     /// Waits for the report of `run` and takes it out of the parent's
-    /// inbox. A message from the user ends the wait, not the run. Dropping
-    /// the wait (the user interrupted the turn) stops the run.
+    /// inbox. The run counts as foreground while it waits; a message from
+    /// the user ends the wait, not the run, and dropping the wait (the
+    /// parent's turn was stopped) stops the run.
     pub async fn collect(&self, run: &Run) -> ToolOutput {
         struct StopOnDrop<'a>(Option<&'a Run>);
         impl Drop for StopOnDrop<'_> {
@@ -509,42 +614,22 @@ impl Subagents {
         let child = &run.child;
         child.background.store(false, Ordering::Relaxed);
         let mut stop = StopOnDrop(Some(run));
-        let finished = tokio::select! {
-            biased;
-            () = run.finished() => true,
-            () = self.shared.parent.input_wanted() => false,
-        };
+        let outcome = self.wait(run).await;
         stop.0 = None;
-        if !finished {
-            child.background.store(true, Ordering::Relaxed);
-            let state = child.state.lock().unwrap();
-            return ToolOutput::ok(format!(
-                "Subagent {} goes on in the background ({}), as a message from the user came in. Its report \
-                 arrives in a later message.",
-                child.id,
-                child.progress(&state)
-            ));
-        }
-        let first = self.shared.parent.acknowledge(&run.key());
-        let state = child.state.lock().unwrap();
-        let output = state
-            .output
-            .clone()
-            .filter(|_| first && state.run == run.run);
-        let Some(output) = output else {
-            return ToolOutput::ok(format!(
+        match outcome {
+            WaitOutcome::Report(output) => output,
+            WaitOutcome::Claimed => ToolOutput::ok(format!(
                 "Subagent {} finished; its report went to another call or message.",
                 child.id
-            ));
-        };
-        ToolOutput {
-            content: format!(
-                "{}\n\n(agent_id: {} · {})",
-                output.content,
-                child.id,
-                child.progress(&state)
-            ),
-            ..output
+            )),
+            WaitOutcome::Detached { progress } => {
+                child.background.store(true, Ordering::Relaxed);
+                ToolOutput::ok(format!(
+                    "Subagent {} goes on in the background ({progress}), as a message from the user came in. Its \
+                     report arrives in a later message.",
+                    child.id
+                ))
+            }
         }
     }
 
@@ -608,6 +693,40 @@ impl Subagents {
     /// The latest run of subagent `id`.
     pub(crate) fn latest(&self, id: &str) -> Result<Run> {
         Ok(self.find(id)?.latest())
+    }
+
+    /// The live runtime state (calls, waits, processes, MCP tasks) of each
+    /// subagent that is running or still has live work, for the parent task's
+    /// runtime snapshot and events.
+    pub fn runtime_snapshots(&self) -> Vec<Value> {
+        let children = self.children.lock().unwrap().clone();
+        let mut snapshots = Vec::new();
+        for child in children {
+            let (live, running) = {
+                let state = child.state.lock().unwrap();
+                (state.live.clone(), state.status == Status::Running)
+            };
+            let Some(live) = live else { continue };
+            let snapshot = live.runtime.snapshot();
+            let empty = ["calls", "processes", "tasks"].iter().all(|key| {
+                snapshot
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            });
+            if !running && empty {
+                continue;
+            }
+            let wait = live.runtime.wait();
+            snapshots.push(json!({
+                "id": child.id,
+                "agent_type": child.agent_type,
+                "status": if running { "running" } else { "stopped" },
+                "runtime": snapshot,
+                "wait": wait,
+            }));
+        }
+        snapshots
     }
 
     /// Each subagent's current state, oldest first. Polled, so without the
@@ -713,6 +832,32 @@ fn rest(children: &[Arc<Child>]) -> Vec<Arc<Live>> {
         .filter_map(|c| c.rest())
         .take(over)
         .collect()
+}
+
+/// Waits until the subagent's background work (commands and long-running MCP
+/// tasks) has all finished, so every completion report reaches the model
+/// together in one turn instead of one turn per finished task. A message
+/// from the parent ends the wait early; queued messages and reports do not.
+async fn wait_for_background(live: &Live) {
+    loop {
+        let shells = live.runtime.shells.pending_tasks();
+        let tasks = crate::extensions::mcp::tasks_for(&live.runtime).running();
+        if shells.is_empty() && tasks.is_empty() {
+            return;
+        }
+        let all = async {
+            for shell in &shells {
+                shell.finished().await;
+            }
+            for task in &tasks {
+                task.finished().await;
+            }
+        };
+        tokio::select! {
+            _ = all => {}
+            _ = live.inbox.input_wanted() => return,
+        }
+    }
 }
 
 impl Child {
@@ -824,7 +969,13 @@ impl Child {
             return None;
         }
         let live = state.live.take()?;
-        if live.shells.list().iter().any(|(_, _, running)| *running) {
+        if live
+            .runtime
+            .shells
+            .list()
+            .iter()
+            .any(|(_, _, running)| *running)
+        {
             state.live = Some(live);
             return None;
         }
@@ -864,6 +1015,7 @@ impl Child {
     }
 
     async fn run(self: Arc<Self>, live: Arc<Live>, run: u64, prompt: String) {
+        live.runtime.changed();
         let mut content = vec![json!({"type": "text", "text": prompt})];
         loop {
             let mut agent = live.agent.lock().await;
@@ -910,10 +1062,19 @@ impl Child {
             if superseded(&self.state.lock().unwrap()) {
                 return;
             }
+            if ok {
+                live.runtime.shells.wait_for_activity().await;
+                wait_for_background(&live).await;
+            }
             if !(ok && live.inbox.wants_turn())
                 && let Some(tree) = &live.worktree
             {
-                let busy = live.shells.list().iter().any(|(_, _, running)| *running);
+                let busy = live
+                    .runtime
+                    .shells
+                    .list()
+                    .iter()
+                    .any(|(_, _, running)| *running);
                 output
                     .content
                     .push_str(&format!("\n\n({})", tree.settle(busy)));
@@ -945,6 +1106,7 @@ impl Child {
             self.report(Some(&output));
             self.save(Some(&messages));
             self.changed.notify_waiters();
+            live.runtime.changed();
             return;
         }
     }
@@ -972,6 +1134,11 @@ impl Child {
             }
             state.live.clone()
         };
+        if let Some(live) = &live {
+            live.runtime.shells.stop_pending();
+            live.runtime.mcp_tasks().stop_all();
+            live.runtime.changed();
+        }
         self.log(json!({"type": "note", "text": "已停止"}));
         self.changed.notify_waiters();
         self.report(None);
@@ -1082,6 +1249,7 @@ impl Child {
             "tool_calls": self.tool_calls.load(Ordering::Relaxed),
             "last_call": *self.last_call.lock().unwrap(),
             "seconds": took.as_secs(),
+            "runtime": live.as_ref().map(|l| l.runtime.snapshot()),
             // Where an isolated subagent's changes live, so a frontend can
             // point the user at its branch; null for one working in the
             // conversation's own checkout.

@@ -262,6 +262,10 @@ impl Tool for WebFetchTool {
         input.remove("prompt");
     }
 
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cancel
+    }
+
     async fn run(&self, input: Value) -> ToolOutput {
         let input: Input = parse_input!(input);
         if crate::security::sandbox::active().is_some_and(|s| !s.allows_network()) {

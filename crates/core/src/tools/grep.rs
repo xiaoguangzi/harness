@@ -182,6 +182,10 @@ impl Tool for GrepTool {
         })
     }
 
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cancel
+    }
+
     fn read_only(&self) -> bool {
         true
     }

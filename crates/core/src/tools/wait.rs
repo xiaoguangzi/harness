@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::shells::{Shell, Shells};
 use super::{Tool, ToolOutput, parse_input};
+use crate::extensions::mcp;
 use crate::subagent::runtime::Run;
 
 /// Models tend to look in every second otherwise; the wait ends by itself
@@ -41,6 +42,7 @@ struct Input {
 enum Handle {
     Shell(Arc<Shell>),
     Agent(Run),
+    Mcp(Arc<mcp::Task>),
 }
 
 impl Handle {
@@ -48,6 +50,7 @@ impl Handle {
         match self {
             Self::Shell(shell) => shell.id.clone(),
             Self::Agent(run) => run.child.id.clone(),
+            Self::Mcp(task) => task.id.clone(),
         }
     }
 
@@ -55,6 +58,7 @@ impl Handle {
         match self {
             Self::Shell(shell) => shell.running(),
             Self::Agent(run) => run.running(),
+            Self::Mcp(task) => task.running(),
         }
     }
 
@@ -62,22 +66,37 @@ impl Handle {
         match self {
             Self::Shell(shell) => shell.finished().await,
             Self::Agent(run) => run.finished().await,
+            Self::Mcp(task) => task.finished().await,
         }
     }
 
     /// How it stands. A command's output comes with it. A subagent's report
-    /// is in the inbox already, which the next request takes along.
+    /// is in the inbox already, which the next request takes along. An MCP
+    /// task's result is here and in the inbox; taking it acknowledges the
+    /// inbox report.
     fn result(&self, shells: &Shells) -> Value {
         match self {
             Self::Shell(shell) => {
-                let mut result = shell.result();
+                // Status, output and the completion acknowledgement come
+                // from one lock, so a report is consumed exactly once.
+                let result = shell.result_with_output();
                 if result["status"] != "running" {
-                    result["output"] = json!(shell.take_output());
                     shells.acknowledge(result["task_id"].as_str().unwrap());
                 }
                 result
             }
             Self::Agent(run) => run.standing(),
+            Self::Mcp(task) => {
+                let result = task.result();
+                if matches!(
+                    result["status"].as_str(),
+                    Some("stopped" | "failed" | "completed")
+                ) && let Some(tasks) = mcp::current()
+                {
+                    tasks.acknowledge(&task.id);
+                }
+                result
+            }
         }
     }
 }
@@ -89,16 +108,17 @@ impl Tool for WaitTasksTool {
     }
 
     fn description(&self) -> &str {
-        "Wait for background commands and subagents when you cannot go on without their results. It returns as \
-         soon as they finish, with the output of commands; reports of subagents follow it. A message from the user \
-         or the timeout ends the wait, not the tasks. While there is other work do that instead: results arrive by \
-         themselves. Do not wait for services such as dev servers, which do not end; check that they are ready."
+        "Wait for background commands, subagents and long-running MCP tasks when you cannot go on without \
+         their results. It returns as soon as they finish, with the output of commands and the result of MCP \
+         tasks; reports of subagents follow it. A message from the user or the timeout ends the wait, not the \
+         tasks. While there is other work do that instead: results arrive by themselves. Do not wait for \
+         services such as dev servers, which do not end; check that they are ready."
     }
 
     fn input_schema(&self) -> Value {
         json!({"type": "object", "properties": {
             "task_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 16,
-                "description": "Shell ids from bash and agent_ids from agent. Default: all that run."},
+                "description": "Shell ids from bash, agent_ids from agent, or MCP task ids (mcp_N) from an MCP tool. Default: all that run."},
             "mode": {"type": "string", "enum": ["any", "all"], "description": "Whether to wait for all of them (default) or until any one finishes."},
             "timeout_ms": {"type": "integer", "description": "Default 300000, at least 10000 and at most 600000."}
         }, "additionalProperties": false})
@@ -106,6 +126,10 @@ impl Tool for WaitTasksTool {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cooperate
     }
 
     async fn run(&self, input: Value) -> ToolOutput {
@@ -127,6 +151,14 @@ impl Tool for WaitTasksTool {
                     Ok(shell) => handles.push(Handle::Shell(shell)),
                     Err(e) => return ToolOutput::error(e),
                 }
+            } else if id.starts_with("mcp_") {
+                let Some(tasks) = mcp::current() else {
+                    return ToolOutput::error("MCP tasks only exist within a conversation");
+                };
+                match tasks.get(id) {
+                    Ok(task) => handles.push(Handle::Mcp(task)),
+                    Err(e) => return ToolOutput::error(e),
+                }
             } else if let Some(subagents) = &subagents {
                 match subagents.latest(id) {
                     Ok(run) => handles.push(Handle::Agent(run)),
@@ -140,13 +172,16 @@ impl Tool for WaitTasksTool {
             handles.extend(shells.pending_tasks().into_iter().map(Handle::Shell));
             let runs = subagents.iter().flat_map(|subagents| subagents.running());
             handles.extend(runs.map(Handle::Agent));
+            if let Some(tasks) = mcp::current() {
+                handles.extend(tasks.running().into_iter().map(Handle::Mcp));
+            }
         }
         if handles.is_empty() {
             return ToolOutput::ok("Nothing is running in the background.");
         }
         let waiting = handles.iter().any(Handle::running);
         let _waiting =
-            waiting.then(|| super::progress::waiting(handles.iter().map(Handle::id).collect()));
+            waiting.then(|| crate::runtime::waiting(handles.iter().map(Handle::id).collect()));
         let wait = async {
             match input.mode {
                 Mode::All => {

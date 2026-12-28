@@ -1,88 +1,9 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
-import { once } from "node:events"
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
-import { createInterface } from "node:readline"
 import { describe, test } from "node:test"
-import { setTimeout as delay } from "node:timers/promises"
-import { respond, serve } from "./support/desktop.mjs"
+import { respond } from "./support/desktop.mjs"
+import { begin, call, result, server, texts } from "./support/runtime.mjs"
 
 const ANNOUNCED = "<message-while-working>"
-
-function begin(res) {
-  res.writeHead(200, { "content-type": "text/event-stream" })
-  return event => res.write("data: " + JSON.stringify(event) + "\n\n")
-}
-
-function call(res, id, name, input) {
-  const emit = begin(res)
-  emit({ type: "message_start", message: { content: [] } })
-  emit({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name, input: {} } })
-  emit({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } })
-  emit({ type: "content_block_stop", index: 0 })
-  emit({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { input_tokens: 10, output_tokens: 1 } })
-  emit({ type: "message_stop" })
-  res.end()
-}
-
-// The desktop's server with a scripted model: `steps[n]` answers the n-th request of the conversation.
-async function server(t, steps) {
-  const home = await mkdtemp(join(tmpdir(), "harness-steering-"))
-  const cwd = join(home, "repo")
-  await mkdir(cwd)
-  await mkdir(join(home, ".harness"))
-  const requests = []
-  const base_url = await serve(t, async (req, res) => {
-    let raw = ""
-    for await (const chunk of req) raw += chunk
-    const message = JSON.parse(raw)
-    if (!message.tools?.length) return respond(res, "标题")
-    requests.push(message)
-    const step = steps[requests.length - 1]
-    if (step) step(res, message)
-    else respond(res, "多余的请求")
-  })
-  await writeFile(join(home, ".harness/settings.json"), JSON.stringify({
-    model: "local/test", providers: { local: { protocol: "anthropic", base_url, api_key: "fixture" } },
-    desktop: { tool_mode: "full", full_access: true }, shell: { snapshot: false },
-  }))
-  const child = spawn(resolve("target/debug/harness"), ["--desktop"], {
-    cwd, env: { HOME: home, PATH: process.env.PATH }, stdio: ["ignore", "pipe", "inherit"],
-  })
-  const exited = once(child, "exit")
-  t.after(async () => {
-    child.kill("SIGINT")
-    await exited
-    await rm(home, { recursive: true, force: true })
-  })
-  const [line] = await once(createInterface({ input: child.stdout }), "line")
-  const { url, token } = JSON.parse(line)
-  const headers = { Origin: "app://harness", Authorization: "Bearer " + token, "Content-Type": "application/json", "X-Harness": "1" }
-  const call = async (path, body) => {
-    const res = await fetch(url + "/api/" + path, { method: body ? "POST" : "GET", body: JSON.stringify(body), headers })
-    return { status: res.status, body: await res.json() }
-  }
-  const api = async (path, body) => {
-    const { status, body: data } = await call(path, body)
-    assert.equal(status, 200, JSON.stringify(data))
-    return data
-  }
-  const until = async (what, ready, seconds = 25) => {
-    for (const end = Date.now() + seconds * 1000; Date.now() < end; await delay(50)) {
-      const found = await ready()
-      if (found) return found
-    }
-    assert.fail("timed out waiting for " + what)
-  }
-  const exists = file => access(join(cwd, file)).then(() => true, () => false)
-  const trajectory = async session => (await api(`sessions/${session}/trajectory`)).events
-  return { api, call, until, requests, exists, trajectory }
-}
-
-const texts = message => message.content.filter(block => block.type === "text").map(block => block.text)
-const result = message => JSON.stringify(message.content.find(block => block.type === "tool_result"))
 
 describe("messages sent while a turn runs", { concurrency: true }, () => {
   test("a message frees a long command, is announced last, and is brought up until it is answered", { timeout: 60000 }, async t => {
@@ -163,4 +84,33 @@ describe("messages sent while a turn runs", { concurrency: true }, () => {
     assert.equal((await call(`tasks/${task.id}/messages/${queued[0].id}/withdraw`, {})).status, 409)
     await until("the end", async () => (await api(`tasks/${task.id}`)).status === "idle")
   })
+})
+
+test("steering a partial tool call retains visible text once without executing the incomplete call", { timeout: 15000 }, async t => {
+  let closed = false
+  const { api, until, requests, exists, trajectory } = await server(t, [
+    res => {
+      const emit = begin(res)
+      emit({ type: "message_start", message: { content: [] } })
+      emit({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })
+      emit({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "正在准备调用" } })
+      emit({ type: "content_block_stop", index: 0 })
+      emit({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "incomplete", name: "bash", input: {} } })
+      emit({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"command":"touch forbidden"' } })
+      res.on("close", () => { closed = true })
+    },
+    res => respond(res, "好的，暂停。"),
+  ])
+  const task = await api("tasks", { prompt: "开始处理" })
+  await until("the first request", () => requests.length === 1)
+  await api(`tasks/${task.id}/messages`, { prompt: "先别调用" })
+  await until("the stream to close", () => closed && requests.length >= 2, 4)
+  const history = requests[1].messages
+  assert.deepEqual(texts(history.at(-2)), ["正在准备调用"])
+  assert.equal(history.at(-2).role, "assistant")
+  assert.equal(texts(history.at(-1)).at(-1), "先别调用")
+  assert.doesNotMatch(JSON.stringify(history), /incomplete|forbidden|tool_result/)
+  assert.equal(await exists("forbidden"), false)
+  const events = await trajectory(task.session_id)
+  assert.equal(events.some(e => e.type === "tool_call" && e.id === "incomplete"), false)
 })

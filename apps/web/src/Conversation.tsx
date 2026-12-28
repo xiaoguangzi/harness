@@ -7,6 +7,7 @@ import TurnChanges from "./TurnChanges"
 import { ArtifactCard } from "./workspace/Panel"
 import { usePanel } from "./workspace/state"
 import { browserLabel, Media, ToolActivity } from "./ToolActivity"
+import { waitReason } from "./runtime"
 import { progressLabel } from "./capabilities/TaskActivity"
 import { deliveries } from "./deliveries"
 import { useQuery } from "@tanstack/react-query"
@@ -133,11 +134,12 @@ export function RunStatus({ task, phase, compacting }: { task: Task; phase: stri
     return () => clearInterval(timer)
   }, [])
   const waiting = task.pending_questions || task.pending_permissions
-  const label = waiting ? "等待确认" : compacting ? "正在压缩上下文" : task.status === "waiting" ? "等待中" : "处理中"
+  const reason = waitReason(task.runtime)
+  const label = waiting ? "等待确认" : compacting ? "正在压缩上下文" : reason || (task.status === "waiting" ? "等待中" : "处理中")
   const Tag = waiting ? "button" : "div"
-  return <Tag className="run-status" title={waiting ? "定位待确认的操作" : progressLabel(phase)}
+  return <Tag className="run-status" title={waiting ? "定位待确认的操作" : reason || progressLabel(phase)}
     onClick={waiting ? () => document.querySelector(".log .decision")?.scrollIntoView({ block: "center" }) : undefined}>
-    <Ongoing size={17}/><strong role="status">{label}</strong>
+    <Ongoing size={17}/><strong className="truncate" role="status">{label}</strong>
     {!!task.started && <time>{duration(Math.max(0, Math.floor(now / 1000) - task.started))}</time>}
   </Tag>
 }

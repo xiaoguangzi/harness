@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::runtime::Delivery;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -31,7 +32,7 @@ enum Kind {
     Report(String),
     /// From whoever the agent works for: the user, or for a subagent the
     /// agent that started it.
-    Message,
+    Message(Delivery),
 }
 
 struct Entry {
@@ -50,7 +51,7 @@ impl Entry {
     }
 
     fn is_message(&self) -> bool {
-        matches!(self.kind, Kind::Message)
+        matches!(self.kind, Kind::Message(_))
     }
 }
 
@@ -98,7 +99,11 @@ impl Inbox {
     /// follow it by. `receipt` names its saved copy, which is needed until
     /// the conversation is saved with the message in it.
     pub fn push_message(&self, blocks: Vec<Value>, receipt: Option<i64>) -> u64 {
-        self.enqueue(Kind::Message, blocks, true, receipt)
+        self.send_message(blocks, receipt, Delivery::Steer)
+    }
+
+    pub fn send_message(&self, blocks: Vec<Value>, receipt: Option<i64>, mode: Delivery) -> u64 {
+        self.enqueue(Kind::Message(mode), blocks, true, receipt)
     }
 
     pub fn push_completion(&self, key: String, text: String) {
@@ -146,15 +151,32 @@ impl Inbox {
     /// Resolves once something other than a report wants the model's
     /// attention, which ends a wait for reports.
     pub async fn input_wanted(&self) {
-        self.until(|e| e.wake && !matches!(e.kind, Kind::Report(_)))
-            .await;
+        self.until(|e| {
+            e.wake && !matches!(e.kind, Kind::Report(_) | Kind::Message(Delivery::Queue))
+        })
+        .await;
     }
 
-    /// Resolves once a message waits.
-    pub async fn message_waits(&self) {
-        self.until(Entry::is_message).await;
+    /// Only steering messages request an early boundary. Queued input
+    /// still wakes idle conversations and is delivered in arrival order.
+    pub(crate) async fn steering(&self) -> u64 {
+        self.until(|e| matches!(e.kind, Kind::Message(Delivery::Steer)))
+            .await
     }
 
+    pub(crate) async fn removed(&self, id: u64) {
+        loop {
+            let changed = self.arrived.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.waiting(id) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    #[cfg(test)]
     pub fn has_message(&self) -> bool {
         self.any(Entry::is_message)
     }
@@ -178,13 +200,20 @@ impl Inbox {
         self.queue.lock().unwrap().entries.iter().any(wanted)
     }
 
-    async fn until(&self, wanted: impl Fn(&Entry) -> bool) {
+    async fn until(&self, wanted: impl Fn(&Entry) -> bool) -> u64 {
         loop {
             let arrived = self.arrived.notified();
             tokio::pin!(arrived);
             arrived.as_mut().enable();
-            if self.any(&wanted) {
-                return;
+            if let Some(entry) = self
+                .queue
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|e| wanted(e))
+            {
+                return entry.id;
             }
             arrived.await;
         }
@@ -274,6 +303,10 @@ impl Inbox {
             } else {
                 taken.notes.extend(entry.blocks);
             }
+        }
+        drop(queue);
+        if !taken.ids.is_empty() {
+            self.arrived.notify_waiters();
         }
         taken
     }

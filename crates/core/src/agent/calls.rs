@@ -1,17 +1,18 @@
-//! Running the tool calls of one response: PreToolUse hooks see them all
-//! first, then they run concurrently, each once the permissions let it, and
-//! PostToolUse hooks see each result as it comes.
+//! Each call runs its own hooks, permissions and admission concurrently.
+//! Only transcript assembly is ordered. A slow hook never stalls unrelated
+//! tools; a steer still produces exactly one result for every tool_use.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
+use futures::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 
 use super::{Agent, Observer, show_notices};
 use crate::extensions::hooks::{self, Event, Hooks, Outcome};
+use crate::runtime::{self, Phase};
 use crate::security::permissions::{self, Decision, Permissions, Request};
 use crate::tools::{ToolOutput, ToolRegistry};
 
@@ -36,14 +37,14 @@ impl Activity {
             }
             "bash" => {
                 if let Some(cmd) = input["command"].as_str() {
-                    if crate::tools::bash::inspects_files(cmd).is_some() {
-                        self.lookups += 1;
-                    } else if crate::security::shell::commands(cmd).is_some_and(|parts| {
-                        !parts.is_empty()
-                            && parts
-                                .iter()
-                                .all(|p| crate::security::shell::reads_only(p, false, &|_| false))
-                    }) {
+                    if crate::tools::bash::inspects_files(cmd).is_some()
+                        || crate::security::shell::commands(cmd).is_some_and(|parts| {
+                            !parts.is_empty()
+                                && parts.iter().all(|p| {
+                                    crate::security::shell::reads_only(p, false, &|_| false)
+                                })
+                        })
+                    {
                         self.lookups += 1;
                     } else {
                         self.other = true;
@@ -108,47 +109,20 @@ impl Agent {
         let calls = calls.as_slice();
         // Left over from a round interrupted and not repaired: not this one's.
         self.finished.lock().unwrap().clear();
-        // PreToolUse hooks see every call first; they may refuse one or
-        // change its input.
         let model = self.client.spec();
-        let mut checks = join_all(calls.iter().map(|t| async {
-            let id = t["id"].as_str().unwrap_or("");
-            if invalid.contains_key(id) {
-                return Outcome::default();
-            }
-            self.hooks
-                .pre_tool_use(t["name"].as_str().unwrap_or(""), id, &t["input"], model)
-                .await
-        }))
-        .await;
-        let mut started_at: Vec<Instant> = Vec::with_capacity(calls.len());
-        for (t, check) in calls.iter().zip(&mut checks) {
-            // Hooks written for Claude Code may give its names too.
-            if let Some(input) = &mut check.updated_input {
-                self.tools
-                    .normalize_input(t["name"].as_str().unwrap_or(""), input);
-            }
-            let input = check.updated_input.as_ref().unwrap_or(&t["input"]);
-            started_at.push(Instant::now());
-            observer.on_tool_call_timed(
-                t["id"].as_str().unwrap_or(""),
-                t["name"].as_str().unwrap_or(""),
-                input,
-                crate::protocol::unix_now(),
-            );
-            show_notices(check, observer);
-        }
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         // The calls `code` scripts make, to show as they run.
         let (shown_tx, mut shown_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut batch = runtime::Batch::default();
         let mut running: FuturesUnordered<_> = calls
             .iter()
-            .zip(checks)
             .enumerate()
-            .map(|(i, (call, check))| {
-                let id = call["id"].as_str().unwrap_or("").to_string();
-                let run = self.run_call(call, check, invalid, shown_tx.clone());
-                let run = crate::tools::progress::scope(id, progress_tx.clone(), run);
+            .map(|(i, call)| {
+                let id = call["id"].as_str().unwrap_or("");
+                let name = call["name"].as_str().unwrap_or("");
+                let files = self.tools.file_writes(name, &call["input"]);
+                let run = Box::pin(self.run_call(call, invalid, shown_tx.clone()));
+                let run = batch.schedule(id, name, files, progress_tx.clone(), run);
                 async move { (i, run.await) }
             })
             .collect();
@@ -168,7 +142,7 @@ impl Agent {
                     }
                     None => progress_open = false,
                 },
-                Some((i, done)) = running.next() => {
+                Some((i, (started, done))) = running.next() => {
                     // What a `code` script's calls sent before it ended (in
                     // this same poll, maybe) goes first.
                     while let Ok(nested) = shown_rx.try_recv() {
@@ -180,7 +154,7 @@ impl Agent {
                         t["name"].as_str().unwrap_or(""),
                         &done.output,
                         crate::protocol::unix_now(),
-                        started_at[i].elapsed(),
+                        started.elapsed(),
                     );
                     if let Some(post) = &done.post { show_notices(post, observer); }
                     // Kept for an interrupt before the round ends.
@@ -223,15 +197,25 @@ impl Agent {
             results.push(result);
         }
         if let Some(batch) = batch {
-            let outcome = self
-                .hooks
-                .run(
-                    Event::PostToolBatch,
-                    &[],
-                    json!({"tool_calls": batch}),
-                    model,
+            let outcome = runtime::call("", "PostToolBatch", None, async {
+                runtime::steerable(
+                    Phase::PostHook,
+                    self.hooks.run(
+                        Event::PostToolBatch,
+                        &[],
+                        json!({"tool_calls": batch}),
+                        model,
+                    ),
                 )
-                .await;
+                .await
+            })
+            .await;
+            let outcome = outcome.unwrap_or_else(|| Outcome {
+                context: vec![
+                    "The PostToolBatch hook was skipped because a new instruction arrived.".into(),
+                ],
+                ..Outcome::default()
+            });
             show_notices(&outcome, observer);
             halt = halt.or(outcome.halt);
             for text in outcome.context {
@@ -271,49 +255,64 @@ impl Agent {
         })
     }
 
-    /// Runs `call` unless its streamed input was not valid JSON, its
-    /// PreToolUse hooks (`check`) or the permissions refuse it.
-    /// The calls a `code` script makes go to `shown`.
     async fn run_call(
         &self,
         call: &Value,
-        check: Outcome,
         invalid: &HashMap<String, String>,
         shown: Shown,
-    ) -> Ran {
+    ) -> (Instant, Ran) {
         let (id, name) = (
             call["id"].as_str().unwrap_or(""),
             call["name"].as_str().unwrap_or(""),
         );
-        if let Some(raw) = invalid.get(id) {
-            return Ran::refused(
-                ToolOutput::error(json!({"INVALID_JSON": raw}).to_string()),
-                check,
-            );
-        }
-        let (tools, hooks, permissions, model) = (
-            &self.tools,
-            &self.hooks,
-            &self.permissions,
-            self.client.spec(),
-        );
         let caller = Caller {
-            tools,
-            hooks,
-            permissions,
-            model,
+            tools: &self.tools,
+            hooks: &self.hooks,
+            permissions: &self.permissions,
+            model: self.client.spec(),
             shown,
         };
-        caller.run(id, name, &call["input"], check).await
+        let input = &call["input"];
+        let check = match invalid.get(id) {
+            Some(raw) => Err(json!({"INVALID_JSON": raw}).to_string()),
+            None => caller.prepare(id, name, input).await,
+        };
+        // Publish the hook-normalized input before permission requests or
+        // side effects. Only this call waits for its observer.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let prepared = check.as_ref().ok();
+        let _ = caller.shown.send(CallEvent::Start {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input: prepared
+                .and_then(|c| c.updated_input.as_ref())
+                .unwrap_or(input)
+                .clone(),
+            notices: prepared.map(|c| c.notices.clone()).unwrap_or_default(),
+            ready: tx,
+        });
+        let started = rx.await.unwrap_or_else(|_| Instant::now());
+        let result = match check {
+            Ok(check) => Box::pin(caller.run(id, name, input, check)).await,
+            Err(error) => Ran::refused(ToolOutput::error(error), Outcome::default()),
+        };
+        (started, result)
     }
 }
 
 /// Where the calls a `code` script makes are sent to be shown.
-type Shown = tokio::sync::mpsc::UnboundedSender<NestedEvent>;
+type Shown = tokio::sync::mpsc::UnboundedSender<CallEvent>;
 
 /// A call a `code` script made, for the frontend: it started, a hook has a
 /// notice about it, or it ended.
-enum NestedEvent {
+enum CallEvent {
+    Start {
+        id: String,
+        name: String,
+        input: Value,
+        notices: Vec<String>,
+        ready: tokio::sync::oneshot::Sender<Instant>,
+    },
     // Only copy history when a permitted call actually needs a fork.
     SessionSource(tokio::sync::oneshot::Sender<Option<crate::tools::fork::Source>>),
     AgentBase(tokio::sync::oneshot::Sender<()>),
@@ -335,9 +334,23 @@ enum NestedEvent {
     },
 }
 
-impl NestedEvent {
+impl CallEvent {
     fn handle(self, agent: &Agent, observer: &mut dyn Observer, activity: &mut Activity) {
         match self {
+            Self::Start {
+                id,
+                name,
+                input,
+                notices,
+                ready,
+            } => {
+                let started = Instant::now();
+                observer.on_tool_call_timed(&id, &name, &input, crate::protocol::unix_now());
+                for notice in notices {
+                    observer.on_hook(&notice);
+                }
+                let _ = ready.send(started);
+            }
             Self::SessionSource(tx) => {
                 let _ = tx.send(agent.fork_source());
             }
@@ -388,6 +401,18 @@ struct Caller<'a> {
 }
 
 impl Caller<'_> {
+    async fn prepare(&self, id: &str, name: &str, input: &Value) -> Result<Outcome, String> {
+        let mut check = runtime::admission(
+            Phase::Preparing,
+            self.hooks.pre_tool_use(name, id, input, self.model),
+        )
+        .await?;
+        if let Some(updated) = &mut check.updated_input {
+            self.tools.normalize_input(name, updated);
+        }
+        Ok(check)
+    }
+
     /// Runs the call `id` of `name` with `input` unless its PreToolUse hooks
     /// (`check`) or the permissions refuse it, then its PostToolUse hooks,
     /// whose feedback goes after its output.
@@ -406,18 +431,34 @@ impl Caller<'_> {
             );
         }
         let input = check.updated_input.clone().unwrap_or_else(|| input.clone());
-        if let Err(reason) = self.permitted(name, &input, &check).await {
+        let decision =
+            runtime::admission(Phase::Permission, self.permitted(name, &input, &check)).await;
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(reason) => return Ran::refused(ToolOutput::error(reason), check),
+        };
+        if let Err(reason) = decision {
             if self.hooks.has(Event::PermissionDenied) {
                 let fields = json!({"tool_name": hooks::hook_tool_name(name), "tool_use_id": id,
                     "tool_input": hooks::input_for_hook(name, &input), "reason": reason});
-                self.hooks
-                    .run(
+                let hook = runtime::steerable(
+                    Phase::PostHook,
+                    self.hooks.run(
                         Event::PermissionDenied,
                         &self.hooks.names(name),
                         fields,
                         self.model,
-                    )
-                    .await;
+                    ),
+                )
+                .await;
+                if hook.is_none() {
+                    return Ran::refused(
+                        ToolOutput::error(format!(
+                            "{reason}\n\nThe PermissionDenied hook was skipped because a new instruction arrived."
+                        )),
+                        check,
+                    );
+                }
             }
             return Ran::refused(ToolOutput::error(reason), check);
         }
@@ -439,14 +480,14 @@ impl Caller<'_> {
         // `may_read_for_edit`).
         let source = if name == crate::tools::fork::NAME {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let _ = self.shown.send(NestedEvent::SessionSource(tx));
+            let _ = self.shown.send(CallEvent::SessionSource(tx));
             rx.await.ok().flatten().map(Arc::new)
         } else {
             None
         };
         if crate::subagent::needs_fork_base(name, &input) {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let _ = self.shown.send(NestedEvent::AgentBase(tx));
+            let _ = self.shown.send(CallEvent::AgentBase(tx));
             let _ = rx.await;
         }
         let run = crate::chrome::scope(&session, self.tools.run(name, input.clone()));
@@ -458,18 +499,26 @@ impl Caller<'_> {
             NESTED.scope(nested, run),
         )
         .await;
-        let mut post = self
-            .hooks
-            .post_tool_use(name, id, &input, &output, self.model)
-            .await;
-        if let Some(reason) = halted.lock().unwrap().take() {
-            post.halt = post.halt.or(Some(reason));
-        }
         let event = if output.is_error {
             Event::PostToolUseFailure
         } else {
             Event::PostToolUse
         };
+        let mut post = runtime::steerable(
+            Phase::PostHook,
+            self.hooks.post_tool_use(name, id, &input, &output, self.model),
+        )
+        .await
+        .unwrap_or_else(|| Outcome {
+            context: vec![format!(
+                "The {} hook was skipped because a new instruction arrived after the call finished. The result above stands.",
+                event.as_str()
+            )],
+            ..Outcome::default()
+        });
+        if let Some(reason) = halted.lock().unwrap().take() {
+            post.halt = post.halt.or(Some(reason));
+        }
         if let Some(text) = &post.updated_output {
             output.content = text.clone();
             output.value = None;
@@ -595,12 +644,37 @@ pub(crate) fn may_read_for_edit(path: &std::path::Path) -> bool {
 /// call, under an id of its own. Returns its output, and whether a hook
 /// stopped the turn, which then stops once the `code` call returns.
 /// Refuse calls outside a conversation so hooks and permissions always apply.
+/// `id` and `claim` are made when the script submits the call, in script
+/// declaration order, so same-file calls cannot reorder around hooks.
+pub(crate) fn next_nested_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("code_{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 pub(crate) async fn run_nested(
     tools: &ToolRegistry,
     name: &str,
-    mut input: Value,
+    input: Value,
+    id: String,
+    claim: runtime::FileClaim,
 ) -> (ToolOutput, bool) {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
+    runtime::call(
+        &id,
+        name,
+        None,
+        Box::pin(nested_call(tools, name, input, &id, claim)),
+    )
+    .await
+}
+
+async fn nested_call(
+    tools: &ToolRegistry,
+    name: &str,
+    mut input: Value,
+    id: &str,
+    claim: runtime::FileClaim,
+) -> (ToolOutput, bool) {
+    let _claim = claim.ready().await;
     tools.normalize_input(name, &mut input);
     if tools.get(name).is_none() {
         return (ToolOutput::error(format!("Unknown tool: {name}")), false);
@@ -611,27 +685,32 @@ pub(crate) async fn run_nested(
             false,
         );
     };
-    let id = format!("code_{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let mut check = nested
-        .hooks
-        .pre_tool_use(name, &id, &input, &nested.model)
-        .await;
-    if let Some(updated) = &mut check.updated_input {
-        tools.normalize_input(name, updated);
-    }
-    let shown = check.updated_input.clone().unwrap_or_else(|| input.clone());
+    let id = id.to_owned();
+    let caller = Caller {
+        tools,
+        hooks: &nested.hooks,
+        permissions: &nested.permissions,
+        model: &nested.model,
+        shown: nested.shown.clone(),
+    };
+    let check = caller.prepare(&id, name, &input).await;
+    let shown = check
+        .as_ref()
+        .ok()
+        .and_then(|c| c.updated_input.clone())
+        .unwrap_or_else(|| input.clone());
     let started = Instant::now();
     let parent = nested.parent.clone();
-    let _ = nested.shown.send(NestedEvent::Call {
+    let _ = nested.shown.send(CallEvent::Call {
         parent: parent.clone(),
         id: id.clone(),
         name: name.to_string(),
         input: shown,
         at: crate::protocol::unix_now(),
     });
-    let _ = nested
-        .shown
-        .send(NestedEvent::Notices(check.notices.clone()));
+    if let Ok(check) = &check {
+        let _ = nested.shown.send(CallEvent::Notices(check.notices.clone()));
+    }
     let mut unfinished = Unfinished(Some((
         nested.shown.clone(),
         parent.clone(),
@@ -639,21 +718,16 @@ pub(crate) async fn run_nested(
         name.to_string(),
         started,
     )));
-    let (hooks, permissions, model) = (&nested.hooks, &nested.permissions, nested.model.as_str());
-    let caller = Caller {
-        tools,
-        hooks,
-        permissions,
-        model,
-        shown: nested.shown.clone(),
-    };
     let Ran {
         output,
         check,
         post,
-    } = caller.run(&id, name, &input, check).await;
+    } = match check {
+        Ok(check) => Box::pin(caller.run(&id, name, &input, check)).await,
+        Err(error) => Ran::refused(ToolOutput::error(error), Outcome::default()),
+    };
     unfinished.0 = None;
-    let result = NestedEvent::Result {
+    let result = CallEvent::Result {
         parent,
         id,
         name: name.to_string(),
@@ -663,9 +737,7 @@ pub(crate) async fn run_nested(
     };
     let _ = nested.shown.send(result);
     if let Some(post) = &post {
-        let _ = nested
-            .shown
-            .send(NestedEvent::Notices(post.notices.clone()));
+        let _ = nested.shown.send(CallEvent::Notices(post.notices.clone()));
     }
     let Some(reason) = check.halt.or(post.and_then(|p| p.halt)) else {
         return (output, false);
@@ -684,7 +756,7 @@ impl Drop for Unfinished {
             let output = ToolOutput::error(
                 "Cancelled: the call was interrupted before it finished. Retry it if it is still needed.",
             );
-            let _ = shown.send(NestedEvent::Result {
+            let _ = shown.send(CallEvent::Result {
                 parent,
                 id,
                 name,

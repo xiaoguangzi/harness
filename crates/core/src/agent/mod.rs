@@ -10,7 +10,7 @@ mod steer;
 mod usage;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,11 +25,10 @@ use crate::subagent::Subagents;
 use crate::tools::shells::Shells;
 use crate::tools::{ToolOutput, ToolRegistry};
 
-pub(crate) use calls::{may_read_for_edit, run_nested};
+pub(crate) use calls::{may_read_for_edit, next_nested_id, run_nested};
 pub use compact::{Compaction, is_compacted};
 use compact::{Due, Relief};
 pub use inbox::Inbox;
-pub(crate) use steer::outwaits_command;
 pub use steer::sent_while_working;
 pub use usage::UsageLog;
 
@@ -337,8 +336,7 @@ pub struct Agent {
     /// Subagents this conversation started, kept for follow-ups. Their
     /// reports arrive in `inbox`.
     subagents: Arc<Subagents>,
-    /// Commands `bash` runs in the background for this conversation.
-    shells: Arc<Shells>,
+    runtime: Arc<crate::runtime::Runtime>,
     /// Tokens used so far, shared with the subagents.
     usage: Arc<UsageLog>,
     /// The files changed since each prompt, as they were before, shared
@@ -782,7 +780,7 @@ impl Agent {
             history.clone(),
             hooks.clone(),
         ));
-        let shells = Arc::new(Shells::new(inbox.clone()));
+        let runtime = crate::runtime::Runtime::new(inbox.clone());
         Self {
             last_request: None,
             client,
@@ -796,7 +794,7 @@ impl Agent {
             turn_start: None,
             inbox,
             subagents,
-            shells,
+            runtime,
             usage,
             history,
             checkpoints: true,
@@ -1001,7 +999,11 @@ impl Agent {
     }
 
     pub fn shells(&self) -> &Arc<Shells> {
-        &self.shells
+        &self.runtime.shells
+    }
+
+    pub fn runtime(&self) -> &Arc<crate::runtime::Runtime> {
+        &self.runtime
     }
 
     /// The hooks this conversation runs.
@@ -1117,7 +1119,7 @@ impl Agent {
     pub fn clear(&mut self) {
         self.last_request = None;
         self.subagents.reset();
-        self.shells.reset();
+        self.runtime.shells.reset();
         self.inbox.clear();
         self.messages.clear();
         self.archived_messages.clear();
@@ -1518,10 +1520,10 @@ impl Agent {
                 .chain(content)
                 .collect(),
         ));
-        let (subagents, client, shells) = (
+        let (subagents, client, runtime) = (
             self.subagents.clone(),
             self.client.clone(),
-            self.shells.clone(),
+            self.runtime.clone(),
         );
         let nested = self.hooks.is_subagent();
         let history = self.history.clone();
@@ -1534,9 +1536,7 @@ impl Agent {
                     .scope(Default::default(), self.run_loop(observer)),
             ),
         );
-        let result =
-            crate::session::checkpoint::scope(history, crate::tools::shells::scope(shells, turn))
-                .await;
+        let result = crate::session::checkpoint::scope(history, runtime.scope(turn)).await;
         if result.is_err() {
             // A compaction moves the turn's start.
             let turn_start = self.turn_start.unwrap_or_default();
@@ -1679,6 +1679,21 @@ impl Agent {
         self.context = None;
     }
 
+    fn keep_partial_text(&mut self, partial: String) {
+        let text = json!({"type": "text", "text": partial});
+        if let Some(last) = self.messages.last_mut().filter(|m| m.role == "assistant") {
+            last.content.push(text);
+        } else {
+            self.messages.push(Message {
+                role: "assistant",
+                content: vec![text],
+                source: Some(self.client.spec().into()),
+                at: Some(crate::session::now()),
+            });
+        }
+        self.context = None;
+    }
+
     /// Leaves the history valid after a cancelled turn, keeping what the
     /// user asked for so the model knows the request was cut short. Tool
     /// calls that finished before it get their results; those that never
@@ -1687,24 +1702,9 @@ impl Agent {
         let mut finished = std::mem::take(&mut *self.finished.lock().unwrap());
         self.saved_prefix = 0;
         self.drop_unanswered_server_calls();
-        if let Some(partial) = self
-            .streaming
-            .lock()
-            .unwrap()
-            .take()
-            .filter(|s| !s.is_empty())
-        {
-            let text = json!({"type": "text", "text": partial});
-            if let Some(last) = self.messages.last_mut().filter(|m| m.role == "assistant") {
-                last.content.push(text);
-            } else {
-                self.messages.push(Message {
-                    role: "assistant",
-                    content: vec![text],
-                    source: Some(self.client.spec().into()),
-                    at: Some(crate::session::now()),
-                });
-            }
+        let partial = self.streaming.lock().unwrap().take();
+        if let Some(partial) = partial.filter(|s| !s.is_empty()) {
+            self.keep_partial_text(partial);
             self.messages.push(Message::user(vec![
                 json!({"type": "text", "text": INTERRUPTED}),
             ]));
@@ -2213,8 +2213,8 @@ impl Agent {
         Ok(Some(response))
     }
 
-    /// `None` if a message arrived and the response was still only
-    /// reasoning: the next request takes the message along.
+    /// A steer can close an unfinished stream. Keep visible text but
+    /// never admit a tool based on an incomplete model response.
     async fn request_once(
         &mut self,
         prefix: &RequestPrefix,
@@ -2227,11 +2227,10 @@ impl Agent {
         let mut trace = crate::llm::trace::Trace::new(started);
         let mut first_bytes: Option<Instant> = None;
         let mut partial_usage: Option<Usage> = None;
-        // Whether the response got past its reasoning.
-        let replying = AtomicBool::new(false);
+        let mut text_open = false;
         let mut on_event = |event: StreamEvent| match event {
             StreamEvent::RequestStart => {
-                replying.store(false, Ordering::Relaxed);
+                text_open = false;
                 let at = crate::protocol::unix_now();
                 first_bytes = None;
                 observer.on_request_start_at(at);
@@ -2244,16 +2243,18 @@ impl Agent {
                 observer.on_response_bytes(bytes);
             }
             StreamEvent::TextDelta(text) => {
-                replying.store(true, Ordering::Relaxed);
+                text_open = true;
                 if let Some(partial) = self.streaming.lock().unwrap().as_mut() {
                     partial.push_str(text);
                 }
                 observer.on_text_delta(text);
             }
-            StreamEvent::TextEnd => observer.on_text_end(),
+            StreamEvent::TextEnd => {
+                text_open = false;
+                observer.on_text_end();
+            }
             StreamEvent::ThinkingDelta(text) => observer.on_thinking_delta(text),
             StreamEvent::ToolInputStart(name) => {
-                replying.store(true, Ordering::Relaxed);
                 observer.on_tool_input_start(name);
             }
             StreamEvent::ToolInputDelta(json) => observer.on_tool_input_delta(json),
@@ -2272,7 +2273,6 @@ impl Agent {
                 observer.on_retry_at(error, attempt, max, wait, crate::protocol::unix_now());
             }
             StreamEvent::AdvisorStart(model) => {
-                replying.store(true, Ordering::Relaxed);
                 observer.on_advisor_start(model);
             }
             StreamEvent::AdvisorResult(outcome) => observer.on_advisor_result(&outcome),
@@ -2293,18 +2293,12 @@ impl Agent {
             Some(&attempt),
             &mut trace,
         ));
-        // Reasoning can take minutes. Once the model speaks or writes a
-        // call, the response is worth its end.
-        let interrupted = async {
-            steer::outwaits_reasoning(&self.inbox).await;
-            if replying.load(Ordering::Relaxed) {
-                std::future::pending::<()>().await;
-            }
-        };
+        // Prefer a completed response at the boundary. A partial tool input
+        // is never part of history, so it does not need an invented result.
         let response = tokio::select! {
             biased;
             response = response => Some(response),
-            () = interrupted => None,
+            _ = crate::runtime::steer_after(&self.inbox, Duration::from_secs(1)) => None,
         }
         .transpose();
         for text in attempt.notices.into_inner().unwrap() {
@@ -2343,6 +2337,15 @@ impl Agent {
                 },
             };
             observer.on_request_end(&timing);
+        }
+        if matches!(response, Ok(None)) {
+            if text_open {
+                observer.on_text_end();
+            }
+            let partial = self.streaming.lock().unwrap().take();
+            if let Some(text) = partial.filter(|text| !text.trim().is_empty()) {
+                self.keep_partial_text(text);
+            }
         }
         if let Ok(Some(response)) = &response {
             self.last_request = Some(LastRequest {
@@ -2765,6 +2768,96 @@ mod tests {
         .unwrap();
         let hooked = super::Hooks::with_config(Arc::new(configured));
         assert!(!cacheable_read_call(&tools, &hooked, "read"));
+    }
+
+    #[tokio::test]
+    async fn same_file_edits_keep_model_order_despite_different_hook_latencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("target.txt");
+        std::fs::write(&file, "one").unwrap();
+        let mut tools = ToolRegistry::new();
+        let files = FileTracker::default();
+        tools.register(ReadTool::new(files.clone()));
+        tools.register(crate::tools::EditTool::new(files));
+        let mut agent = make_agent(tools);
+        let config = serde_json::from_value(json!({
+            "PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "if grep -q 'first-op'; then sleep 0.25; fi"}]}]
+        })).unwrap();
+        agent.set_hooks(super::Hooks::with_config(Arc::new(config)));
+        let calls = [
+            tool_use(
+                "first-op",
+                "edit",
+                json!({"file_path": "target.txt", "old_string": "one", "new_string": "two"}),
+            ),
+            tool_use(
+                "second-op",
+                "edit",
+                json!({"path": file, "old_string": "two", "new_string": "three"}),
+            ),
+        ];
+        let mut observer = Recorder::default();
+        let invalid = HashMap::new();
+        let batch = agent.run_calls(&calls, &invalid, &mut observer);
+        let (results, _, _) = crate::tools::workdir::scope(
+            Some(dir.path().to_owned()),
+            agent.runtime.clone().scope(batch),
+        )
+        .await;
+        assert!(
+            results.iter().all(|result| result["is_error"] == false),
+            "{results:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "three");
+        assert_eq!(agent.runtime.snapshot()["calls"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn slow_pre_hook_yields_without_holding_or_reordering_peer_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("peer.txt");
+        std::fs::write(&file, "peer").unwrap();
+        let mut tools = ToolRegistry::new();
+        tools.register(crate::tools::BashTool);
+        tools.register(ReadTool::new(FileTracker::default()));
+        let mut agent = make_agent(tools);
+        let config = serde_json::from_value(json!({
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "touch hook; sleep 15"}]}]
+        })).unwrap();
+        agent.set_hooks(super::Hooks::with_config(Arc::new(config)));
+        let calls = [
+            tool_use("a", "bash", json!({"command": "touch forbidden"})),
+            tool_use("b", "read", json!({"path": file})),
+        ];
+        let mut observer = Recorder::default();
+        let run = async {
+            let invalid = HashMap::new();
+            let batch = agent.run_calls(&calls, &invalid, &mut observer);
+            let steer = async {
+                while !dir.path().join("hook").exists()
+                    || !agent.finished.lock().unwrap().contains_key("b")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                agent
+                    .inbox
+                    .push_message(vec![json!({"type": "text", "text": "change"})], None);
+            };
+            let ((results, _, _), ()) = tokio::join!(batch, steer);
+            assert_eq!(results[0]["tool_use_id"], "a");
+            assert_eq!(results[0]["is_error"], true);
+            assert!(results[0]["content"].as_str().unwrap().contains("Not run"));
+            assert_eq!(results[1]["tool_use_id"], "b");
+            assert_eq!(results[1]["is_error"], false);
+            assert!(!dir.path().join("forbidden").exists());
+        };
+        let scoped = crate::tools::workdir::scope(
+            Some(dir.path().to_owned()),
+            agent.runtime.clone().scope(run),
+        );
+        tokio::time::timeout(Duration::from_secs(5), scoped)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

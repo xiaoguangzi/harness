@@ -5,19 +5,23 @@
 //! conversation's inbox. They outlive the turn that started them; clearing
 //! or dropping the conversation kills them.
 
-use std::sync::{Arc, Mutex};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::Notify;
-use tokio::task::AbortHandle;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use super::bash::{KillGroup, PIPE_GRACE, spawn};
+use super::bash::spawn;
 use super::{Tool, ToolOutput, parse_input};
 use crate::agent::Inbox;
+use crate::runtime::Runtime;
+use crate::runtime::process::{PIPE_GRACE, Process, WaitResult};
 
 /// Background commands of one conversation that may run at once.
 const MAX_RUNNING: usize = 8;
@@ -27,6 +31,12 @@ const MAX_KEPT: usize = 16;
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 /// Output `bash_output` returns at once: the newest part of what is new.
 const MAX_OUTPUT_BYTES: usize = 30_000;
+/// Once output no longer fits in memory it is also written to a private log
+/// file, up to this many bytes, so the dropped part stays recoverable.
+const MAX_LOG_BYTES: usize = 64 << 20;
+/// Logs not changed for this long are removed, once per process, when the
+/// first log is created.
+const LOG_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -36,26 +46,18 @@ pub enum Kind {
     Service,
 }
 
-tokio::task_local! {
-    static CURRENT: Arc<Shells>;
-}
-
-/// Runs `future`, a turn of the conversation that owns `shells`, so the
-/// background commands it starts and reads are that conversation's.
-pub async fn scope<F: Future>(shells: Arc<Shells>, future: F) -> F::Output {
-    CURRENT.scope(shells, future).await
-}
-
-/// The background commands of the conversation whose turn is running.
 pub fn current() -> Option<Arc<Shells>> {
-    CURRENT.try_with(Clone::clone).ok()
+    crate::runtime::current().map(|r| r.shells.clone())
 }
 
 /// One conversation's background commands.
 pub struct Shells {
     /// Where a command that exits by itself is reported.
-    inbox: Arc<Inbox>,
+    pub(crate) inbox: Arc<Inbox>,
+    slots: Arc<Semaphore>,
     state: Mutex<List>,
+    /// The conversation runtime this table belongs to, for change events.
+    runtime: OnceLock<Weak<Runtime>>,
 }
 
 #[derive(Default)]
@@ -64,28 +66,18 @@ struct List {
     started: usize,
 }
 
-impl List {
-    fn has_room(&self) -> bool {
-        self.shells.iter().filter(|s| s.running()).count() < MAX_RUNNING
-    }
-}
-
-/// A running command and what it holds.
-pub(super) struct Foreground {
-    pub child: tokio::process::Child,
-    pub sandboxed: Option<crate::security::sandbox::Guard>,
-    pub execution: super::scheduling::Guard,
-    pub started: Instant,
-}
-
 pub(crate) struct Shell {
     pub(crate) id: String,
     command: String,
     started: Instant,
     state: Mutex<ShellState>,
-    handle: Mutex<Option<AbortHandle>>,
+    /// Wakes the watcher task to stop the process group itself, rather than
+    /// aborting it while it may still be draining the pipes.
+    stop: Notify,
     kind: Kind,
     changed: Notify,
+    /// Weak runtime, to publish process table changes without holding locks.
+    runtime: Weak<Runtime>,
 }
 
 struct ShellState {
@@ -95,21 +87,67 @@ struct ShellState {
     /// Bytes of the whole output `bash_output` has returned.
     read: usize,
     status: Status,
+    /// Full output, created once `output` starts dropping its front.
+    log: Option<Log>,
+    /// Whether creating the log failed; do not retry on every chunk.
+    log_failed: bool,
+}
+
+/// A large output's whole text, readable by its owner only.
+struct Log {
+    path: PathBuf,
+    file: std::fs::File,
+    written: usize,
+    truncated: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
     Running,
+    /// Still active. Some(wake) requests a user-facing report after reaping.
+    Stopping(Option<bool>),
     /// The exit code; `None` when a signal ended it.
     Exited(Option<i32>),
+    TimedOut,
     Killed,
+}
+
+impl Status {
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Stopping(_))
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let path = state.log.take().map(|log| log.path);
+        drop(state);
+        if let Some(path) = path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl Shells {
     pub fn new(inbox: Arc<Inbox>) -> Self {
         Self {
             inbox,
+            slots: Arc::new(Semaphore::new(MAX_RUNNING)),
             state: Mutex::new(List::default()),
+            runtime: OnceLock::new(),
+        }
+    }
+
+    /// Ties this table to its conversation runtime, so process starts and
+    /// endings reach runtime listeners without a poll.
+    pub(crate) fn attach_runtime(&self, runtime: &Weak<Runtime>) {
+        let _ = self.runtime.set(runtime.clone());
+    }
+
+    fn notify_runtime(&self) {
+        if let Some(runtime) = self.runtime.get().and_then(Weak::upgrade) {
+            runtime.changed();
         }
     }
 
@@ -120,101 +158,84 @@ impl Shells {
         kind: Kind,
         execution: super::scheduling::Guard,
     ) -> Result<String, String> {
-        let mut list = self.state.lock().unwrap();
-        if !list.has_room() {
-            return Err(format!(
-                "{MAX_RUNNING} background commands are already running; stop one with kill_shell first"
-            ));
-        }
+        let permit = self.slots.clone().try_acquire_owned().map_err(|_| format!(
+            "{MAX_RUNNING} background commands are already running; stop one with kill_shell first"
+        ))?;
         let (child, sandboxed) = spawn(command)?;
-        Ok(self.watch(
-            &mut list,
+        Ok(self.adopt(
             command,
             kind,
-            Foreground {
-                child,
-                sandboxed,
-                execution,
-                started: Instant::now(),
-            },
+            Process::new(child, sandboxed, execution, None),
+            permit,
         ))
     }
 
-    /// Takes over a command that runs in the foreground, with what it holds
-    /// and its pipes; returns its id. The output so far is the caller's.
-    pub(super) fn adopt(&self, command: &str, running: Foreground) -> String {
-        self.watch(
-            &mut self.state.lock().unwrap(),
-            command,
-            Kind::Task,
-            running,
-        )
+    pub(crate) async fn reserve(&self) -> OwnedSemaphorePermit {
+        self.slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("session slots are never closed")
     }
 
-    /// Resolves when a command should leave the foreground: a message has
-    /// waited for it long enough, and there is room for it here.
-    pub(super) async fn foreground_wanted(&self) {
-        crate::agent::outwaits_command(&self.inbox).await;
-        if !self.state.lock().unwrap().has_room() {
-            std::future::pending::<()>().await;
-        }
-    }
-
-    fn watch(&self, list: &mut List, command: &str, kind: Kind, running: Foreground) -> String {
-        let Foreground {
-            child,
-            sandboxed: guard,
-            mut execution,
-            started,
-        } = running;
+    pub(crate) fn adopt(
+        &self,
+        command: &str,
+        kind: Kind,
+        mut process: Process,
+        permit: OwnedSemaphorePermit,
+    ) -> String {
+        let mut list = self.state.lock().unwrap();
         list.started += 1;
         let shell = Arc::new(Shell {
             id: format!("shell_{}", list.started),
             command: command.to_string(),
-            started,
+            started: process.started,
             state: Mutex::new(ShellState {
                 output: Vec::new(),
                 dropped: 0,
                 read: 0,
                 status: Status::Running,
+                log: None,
+                log_failed: false,
             }),
-            handle: Mutex::new(None),
+            stop: Notify::new(),
             kind,
             changed: Notify::new(),
+            runtime: self.runtime.get().cloned().unwrap_or_default(),
         });
-        // Calls that wait for what it holds are told so, rather than hang.
-        execution.held_in_background(format!(
-            "{} (`{}`)",
-            shell.id,
-            crate::util::ellipsize(command, 80)
-        ));
+        // Only a stable id crosses a conversation boundary, never command text.
+        process.background(shell.id.clone());
         let watched = shell.clone();
         let inbox = self.inbox.clone();
-        let task = tokio::spawn(async move {
-            let _execution = execution;
-            let _guard = guard;
-            watched.watch(child, &inbox).await;
+        tokio::spawn(async move {
+            watched.watch(process, &inbox, permit).await;
         });
-        *shell.handle.lock().unwrap() = Some(task.abort_handle());
         list.shells.push(shell.clone());
-        // Forget the oldest finished commands beyond the limit.
-        while list
-            .shells
-            .iter()
-            .filter(|s| s.status() != Status::Running)
-            .count()
-            > MAX_KEPT
-        {
-            let Some(i) = list
-                .shells
-                .iter()
-                .position(|s| s.status() != Status::Running)
-            else {
+        Self::prune(&mut list);
+        let id = shell.id.clone();
+        drop(list);
+        self.notify_runtime();
+        id
+    }
+
+    /// Forgets the oldest finished commands beyond the history limit.
+    fn prune(list: &mut List) {
+        while list.shells.iter().filter(|s| !s.running()).count() > MAX_KEPT {
+            let Some(i) = list.shells.iter().position(|s| !s.running()) else {
                 break;
             };
             list.shells.remove(i);
         }
-        shell.id.clone()
+    }
+
+    /// Forgets every command that has ended; returns how many there were.
+    /// Their logs are removed with them.
+    pub fn clear_finished(&self) -> usize {
+        let mut list = self.state.lock().unwrap();
+        let before = list.shells.len();
+        list.shells.retain(|s| s.running());
+        before - list.shells.len()
     }
 
     pub(crate) fn get(&self, id: &str) -> Result<Arc<Shell>, String> {
@@ -234,43 +255,35 @@ impl Shells {
 
     /// Kills every command still running; returns how many there were.
     pub fn kill_all(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .shells
-            .iter()
-            .filter(|shell| shell.kill())
-            .count()
+        // Kills happen outside the table lock: their runtime notifications
+        // read the snapshot, which locks the table.
+        let shells = self.state.lock().unwrap().shells.clone();
+        shells.iter().filter(|shell| shell.kill(None)).count()
     }
 
-    /// Kills the command `id` for the user (`/stop`), telling the model with
-    /// its next request; false if it had ended already.
+    /// Kills the command `id` for the user (`/stop`), telling the model at
+    /// its next request or, when idle, by starting a turn; false if it had
+    /// ended already.
     pub fn stop(&self, id: &str) -> Result<bool, String> {
+        self.stop_for_user(id, true)
+    }
+
+    pub fn stop_for_user(&self, id: &str, wake: bool) -> Result<bool, String> {
         let shell = self.get(id)?;
-        let killed = shell.kill();
-        if killed {
-            self.inbox.push(format!("<shell-notification>\nThe user stopped background command {}.\n</shell-notification>", shell.id), false);
-        }
+        Ok(shell.kill(Some(wake)))
+    }
+
+    /// Wait for the same watcher even if another caller requested the stop.
+    pub async fn stop_and_wait(&self, id: &str, wake: bool) -> Result<bool, String> {
+        let shell = self.get(id)?;
+        let killed = shell.kill(Some(wake));
+        shell.finished().await;
         Ok(killed)
     }
 
-    /// Kills every running command for the user (`/stop`), telling the
-    /// model; returns how many there were.
     pub fn stop_all(&self) -> usize {
-        let list = self.state.lock().unwrap();
-        let stopped: Vec<&str> = list
-            .shells
-            .iter()
-            .filter(|s| s.kill())
-            .map(|s| s.id.as_str())
-            .collect();
-        if !stopped.is_empty() {
-            self.inbox.push(
-                format!("<shell-notification>\nThe user stopped background commands {}.\n</shell-notification>", stopped.join(", ")),
-                false,
-            );
-        }
-        stopped.len()
+        let shells = self.state.lock().unwrap().shells.clone();
+        shells.iter().filter(|s| s.kill(Some(true))).count()
     }
 
     /// Kills every command and forgets them, for a new conversation.
@@ -281,17 +294,41 @@ impl Shells {
 
     /// `(id, command, running)` for each command, oldest first.
     pub fn list(&self) -> Vec<(String, String, bool)> {
+        let mut list = self.state.lock().unwrap();
+        Self::prune(&mut list);
+        list.shells
+            .iter()
+            .map(|s| (s.id.clone(), s.command.clone(), s.running()))
+            .collect()
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<Value> {
         let list = self.state.lock().unwrap();
         list.shells
             .iter()
+            .filter(|s| s.running())
             .map(|s| {
-                (
-                    s.id.clone(),
-                    s.command.clone(),
-                    s.status() == Status::Running,
-                )
+                json!({
+                    "id": s.id, "command": crate::util::ellipsize(&s.command, 160),
+                    "service": s.kind == Kind::Service,
+                    "elapsed_ms": s.started.elapsed().as_millis() as u64,
+                })
             })
             .collect()
+    }
+
+    /// A child agent has no frontend to wake its turn when a task ends.
+    /// Services do not delay completion. A message can always break this wait.
+    pub(crate) async fn wait_for_activity(&self) {
+        while !self.inbox.wants_turn() {
+            let Some(shell) = self.pending_tasks().into_iter().next() else {
+                return;
+            };
+            tokio::select! {
+                _ = self.inbox.wanted() => return,
+                _ = shell.finished() => {}
+            }
+        }
     }
 
     pub fn pending(&self) -> usize {
@@ -315,12 +352,10 @@ impl Shells {
     }
 
     pub fn stop_pending(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .shells
+        let shells = self.state.lock().unwrap().shells.clone();
+        shells
             .iter()
-            .filter(|s| s.kind == Kind::Task && s.kill())
+            .filter(|s| s.kind == Kind::Task && s.kill(None))
             .count()
     }
 
@@ -330,11 +365,6 @@ impl Shells {
 
     pub async fn input_wanted(&self) {
         self.inbox.input_wanted().await;
-    }
-
-    /// Resolves once a message for the model waits.
-    pub(super) async fn message_waits(&self) {
-        self.inbox.message_waits().await;
     }
 }
 
@@ -346,7 +376,13 @@ impl Drop for Shells {
 
 impl Shell {
     pub(crate) fn running(&self) -> bool {
-        self.status() == Status::Running
+        self.status().active()
+    }
+
+    fn notify_runtime(&self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.changed();
+        }
     }
 
     pub(crate) async fn finished(&self) {
@@ -361,61 +397,109 @@ impl Shell {
         }
     }
 
-    pub(crate) fn result(&self) -> Value {
-        let state = self.state.lock().unwrap();
+    /// The status, exit code and (once ended) output, read under one lock so
+    /// that an explicit collection acknowledges exactly the completion it saw.
+    pub(crate) fn result_with_output(&self) -> Value {
+        let mut state = self.state.lock().unwrap();
         let (status, code) = match state.status {
-            Status::Running => ("running", None),
+            Status::Running | Status::Stopping(_) => ("running", None),
             Status::Exited(Some(0)) => ("completed", Some(0)),
             Status::Exited(code) => ("failed", code),
+            Status::TimedOut => ("timed_out", None),
             Status::Killed => ("stopped", None),
         };
-        json!({"task_id": self.id, "status": status, "exit_code": code})
+        let mut result = json!({"task_id": self.id, "status": status, "exit_code": code});
+        if !state.status.active() {
+            result["output"] = json!(state.format_output(&self.id, self.started));
+        }
+        result
     }
     fn status(&self) -> Status {
         self.state.lock().unwrap().status
     }
 
-    /// Collects the output until the command exits, then reports it.
-    async fn watch(&self, mut child: tokio::process::Child, inbox: &Inbox) {
-        // Killing the command (aborting this task) kills what it started.
-        let mut group = KillGroup(child.id());
-        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    /// Collects the output until the command exits, then reports it exactly
+    /// once. A stop request wakes this task instead of aborting it, so the
+    /// process group is killed and the pipes are drained before anyone is
+    /// told the command ended.
+    async fn watch(&self, mut process: Process, inbox: &Inbox, permit: OwnedSemaphorePermit) {
+        let (stdout, stderr) = (process.child().stdout.take(), process.child().stderr.take());
         let mut reading =
             std::pin::pin!(async { tokio::join!(self.pump(stdout), self.pump(stderr)) });
         let mut read_done = false;
-        let status = loop {
-            tokio::select! {
-                _ = &mut reading, if !read_done => read_done = true,
-                status = child.wait() => break status,
+        let mut waited: Option<WaitResult> = None;
+        loop {
+            let stop = self.stop.notified();
+            tokio::pin!(stop);
+            // Register before checking the status, so a kill racing with the
+            // start of this task is not missed.
+            stop.as_mut().enable();
+            if self.status() != Status::Running {
+                break;
             }
-        };
-        // Jobs it left running are the command's intent; leave them be, and
-        // only wait a moment for them to let go of the pipes.
-        group.0 = None;
+            if read_done {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    status = process.wait() => {
+                        waited = Some(status);
+                        break;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    _ = &mut reading => read_done = true,
+                    status = process.wait() => {
+                        waited = Some(status);
+                        break;
+                    }
+                }
+            }
+        }
+        if !matches!(waited, Some(Ok(Ok(_)))) {
+            process.terminate().await;
+        }
         if !read_done {
             let _ = tokio::time::timeout(PIPE_GRACE, reading).await;
         }
-        let code = status.ok().and_then(|s| s.code());
-        let how = match code {
-            Some(code) => format!("exited with code {code}"),
-            None => "was ended by a signal".to_string(),
-        };
+        drop(process);
+
         let mut state = self.state.lock().unwrap();
-        if state.status != Status::Running {
-            return;
-        }
-        state.status = Status::Exited(code);
-        inbox.push_completion(
-            self.id.clone(),
-            format!(
-                "<shell-notification>\nBackground command {} (`{}`) {how}. Read its output with bash_output.\n\
-                 </shell-notification>",
-                self.id,
-                crate::util::ellipsize(&self.command, 200)
-            ),
-        );
+        let user_stop = match state.status {
+            Status::Stopping(wake) => {
+                state.status = Status::Killed;
+                wake
+            }
+            _ => {
+                let (status, how) = match waited.expect("only a requested stop skips wait") {
+                    Err(_) => (Status::TimedOut, "timed out".to_string()),
+                    Ok(status) => {
+                        let code = status.ok().and_then(|s| s.code());
+                        let how = match code {
+                            Some(code) => format!("exited with code {code}"),
+                            None => "was ended by a signal".to_string(),
+                        };
+                        (Status::Exited(code), how)
+                    }
+                };
+                state.status = status;
+                inbox.push_completion(
+                    self.id.clone(),
+                    format!("<shell-notification>\nBackground command {} (`{}`) {how}. Read its output with bash_output.\n</shell-notification>",
+                        self.id, crate::util::ellipsize(&self.command, 200)),
+                );
+                None
+            }
+        };
+        drop(permit);
         drop(state);
+        if let Some(wake) = user_stop {
+            inbox.push(format!("<shell-notification>\nThe user stopped background command {}.\n</shell-notification>", self.id), wake);
+        }
         self.changed.notify_waiters();
+        self.notify_runtime();
     }
 
     /// Appends a stream to the output as it arrives.
@@ -428,54 +512,122 @@ impl Shell {
                 Ok(n) => n,
             };
             let mut state = self.state.lock().unwrap();
-            state.output.extend_from_slice(&buf[..n]);
-            let excess = state.output.len().saturating_sub(MAX_BUFFER_BYTES);
-            if excess > 0 {
-                state.output.drain(..excess);
-                state.dropped += excess;
-            }
+            state.push(&buf[..n]);
         }
     }
 
-    /// Kills the command if it still runs; returns whether it did.
-    fn kill(&self) -> bool {
+    /// Kills the command if it still runs; returns whether it did. The
+    /// watcher task kills the process group and drains the pipes; it is
+    /// woken here rather than aborted so no output or cleanup is lost.
+    fn kill(&self, report: Option<bool>) -> bool {
         {
             let mut state = self.state.lock().unwrap();
             if state.status != Status::Running {
                 return false;
             }
-            state.status = Status::Killed;
+            state.status = Status::Stopping(report);
         }
-        if let Some(handle) = self.handle.lock().unwrap().take() {
-            handle.abort();
-        }
-        self.changed.notify_waiters();
+        self.stop.notify_waiters();
+        self.notify_runtime();
         true
     }
 
-    /// The status, and the output since the last call (its newest part if
-    /// there is too much).
-    pub(crate) fn take_output(&self) -> String {
+    /// The output since the last call (its newest part if there is too
+    /// much), and whether the command has ended, read under one lock.
+    pub(crate) fn take_output(&self) -> (String, bool) {
         let mut state = self.state.lock().unwrap();
-        let end = state.dropped + state.output.len();
-        let from = state.read.max(state.dropped);
-        let mut skipped = from - state.read;
-        let new = String::from_utf8_lossy(&state.output[from - state.dropped..]).into_owned();
-        state.read = end;
+        let finished = !state.status.active();
+        (state.format_output(&self.id, self.started), finished)
+    }
+}
+
+impl ShellState {
+    /// Appends output to the bounded window, persisting the whole text to a
+    /// log file once the window starts dropping bytes.
+    fn push(&mut self, bytes: &[u8]) {
+        if self.log.is_none()
+            && !self.log_failed
+            && self.output.len() + bytes.len() > MAX_BUFFER_BYTES
+        {
+            match create_log() {
+                Ok((file, path)) => {
+                    self.log = Some(Log {
+                        path,
+                        file,
+                        written: 0,
+                        truncated: false,
+                    });
+                }
+                Err(_) => self.log_failed = true,
+            }
+            if self.log.is_some() {
+                // Everything still in memory predates the log: write it first.
+                let earlier = std::mem::take(&mut self.output);
+                self.write_log(&earlier);
+                self.output = earlier;
+            }
+        }
+        self.write_log(bytes);
+        self.output.extend_from_slice(bytes);
+        let excess = self.output.len().saturating_sub(MAX_BUFFER_BYTES);
+        if excess > 0 {
+            self.output.drain(..excess);
+            self.dropped += excess;
+        }
+    }
+
+    fn write_log(&mut self, bytes: &[u8]) {
+        let Some(log) = &mut self.log else { return };
+        if log.truncated {
+            return;
+        }
+        let room = MAX_LOG_BYTES.saturating_sub(log.written);
+        let n = bytes.len().min(room);
+        if n > 0 && log.file.write_all(&bytes[..n]).is_err() {
+            log.truncated = true;
+            return;
+        }
+        log.written += n;
+        if n < bytes.len() {
+            log.truncated = true;
+        }
+    }
+
+    /// The status, and the output since the last read (its newest part if
+    /// there is too much).
+    fn format_output(&mut self, id: &str, started: Instant) -> String {
+        let end = self.dropped + self.output.len();
+        let from = self.read.max(self.dropped);
+        let mut skipped = from - self.read;
+        let new = String::from_utf8_lossy(&self.output[from - self.dropped..]).into_owned();
+        self.read = end;
         let mut cut = new.len().saturating_sub(MAX_OUTPUT_BYTES);
         while !new.is_char_boundary(cut) {
             cut += 1;
         }
         skipped += cut;
-        let status = match state.status {
-            Status::Running => format!("running for {}s", self.started.elapsed().as_secs()),
+        let status = match self.status {
+            Status::Stopping(_) => "stopping".into(),
+            Status::Running => format!("running for {}s", started.elapsed().as_secs()),
             Status::Exited(Some(code)) => format!("exited with code {code}"),
             Status::Exited(None) => "ended by a signal".to_string(),
+            Status::TimedOut => "timed out".to_string(),
             Status::Killed => "killed".to_string(),
         };
-        let mut text = format!("[{}: {status}]\n", self.id);
+        let log = self
+            .log
+            .as_ref()
+            .map(|log| (log.path.clone(), log.truncated));
+        let mut text = format!("[{id}: {status}]\n");
         if skipped > 0 {
-            text.push_str(&format!("... [{skipped} earlier bytes not shown]\n"));
+            match log {
+                Some((path, truncated)) => text.push_str(&format!(
+                    "... [{skipped} earlier bytes not shown; full log{}: {}]\n",
+                    if truncated { " (truncated)" } else { "" },
+                    path.display()
+                )),
+                None => text.push_str(&format!("... [{skipped} earlier bytes not shown]\n")),
+            }
         }
         match &new[cut..] {
             "" => text.push_str("(no new output)"),
@@ -483,6 +635,61 @@ impl Shell {
         }
         text
     }
+}
+
+/// `$TMPDIR/harness-<uid>/shell-logs`, readable by its owner only.
+fn log_dir() -> std::io::Result<PathBuf> {
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let dir = std::env::temp_dir()
+        .join(format!("harness-{uid}"))
+        .join("shell-logs");
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            dir.parent().unwrap_or(&dir),
+            std::fs::Permissions::from_mode(0o700),
+        );
+    }
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| remove_older(&dir, LOG_KEPT_FOR));
+    Ok(dir)
+}
+
+/// Removes the files in `dir` not changed for `age`.
+fn remove_older(dir: &std::path::Path, age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok());
+        if old.is_some_and(|elapsed| elapsed > age) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A new log file, created readable by its owner only.
+fn create_log() -> std::io::Result<(std::fs::File, PathBuf)> {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let name = format!(
+        "{}-{}.log",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let path = log_dir()?.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok((options.open(&path)?, path))
 }
 
 fn shells() -> Result<Arc<Shells>, ToolOutput> {
@@ -514,7 +721,7 @@ impl Tool for BashOutputTool {
     }
 
     fn description(&self) -> &str {
-        "Read what a background command (started with bash `run_in_background`) printed since the \
+        "Read what a background Bash or SSH command printed since the \
          last bash_output call for it, stdout and stderr together, with its status: running, or \
          its exit code. Only the newest 30000 bytes of new output are returned."
     }
@@ -540,8 +747,11 @@ impl Tool for BashOutputTool {
         };
         match shells.get(&input.shell_id) {
             Ok(shell) => {
-                let output = shell.take_output();
-                if !shell.running() {
+                // Status and output are read under one lock: acknowledge
+                // exactly when this read saw the terminal state, so the
+                // completion notification is neither lost nor duplicated.
+                let (output, finished) = shell.take_output();
+                if finished {
                     shells.acknowledge(&shell.id);
                 }
                 ToolOutput::ok(output)
@@ -561,7 +771,7 @@ impl Tool for KillShellTool {
     }
 
     fn description(&self) -> &str {
-        "Stop a background command started with bash `run_in_background`, and the processes it \
+        "Stop a background Bash or SSH command, and the processes it \
          started. Its output stays readable with bash_output."
     }
 
@@ -585,9 +795,71 @@ impl Tool for KillShellTool {
             Ok(shell) => shell,
             Err(e) => return ToolOutput::error(e),
         };
-        match shell.kill() {
+        let stopped = shell.kill(None);
+        shell.finished().await;
+        match stopped {
             true => ToolOutput::ok(format!("Killed {}", shell.id)),
             false => ToolOutput::ok(format!("{} had already ended", shell.id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> ShellState {
+        ShellState {
+            output: Vec::new(),
+            dropped: 0,
+            read: 0,
+            status: Status::Running,
+            log: None,
+            log_failed: false,
+        }
+    }
+
+    #[test]
+    fn large_output_keeps_a_full_log_and_each_read_advances_once() {
+        let mut state = state();
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..20 {
+            state.push(&chunk);
+        }
+        assert_eq!(state.output.len(), MAX_BUFFER_BYTES);
+        assert!(state.dropped > 0);
+        let log = state
+            .log
+            .as_ref()
+            .expect("a log file once the window drops bytes");
+        let path = log.path.clone();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len() as usize,
+            20 * 64 * 1024
+        );
+
+        let first = state.format_output("shell_1", Instant::now());
+        assert!(first.contains("earlier bytes not shown"));
+        assert!(first.contains(&path.display().to_string()));
+        let second = state.format_output("shell_1", Instant::now());
+        assert!(second.contains("(no new output)"));
+        assert!(!second.contains("earlier bytes"));
+
+        state.status = Status::Exited(Some(0));
+        let done = state.format_output("shell_1", Instant::now());
+        assert!(done.contains("exited with code 0"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn small_output_stays_in_memory_without_a_log() {
+        let mut state = state();
+        state.push(b"hello\n");
+        assert!(state.log.is_none());
+        let text = state.format_output("shell_1", Instant::now());
+        assert!(text.contains("running for"));
+        assert!(text.contains("hello\n"));
+        let again = state.format_output("shell_1", Instant::now());
+        assert!(again.contains("(no new output)"));
     }
 }

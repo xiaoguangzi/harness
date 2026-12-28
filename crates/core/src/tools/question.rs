@@ -110,23 +110,21 @@ impl Tool for AskUserQuestionTool {
         true
     }
 
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cooperate
+    }
+
     async fn run(&self, input: Value) -> ToolOutput {
         let request: Request = parse_input!(input);
         if let Err(e) = request.validate() {
             return ToolOutput::error(e);
         }
         let (asker, agent) = FRONTEND.try_with(Clone::clone).unwrap_or_default();
-        let message = async {
-            match super::shells::current() {
-                Some(shells) => shells.message_waits().await,
-                None => std::future::pending().await,
-            }
-        };
         let answer = match asker {
             Some(asker) => tokio::select! {
                 biased;
                 answer = asker.question(&request, agent.as_deref()) => answer,
-                () = message => {
+                () = crate::runtime::steering() => {
                     return ToolOutput::ok(json!({"status": "superseded", "message":
                         "A message came in instead of a choice. Read it before you decide anything; it may answer the question."}).to_string());
                 }

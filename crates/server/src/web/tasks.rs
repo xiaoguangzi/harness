@@ -29,6 +29,7 @@ use crate::subagent::worktree::Worktree;
 use crate::subagent::{AgentDef, Forks, Subagents};
 use crate::tools::shells::Shells;
 use crate::tools::{BrowserMode, FileTracker, ToolMode, ToolOutput};
+use harness_core::runtime::{Delivery, Identity, Runtime};
 
 /// Tool results are cut to this many bytes in events; the model still gets
 /// the full result.
@@ -51,6 +52,79 @@ fn context_json(used: u64, window: u64) -> Value {
 
 fn context_event(used: u64, window: u64) -> Value {
     protocol::context(used, window)
+}
+
+/// Drops every elapsed time from a snapshot, including nested subagent
+/// runtimes, so a timer tick or a poll does not look like a state change.
+fn strip_elapsed(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("elapsed_ms");
+            for child in object.values_mut() {
+                strip_elapsed(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_elapsed(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A runtime snapshot without elapsed times, so a timer tick or a poll does
+/// not look like a state change.
+fn runtime_signature(snapshot: &Value) -> String {
+    let mut value = snapshot.clone();
+    strip_elapsed(&mut value);
+    value.to_string()
+}
+
+fn collect_activity(snapshot: &Value, prefix: &str, parts: &mut Vec<String>) {
+    if let Some(calls) = snapshot.get("calls").and_then(Value::as_array) {
+        for call in calls {
+            parts.push(format!(
+                "{prefix}call:{}:{}",
+                call["id"],
+                call["tool"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(processes) = snapshot.get("processes").and_then(Value::as_array) {
+        for process in processes {
+            parts.push(format!(
+                "{prefix}process:{}",
+                process["id"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(tasks) = snapshot.get("tasks").and_then(Value::as_array) {
+        for task in tasks {
+            parts.push(format!(
+                "{prefix}task:{}",
+                task["id"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(agents) = snapshot.get("agents").and_then(Value::as_array) {
+        for agent in agents {
+            let id = agent["id"].as_str().unwrap_or_default();
+            parts.push(format!("{prefix}agent:{id}"));
+            if let Some(runtime) = agent.get("runtime") {
+                collect_activity(runtime, &format!("{prefix}agent:{id}/"), parts);
+            }
+        }
+    }
+}
+
+/// Which calls, background processes, MCP tasks and subagent runtimes exist
+/// right now. A change here refreshes status events even when the wait reason
+/// stays the same.
+fn runtime_activity(snapshot: &Value) -> String {
+    let mut parts = Vec::new();
+    collect_activity(snapshot, "", &mut parts);
+    parts.join("|")
 }
 
 /// The same immutable frames as the SSE log, in publication order. Flush
@@ -155,9 +229,10 @@ pub struct Task {
     /// The agent's subagents and inbox, reachable while a turn holds the agent.
     pub subagents: Arc<Subagents>,
     shells: Arc<Shells>,
+    runtime: Arc<Runtime>,
     inbox: Arc<Inbox>,
     /// The messages in the inbox by id, with the events that show them.
-    queued: Mutex<Vec<(u64, Value)>>,
+    queued: Mutex<Vec<(u64, Value, Delivery)>>,
     pub(super) forks: Forks,
     pub tool_mode: ToolMode,
     pub browser_mode: Mutex<BrowserMode>,
@@ -198,6 +273,14 @@ pub struct Task {
     /// The last reply cached for finished tasks whose conversation is
     /// unloaded, so overview polling does not reload every conversation.
     last_reply: Mutex<String>,
+    /// Last runtime snapshot signature pushed to the event stream, so an
+    /// unchanged poll does not repeat an event.
+    last_runtime: Mutex<String>,
+    /// Last serialized wait summary pushed, to emit a status event only when
+    /// the wait reason, resource or holder changes.
+    last_wait: Mutex<String>,
+    /// Last set of running calls and background processes.
+    last_activity: Mutex<String>,
 }
 
 /// The text blocks of a user message, joined; `None` when it has none.
@@ -642,6 +725,17 @@ impl Task {
                 .file_history()
                 .set_dir(crate::session::checkpoint::session_dir(&rec.meta().id));
         }
+        // Name this conversation, task and agent on every runtime call and
+        // resource claim, for waits that cross conversations.
+        let session_id = recorder.as_ref().map(|rec| rec.meta().id.clone());
+        let agent_name = def.as_ref().map_or("main", |d| d.name.as_str()).to_owned();
+        let agent_type = def.as_ref().map(|d| d.name.clone());
+        agent.runtime().set_identity(Identity {
+            session: session_id,
+            task: Some(id),
+            agent: Some(agent_name),
+            agent_type,
+        });
         let created = unix_now();
         let (context_used, context_window) = (agent.context_tokens(), agent.context_window());
         let meta = Meta {
@@ -669,14 +763,24 @@ impl Task {
                 .subagents()
                 .set_reporter(Arc::new(move |event: &Value| {
                     if let Some(task) = events.upgrade() {
-                        // The sidebar lists running subagents; their finished
-                        // reports belong to the model, not the main transcript.
-                        if event["type"] == "subagent_status" && event["status"] != "running" {
-                            return;
+                        // Publish terminal transitions even if a fast child
+                        // finished before the first list refresh. Its full
+                        // report belongs only to the parent's inbox.
+                        let mut status = event.clone();
+                        if let Some(fields) = status.as_object_mut() {
+                            fields.remove("report");
                         }
-                        task.push(event.clone());
+                        task.push(status);
                     }
                 }));
+            // Runtime state changes reach the task stream immediately: call
+            // phases, resource waits and holders no longer wait for a poll.
+            let runtime_events = task.clone();
+            agent.runtime().on_change(move || {
+                if let Some(task) = runtime_events.upgrade() {
+                    task.push_runtime();
+                }
+            });
             let permissions = agent.permissions().clone();
             permissions.set_asker(Some(Arc::new(WebAsker(task.clone()))));
             let wake = task.clone();
@@ -693,6 +797,7 @@ impl Task {
                 created,
                 subagents: agent.subagents().clone(),
                 shells: agent.shells().clone(),
+                runtime: agent.runtime().clone(),
                 inbox: agent.inbox().clone(),
                 queued: Mutex::default(),
                 forks,
@@ -718,6 +823,9 @@ impl Task {
                 unloaded: AtomicBool::new(false),
                 snapshot_failed: AtomicBool::new(false),
                 last_reply: Mutex::new(String::new()),
+                last_runtime: Mutex::default(),
+                last_wait: Mutex::default(),
+                last_activity: Mutex::default(),
             }
         })
     }
@@ -766,11 +874,11 @@ impl Task {
 
     /// Queues a message for the running turn. `event` shows it in the
     /// conversation, once the model reads it.
-    fn queue_message(&self, content: Vec<Value>, event: Value) {
+    fn queue_message(&self, content: Vec<Value>, event: Value, mode: Delivery) {
         let receipt = self.save_input(&content);
         // Held while the message is published: the agent can take it at once.
         let mut queued = self.queued.lock().unwrap();
-        queued.push((self.inbox.push_message(content, receipt), event));
+        queued.push((self.inbox.send_message(content, receipt, mode), event, mode));
         self.push(json!({"type": "queue", "waiting": queued.len()}));
     }
 
@@ -780,7 +888,7 @@ impl Task {
             return;
         }
         let mut queued = self.queued.lock().unwrap();
-        for (_, event) in queued.extract_if(.., |(id, _)| ids.contains(id)) {
+        for (_, event, _) in queued.extract_if(.., |(id, _, _)| ids.contains(id)) {
             self.push(event);
         }
         self.push(json!({"type": "queue", "waiting": queued.len()}));
@@ -793,8 +901,8 @@ impl Task {
         if !self.inbox.withdraw(id) {
             return None;
         }
-        let at = queued.iter().position(|(queued, _)| *queued == id)?;
-        let (_, event) = queued.remove(at);
+        let at = queued.iter().position(|(queued, _, _)| *queued == id)?;
+        let (_, event, _) = queued.remove(at);
         self.push(json!({"type": "queue", "waiting": queued.len()}));
         Some(event)
     }
@@ -1399,7 +1507,7 @@ impl Task {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, event)| json!({"id": id, "text": event["text"], "attachments": event["attachments"]}))
+            .map(|(id, event, delivery)| json!({"id": id, "delivery": delivery, "text": event["text"], "attachments": event["attachments"]}))
             .collect();
         let pending_permissions = pending_permission_ids.len();
         let pending_questions = pending_question_ids.len();
@@ -1421,12 +1529,16 @@ impl Task {
             "pending_permission_ids": pending_permission_ids,
             "pending_question_ids": pending_question_ids,
             "queued": queued,
+            "runtime": self.runtime_snapshot(),
+            "wait": self.runtime.wait(),
             "turns": meta.turns,
             "created": self.created,
             "started": meta.started.unwrap_or(0),
             "elapsed": meta.elapsed,
             "active": meta.handle.is_some(),
-            "pending_tasks": self.subagents.running_in_background() + self.shells.pending(),
+            "pending_tasks": self.subagents.running_in_background()
+                + self.shells.pending()
+                + self.runtime.mcp_tasks().pending(),
             "permission_mode": self.permissions.mode().as_str(),
             "session_id": self.session_id(),
             "project_id": self.project_id(),
@@ -1534,6 +1646,19 @@ impl Task {
         let _ = self.tx.send(event);
     }
 
+    /// Broadcast a live-only event (runtime state) without adding it to the
+    /// durable trajectory.
+    fn push_live(&self, value: Value) {
+        // Keep this outside the transcript sequence space. A snapshot
+        // must neither consume a durable cursor nor replay stale activity.
+        let _ = self.tx.send(Sequenced {
+            seq: 0,
+            live: true,
+            data: value.to_string().into(),
+            thinking: false,
+        });
+    }
+
     fn follow(&self, from: usize) -> (log::Backlog, broadcast::Receiver<Sequenced>) {
         let log = self.log.lock().unwrap();
         (log.backlog(from), self.tx.subscribe())
@@ -1565,7 +1690,9 @@ impl Task {
                             }
                         }
                     };
-                    cursor = event.seq + 1;
+                    if !event.live {
+                        cursor = event.seq + 1;
+                    }
                     return Ok(Some((event, (task, (backlog, rx), cursor))));
                 }
             },
@@ -1584,21 +1711,107 @@ impl Task {
         self.log.lock().unwrap().next_prompt
     }
 
-    fn push_status(&self, meta: &Meta) {
-        super::TASK_STATUS_CHANGED.notify_one();
-        self.push(json!({
+    /// This conversation's runtime snapshot plus the live runtimes of its
+    /// subagents, so their calls, waits and resources reach parent events.
+    pub(super) fn runtime_snapshot(&self) -> Value {
+        let mut snapshot = self.runtime.snapshot();
+        if let Some(object) = snapshot.as_object_mut() {
+            object.insert(
+                "agents".to_owned(),
+                Value::Array(self.subagents.runtime_snapshots()),
+            );
+        }
+        snapshot
+    }
+
+    fn status_event(&self, meta: &Meta, runtime: Value, wait: Option<Value>) -> Value {
+        json!({
             "type": "status",
             "status": meta.status.as_str(),
             "model": meta.model,
             "active": meta.handle.is_some(),
             "started": meta.started.unwrap_or(0),
             "elapsed": meta.elapsed,
-        }));
+            "wait": wait,
+            "runtime": runtime,
+        })
+    }
+
+    fn push_status(&self, meta: &Meta) {
+        super::TASK_STATUS_CHANGED.notify_one();
+        let runtime = self.runtime_snapshot();
+        let wait = self.runtime.wait();
+        // Keep runtime-event deduplication in step with the status snapshot.
+        *self.last_runtime.lock().unwrap() = runtime_signature(&runtime);
+        *self.last_wait.lock().unwrap() = wait.as_ref().map(Value::to_string).unwrap_or_default();
+        *self.last_activity.lock().unwrap() = runtime_activity(&runtime);
+        self.push(self.status_event(meta, runtime, wait));
+    }
+
+    /// Pushes a runtime snapshot whenever live calls, waits, resources or
+    /// background processes change. When the wait reason or holder changes,
+    /// also pushes a status event so existing clients refresh immediately
+    /// instead of waiting for their periodic task poll.
+    fn push_runtime(&self) {
+        let runtime = self.runtime_snapshot();
+        let wait = self.runtime.wait();
+        let signature = runtime_signature(&runtime);
+        {
+            let mut last = self.last_runtime.lock().unwrap();
+            if *last == signature {
+                return;
+            }
+            *last = signature;
+        }
+        let wait_key = wait.as_ref().map(Value::to_string).unwrap_or_default();
+        let wait_changed = {
+            let mut last = self.last_wait.lock().unwrap();
+            let changed = *last != wait_key;
+            *last = wait_key;
+            changed
+        };
+        let activity = runtime_activity(&runtime);
+        let activity_changed = {
+            let mut last = self.last_activity.lock().unwrap();
+            let changed = *last != activity;
+            *last = activity;
+            changed
+        };
+        let status = (wait_changed || activity_changed).then(|| {
+            let meta = self.meta.lock().unwrap();
+            self.status_event(&meta, runtime.clone(), wait.clone())
+        });
+        self.push_live(json!({"type": "runtime", "runtime": runtime, "wait": wait}));
+        if let Some(event) = status {
+            self.push_live(event);
+        }
     }
 
     /// Steering a running turn must wake a wait rather than start a second
     /// model request concurrently. Other work keeps its normal busy check.
     pub fn send(self: &Arc<Self>, work: Work, user: Value) -> Result<(), &'static str> {
+        self.send_with_delivery(work, user, Delivery::Steer)
+    }
+
+    pub(super) async fn stop_process(&self, id: &str) -> Result<bool, String> {
+        // A user-stopped background task always wants the model's attention:
+        // a running turn reads the note at its next step, and an idle or
+        // waiting task starts a turn instead of leaving it for a later prompt.
+        let stopped = if id.starts_with("mcp_") {
+            self.runtime.mcp_tasks().stop_for_user(id, true).await?
+        } else {
+            self.shells.stop_and_wait(id, true).await?
+        };
+        self.push_runtime();
+        Ok(stopped)
+    }
+
+    pub(super) fn send_with_delivery(
+        self: &Arc<Self>,
+        work: Work,
+        user: Value,
+        mode: Delivery,
+    ) -> Result<(), &'static str> {
         let meta = self.meta.lock().unwrap();
         if meta.handle.is_some() {
             // Steering can choose among tools already offered, but it must
@@ -1614,7 +1827,7 @@ impl Task {
                 );
             }
             if let Work::Turn(content) | Work::Browser(content, _) = work {
-                self.queue_message(content, user);
+                self.queue_message(content, user, mode);
                 return Ok(());
             }
         }
@@ -1719,7 +1932,10 @@ impl Task {
                 loop {
                     tokio::select! {
                         result = &mut run => break result,
-                        _ = tick.tick() => task.flush_incremental(),
+                        _ = tick.tick() => {
+                            task.flush_incremental();
+                            task.push_runtime();
+                        }
                     }
                 }
             };
@@ -1793,7 +2009,9 @@ impl Task {
         match result {
             Ok(()) => {
                 super::browser::complete();
-                let pending = self.subagents.running_in_background() + self.shells.pending();
+                let pending = self.subagents.running_in_background()
+                    + self.shells.pending()
+                    + self.runtime.mcp_tasks().pending();
                 let waiting = pending > 0 || self.inbox.wants_turn();
                 meta.status = if waiting {
                     Status::Waiting
@@ -1912,18 +2130,22 @@ impl Task {
 
     pub fn interrupt_for_shutdown(&self) {
         self.stop(true);
+        // Stopping executors publishes runtime changes. Those callbacks
+        // snapshot meta too, so run them only outside the turn lock.
+        self.shells.kill_all();
+        self.runtime.mcp_tasks().stop_all();
+        self.subagents.stop_all();
     }
 
     fn stop(&self, shutdown: bool) -> bool {
         let mut meta = self.meta.lock().unwrap();
         if let Some(handle) = meta.handle.take() {
             handle.abort();
-        } else if meta.status == Status::Waiting {
-            self.shells.stop_pending();
-            self.subagents.stop_all();
-        } else {
+        } else if meta.status != Status::Waiting {
             return false;
         }
+        // With no active turn we only stop waiting. Background work has
+        // its own cancellation controls and stays visible in the snapshot.
         let elapsed = meta
             .started
             .map(|started| unix_now().saturating_sub(started));

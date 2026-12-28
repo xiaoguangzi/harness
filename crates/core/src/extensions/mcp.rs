@@ -20,19 +20,27 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
-use rmcp::service::{RunningService, ServiceError};
+use futures::future::BoxFuture;
+use rmcp::model::{
+    CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    ClientCapabilities, ClientConfig, ClientRequest, CreateTaskResult, ExtensionCapabilities,
+    GetTaskParams, GetTaskResult, Implementation, ServerResult, TASKS_EXTENSION_ID, TaskPayload,
+};
+use rmcp::service::{PeerRequestOptions, RequestHandle, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
+use crate::agent::Inbox;
+use crate::runtime::Runtime;
 use crate::tools::{Tool, ToolOutput, ToolRegistry, spill};
 use crate::util::checked_env;
 pub mod oauth;
@@ -44,6 +52,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long after a failed reconnect calls fail without trying again.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 const MAX_OUTPUT_BYTES: usize = 100_000;
+/// Finished MCP tasks kept for `wait_tasks`; the oldest are forgotten first.
+const MAX_KEPT: usize = 16;
+/// Reports are cut to this many bytes in inbox notifications.
+const MAX_EVENT_REPORT_BYTES: usize = 20_000;
 /// Anthropic tool names must match `^[a-zA-Z0-9_-]{1,64}$`.
 const MAX_TOOL_NAME: usize = 64;
 
@@ -238,72 +250,400 @@ impl Server {
     /// Calls `tool`. A connection found closed is opened again first; one
     /// lost during the call is opened again too, but only a read-only
     /// call is repeated, since another may already have taken effect.
+    ///
+    /// A server supporting the MCP tasks extension (SEP-2663) may answer
+    /// with a task instead of a result. A read-only call then polls inline
+    /// and stays cancellable; a write inside a conversation is handed to
+    /// that conversation's [`Tasks`] table so it no longer blocks the turn.
+    /// `guard` is the call's resource ownership: it moves into the task and
+    /// stays held while the server-side work may still change things.
     async fn call(
+        self: &Arc<Self>,
+        tool: &str,
+        arguments: serde_json::Map<String, Value>,
+        read_only: bool,
+        guard: Option<crate::tools::scheduling::Guard>,
+    ) -> ToolOutput {
+        // The same request future moves to the runtime on a script yield
+        // or hard stop. A write is never reissued to obtain a handle.
+        let (result, guard) = if !read_only && let Some(runtime) = crate::runtime::current() {
+            let connection = self.clone();
+            let name = tool.to_owned();
+            let mut write = PendingWrite {
+                server: self.clone(),
+                tool: tool.to_owned(),
+                runtime,
+                guard,
+                future: Some(Box::pin(async move {
+                    connection.call_once(&name, arguments, false).await
+                })),
+            };
+            let result = tokio::select! {
+                biased;
+                result = write.future.as_mut().unwrap() => result,
+                _ = crate::runtime::yield_requested(), if spill::for_script() => {
+                    let task = write.detach();
+                    return ToolOutput::error(format!(
+                        "The admitted MCP write continues as {}. Do not repeat it. Use wait_tasks for its result.", task.id
+                    ));
+                }
+            };
+            write.future = None;
+            (result, write.guard.take())
+        } else {
+            (self.call_once(tool, arguments, read_only).await, guard)
+        };
+        match result {
+            Ok(CallToolResponse::Complete(result)) => convert_result(result),
+            Ok(CallToolResponse::InputRequired(_)) => ToolOutput::error(
+                "MCP call needs input from the client (elicitation or sampling), which this harness does \
+                 not provide; the call was not completed.",
+            ),
+            Ok(CallToolResponse::Task(created)) => {
+                if read_only {
+                    self.await_read_task(created).await
+                } else {
+                    self.start_task(tool, created, guard).await
+                }
+            }
+            Ok(_) => ToolOutput::error("Unexpected response to an MCP tool call."),
+            Err(e) => ToolOutput::error(e),
+        }
+    }
+
+    /// One `tools/call` exchange: reconnects first when the connection is
+    /// closed, and after a transport drop retries once, for a read-only
+    /// call only.
+    ///
+    /// The pending request is held in a [`PendingCall`]: when the wait is
+    /// abandoned (a read-only call cancelled on steer, or a call that timed
+    /// out), `notifications/cancelled` goes to the server and the pending
+    /// responder is dropped. Dropping rmcp's response future alone does
+    /// neither, since its request handle has no `Drop`: the server would
+    /// keep working and the answer would only be discarded when it finally
+    /// arrives or the connection closes. A read-only server task is
+    /// cancelled with `tasks/cancel` instead (see [`Server::await_read_task`]).
+    async fn call_once(
         &self,
         tool: &str,
         arguments: serde_json::Map<String, Value>,
         read_only: bool,
-    ) -> ToolOutput {
+    ) -> Result<CallToolResponse, String> {
         let params = CallToolRequestParams::new(tool.to_string()).with_arguments(arguments);
         let mut service = self.service();
         let mut reconnected = false;
         if service.is_closed() {
-            service = match self.reconnect(&service).await {
-                Ok(s) => s,
-                Err(e) => return ToolOutput::error(e),
-            };
+            service = self.reconnect(&service).await?;
             reconnected = true;
         }
-        let result = loop {
-            match tokio::time::timeout(CALL_TIMEOUT, service.call_tool(params.clone())).await {
-                Ok(Ok(r)) => break r,
+        loop {
+            let request = ClientRequest::CallToolRequest(CallToolRequest::new(params.clone()));
+            let sent = tokio::time::timeout(
+                CALL_TIMEOUT,
+                service
+                    .peer()
+                    .send_cancellable_request(request, PeerRequestOptions::no_options()),
+            )
+            .await;
+            let mut pending = match sent {
+                Ok(Ok(handle)) => PendingCall::new(handle),
+                Ok(Err(e)) => {
+                    self.recover_call(e, read_only, &mut service, &mut reconnected)
+                        .await?;
+                    continue;
+                }
+                Err(_) => return Err("MCP call timed out".into()),
+            };
+            match tokio::time::timeout(CALL_TIMEOUT, pending.response()).await {
+                Ok(Ok(result)) => {
+                    pending.done();
+                    return tool_response(result).map_err(|e| format!("MCP call failed: {e}"));
+                }
+                Ok(Err(e)) => {
+                    pending.done();
+                    self.recover_call(e, read_only, &mut service, &mut reconnected)
+                        .await?;
+                }
+                Err(_) => {
+                    pending.cancel("request timeout");
+                    return Err("MCP call timed out".into());
+                }
+            }
+        }
+    }
+
+    /// Decides what to do after a transport error during `tools/call`: opens
+    /// the connection again when it was not opened for this call, and retries
+    /// only a read-only call, since another may already have taken effect.
+    /// Returns `Ok(())` when the call should be sent again.
+    async fn recover_call(
+        &self,
+        error: ServiceError,
+        read_only: bool,
+        service: &mut Arc<Service>,
+        reconnected: &mut bool,
+    ) -> Result<(), String> {
+        let e = diagnostic(&self.name, &error);
+        match error {
+            ServiceError::TransportClosed | ServiceError::TransportSend(_) if !*reconnected => {
+                match self.reconnect(service).await {
+                    Ok(s) if read_only => {
+                        *service = s;
+                        *reconnected = true;
+                        Ok(())
+                    }
+                    Ok(_) => Err(format!(
+                        "MCP call failed: {e}. The connection to `{}` was lost and has been opened \
+                         again; the call was not repeated, as it may already have taken effect.",
+                        self.name
+                    )),
+                    Err(re) => Err(format!("MCP call failed: {e}; {re}")),
+                }
+            }
+            ServiceError::TransportClosed | ServiceError::TransportSend(_) => Err(format!(
+                "MCP call failed: {e}; the server `{}` went away again (log: {})",
+                self.name,
+                log_path(&self.name).display()
+            )),
+            other => Err(format!("MCP call failed: {other}")),
+        }
+    }
+
+    /// `tasks/get`: the current state of a server task. Safe to repeat, so
+    /// it reconnects and retries once when the transport drops.
+    async fn task_status(&self, task_id: &str) -> Result<GetTaskResult, String> {
+        let params = GetTaskParams::new(task_id.to_string());
+        let mut service = self.service();
+        let mut reconnected = false;
+        if service.is_closed() {
+            service = self.reconnect(&service).await?;
+            reconnected = true;
+        }
+        loop {
+            match tokio::time::timeout(CALL_TIMEOUT, service.peer().get_task(params.clone())).await
+            {
+                Ok(Ok(result)) => return Ok(result),
                 Ok(Err(e @ (ServiceError::TransportClosed | ServiceError::TransportSend(_))))
                     if !reconnected =>
                 {
-                    let e = diagnostic(&self.name, &e);
-                    match self.reconnect(&service).await {
-                        Ok(s) if read_only => (service, reconnected) = (s, true),
-                        Ok(_) => {
-                            return ToolOutput::error(format!(
-                                "MCP call failed: {e}. The connection to `{}` was lost and has been opened again; \
-                                 the call was not repeated, as it may already have taken effect.",
-                                self.name
-                            ));
-                        }
-                        Err(re) => return ToolOutput::error(format!("MCP call failed: {e}; {re}")),
-                    }
+                    service = self.reconnect(&service).await.map_err(|re| {
+                        format!("tasks/get failed: {}; {re}", diagnostic(&self.name, &e))
+                    })?;
+                    reconnected = true;
                 }
-                Ok(Err(e @ (ServiceError::TransportClosed | ServiceError::TransportSend(_)))) => {
-                    let log = log_path(&self.name);
-                    let e = diagnostic(&self.name, &e);
-                    return ToolOutput::error(format!(
-                        "MCP call failed: {e}; the server `{}` went away again (log: {})",
-                        self.name,
-                        log.display()
-                    ));
+                Ok(Err(e)) => {
+                    return Err(format!("tasks/get failed: {}", diagnostic(&self.name, &e)));
                 }
-                Ok(Err(e)) => return ToolOutput::error(format!("MCP call failed: {e}")),
-                Err(_) => return ToolOutput::error("MCP call timed out"),
+                Err(_) => return Err("tasks/get timed out".into()),
             }
+        }
+    }
+
+    /// `tasks/cancel`: asks the server to stop a task. Cancellation is
+    /// cooperative; the outcome is read with `tasks/get` or a local stop.
+    async fn cancel_task(&self, task_id: &str) -> Result<(), String> {
+        let mut service = self.service();
+        if service.is_closed() {
+            service = self.reconnect(&service).await?;
+        }
+        let params = CancelTaskParams::new(task_id.to_string());
+        match tokio::time::timeout(CALL_TIMEOUT, service.peer().cancel_task(params)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!(
+                "tasks/cancel failed: {}",
+                diagnostic(&self.name, &e)
+            )),
+            Err(_) => Err("tasks/cancel timed out".into()),
+        }
+    }
+
+    /// A managed write outlives its conversation if necessary: losing a
+    /// poll or acknowledging tasks/cancel is not proof that the writer
+    /// stopped. Only a matching terminal tasks/get releases its lease.
+    async fn await_task(
+        &self,
+        task_id: &str,
+        poll_ms: Option<u64>,
+        deadline: Option<Instant>,
+        managed: Option<&Arc<Task>>,
+    ) -> TaskOutcome {
+        let mut interval = poll_interval(poll_ms);
+        let mut failures = 0u32;
+        loop {
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
+            {
+                let _ = self.cancel_task(task_id).await;
+                return TaskOutcome::new(
+                    Phase::Failed,
+                    format!(
+                        "MCP task on server `{}` did not finish in time; the server was asked to cancel it.",
+                        self.name
+                    ),
+                );
+            }
+            if let Some(task) = managed {
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {},
+                    _ = task.check_now.notified() => {},
+                }
+            } else {
+                tokio::time::sleep(interval).await;
+            }
+            let status = match self.task_status(task_id).await.and_then(|result| {
+                if result.task.task.task_id == task_id {
+                    Ok(result)
+                } else {
+                    Err("tasks/get returned a different task id".into())
+                }
+            }) {
+                Ok(status) => status,
+                Err(e) => {
+                    if let Some(task) = managed {
+                        task.uncertain(format!("Remote status unknown ({e}). Retaining the write lease and retrying tasks/get."));
+                        failures = (failures + 1).min(6);
+                        interval = Duration::from_millis(250 << failures);
+                        continue;
+                    }
+                    return TaskOutcome::new(
+                        Phase::Failed,
+                        format!("MCP task on server `{}` could not be read: {e}", self.name),
+                    );
+                }
+            };
+            if failures != 0 {
+                interval = poll_interval(poll_ms);
+                failures = 0;
+            }
+            if let Some(task) = managed
+                && !status.task.task.status.is_terminal()
+            {
+                task.observed(status.task.task.status_message.clone());
+            }
+            if let Some(ms) = status.task.task.poll_interval_ms {
+                interval = poll_interval(Some(ms));
+            }
+            match status.task.payload {
+                TaskPayload::Working => {}
+                TaskPayload::Completed { result } => {
+                    let output = convert_result_json(result);
+                    let phase = if output.is_error {
+                        Phase::Failed
+                    } else {
+                        Phase::Completed
+                    };
+                    return TaskOutcome {
+                        phase,
+                        output: Some(output),
+                        message: None,
+                    };
+                }
+                TaskPayload::Failed { error } => {
+                    let message = error
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| Value::Object(error).to_string());
+                    return TaskOutcome::new(
+                        Phase::Failed,
+                        format!("MCP task on server `{}` failed: {message}", self.name),
+                    );
+                }
+                TaskPayload::Cancelled => {
+                    return TaskOutcome::new(
+                        Phase::Stopped,
+                        format!("The server cancelled the MCP task on `{}`.", self.name),
+                    );
+                }
+                TaskPayload::InputRequired { .. } => {
+                    if let Some(task) = managed {
+                        task.request_cancel();
+                        continue;
+                    }
+                    let _ = self.cancel_task(task_id).await;
+                    return TaskOutcome::new(
+                        Phase::Failed,
+                        format!(
+                            "The MCP task on `{}` needs input from the client (elicitation or sampling), \
+                             which this harness does not provide; the server was asked to cancel it.",
+                            self.name
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Polls a read-only server task inline. Read-only calls keep their
+    /// Cancel-on-steer policy: if the call is abandoned, the server is asked
+    /// to cancel the task.
+    async fn await_read_task(self: &Arc<Self>, created: CreateTaskResult) -> ToolOutput {
+        struct CancelOnDrop {
+            server: Arc<Server>,
+            task_id: String,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let (server, task_id) = (self.server.clone(), self.task_id.clone());
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = server.cancel_task(&task_id).await;
+                    });
+                }
+            }
+        }
+        let mut cancel = CancelOnDrop {
+            server: self.clone(),
+            task_id: created.task.task_id.clone(),
+            armed: true,
         };
-        let content: Vec<Value> = result
-            .content
-            .iter()
-            .filter_map(|c| serde_json::to_value(c).ok())
-            .collect();
-        let mut out = convert_content(&content);
-        if content.is_empty()
-            && let Some(structured) = &result.structured_content
-        {
-            out.content = structured.to_string();
-        }
-        out.content = spill::shorten(&out.content, MAX_OUTPUT_BYTES, "mcp");
-        out.is_error = result.is_error.unwrap_or(false);
-        // A script gets the data itself rather than text to parse.
-        if !out.is_error {
-            out.value = result.structured_content.map(Box::new);
-        }
-        out
+        let outcome = self
+            .await_task(
+                &created.task.task_id,
+                created.task.poll_interval_ms,
+                Some(Instant::now() + CALL_TIMEOUT),
+                None,
+            )
+            .await;
+        cancel.armed = false;
+        outcome.into_output()
+    }
+
+    /// Hands a write that the server runs as a task to the conversation's
+    /// task table, so the turn goes on. The call's resource guard moves
+    /// with the task and stays held until the server-side work ends.
+    async fn start_task(
+        self: &Arc<Self>,
+        tool: &str,
+        created: CreateTaskResult,
+        guard: Option<crate::tools::scheduling::Guard>,
+    ) -> ToolOutput {
+        let Some(runtime) = crate::runtime::current() else {
+            // No conversation to report to: wait inline, as for any call.
+            let _guard = guard;
+            let outcome = self
+                .await_task(
+                    &created.task.task_id,
+                    created.task.poll_interval_ms,
+                    Some(Instant::now() + CALL_TIMEOUT),
+                    None,
+                )
+                .await;
+            return outcome.into_output();
+        };
+        let tasks = tasks_for(&runtime);
+        let remote = created.task.task_id.clone();
+        let task = tasks.adopt(self, tool, Work::Remote(Box::new(created)), &runtime, guard);
+        ToolOutput::ok(format!(
+            "MCP task {} started: server `{}`, tool `{}` (server task `{}`). The server runs it in the \
+             background; its result arrives in a later message. Use wait_tasks with task_id {} to wait for it.",
+            task.id, self.name, tool, remote, task.id
+        ))
     }
 
     /// Opens the connection again in place of `lost`, unless a concurrent
@@ -345,12 +685,630 @@ impl Server {
     }
 }
 
+/// How a managed MCP task stands, as the model and frontends see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Running => "running",
+            Phase::Completed => "completed",
+            Phase::Failed => "failed",
+            Phase::Stopped => "stopped",
+        }
+    }
+}
+
+/// The terminal state of a server task.
+struct TaskOutcome {
+    phase: Phase,
+    output: Option<ToolOutput>,
+    message: Option<String>,
+}
+
+impl TaskOutcome {
+    fn new(phase: Phase, message: String) -> Self {
+        Self {
+            phase,
+            output: None,
+            message: Some(message),
+        }
+    }
+
+    fn into_output(self) -> ToolOutput {
+        match self.output {
+            Some(output) => output,
+            None => ToolOutput::error(
+                self.message
+                    .unwrap_or_else(|| "The MCP task ended without a result.".to_string()),
+            ),
+        }
+    }
+}
+
+/// How long to wait between `tasks/get` polls: the server's suggestion,
+/// within bounds that keep a fast task responsive and a slow one quiet.
+fn poll_interval(suggested_ms: Option<u64>) -> Duration {
+    const MIN: Duration = Duration::from_millis(200);
+    const DEFAULT: Duration = Duration::from_millis(1000);
+    const MAX: Duration = Duration::from_secs(10);
+    match suggested_ms {
+        Some(ms) => Duration::from_millis(ms).clamp(MIN, MAX),
+        None => DEFAULT,
+    }
+}
+
+/// Turns a completed `tools/call` result into tool output.
+fn convert_result(result: CallToolResult) -> ToolOutput {
+    let content: Vec<Value> = result
+        .content
+        .iter()
+        .filter_map(|c| serde_json::to_value(c).ok())
+        .collect();
+    let mut out = convert_content(&content);
+    if content.is_empty()
+        && let Some(structured) = &result.structured_content
+    {
+        out.content = structured.to_string();
+    }
+    out.content = spill::shorten(&out.content, MAX_OUTPUT_BYTES, "mcp");
+    out.is_error = result.is_error.unwrap_or(false);
+    // A script gets the data itself rather than text to parse.
+    if !out.is_error {
+        out.value = result.structured_content.map(Box::new);
+    }
+    out
+}
+
+/// The same for a task result, which arrives as the `CallToolResult` JSON
+/// object the server completed the task with.
+fn convert_result_json(result: serde_json::Map<String, Value>) -> ToolOutput {
+    let result = Value::Object(result);
+    let content: Vec<Value> = result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = convert_content(&content);
+    let structured = result.get("structuredContent").filter(|v| !v.is_null());
+    if content.is_empty()
+        && let Some(structured) = structured
+    {
+        out.content = structured.to_string();
+    }
+    out.content = spill::shorten(&out.content, MAX_OUTPUT_BYTES, "mcp");
+    out.is_error = result
+        .get("isError")
+        .and_then(|e| e.as_bool())
+        .unwrap_or(false);
+    if !out.is_error {
+        out.value = structured.cloned().map(Box::new);
+    }
+    out
+}
+
+/// A `tools/call` request in flight. Abandoning the wait sends
+/// `notifications/cancelled` to the server and drops the pending responder.
+struct PendingCall {
+    handle: Option<RequestHandle<RoleClient>>,
+}
+
+impl PendingCall {
+    fn new(handle: RequestHandle<RoleClient>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    /// Waits for the server's answer while the handle stays armed, so
+    /// dropping this future cancels the request.
+    async fn response(&mut self) -> Result<ServerResult, ServiceError> {
+        let handle = self.handle.as_mut().expect("pending MCP call");
+        (&mut handle.rx)
+            .await
+            .map_err(|_| ServiceError::TransportClosed)?
+    }
+
+    /// The answer arrived; there is nothing left to cancel.
+    fn done(&mut self) {
+        self.handle.take();
+    }
+
+    fn cancel(&mut self, reason: &str) {
+        if let Some(handle) = self.handle.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let reason = reason.to_string();
+            rt.spawn(async move {
+                let _ = handle.cancel(Some(reason)).await;
+            });
+        }
+    }
+}
+
+impl Drop for PendingCall {
+    fn drop(&mut self) {
+        self.cancel("the client abandoned the call");
+    }
+}
+
+/// The `tools/call` answer as the response the client understands, matching
+/// rmcp's own `call_tool_once`.
+fn tool_response(result: ServerResult) -> Result<CallToolResponse, ServiceError> {
+    match result {
+        ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
+        ServerResult::InputRequiredResult(result) => Ok(CallToolResponse::InputRequired(result)),
+        ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
+        _ => Err(ServiceError::UnexpectedResponse),
+    }
+}
+
+/// One conversation's long-running MCP tasks: writes a server runs as
+/// background tasks (MCP Tasks extension, SEP-2663). A task outlives the
+/// tool call that started it: it polls the server, reports its result
+/// through the conversation's inbox, and can be waited for with `wait_tasks`
+/// or stopped. Its resource guard stays held until the server-side work ends.
+pub struct Tasks {
+    inbox: Arc<Inbox>,
+    state: Mutex<TaskList>,
+}
+
+#[derive(Default)]
+struct TaskList {
+    tasks: Vec<Arc<Task>>,
+    started: usize,
+}
+
+type WriteFuture = BoxFuture<'static, Result<CallToolResponse, String>>;
+
+enum Work {
+    Remote(Box<CreateTaskResult>),
+    InFlight(WriteFuture),
+}
+
+struct PendingWrite {
+    runtime: Arc<Runtime>,
+    server: Arc<Server>,
+    tool: String,
+    guard: Option<crate::tools::scheduling::Guard>,
+    future: Option<WriteFuture>,
+}
+
+impl PendingWrite {
+    fn detach(&mut self) -> Arc<Task> {
+        self.runtime.mcp_tasks().adopt(
+            &self.server,
+            &self.tool,
+            Work::InFlight(self.future.take().unwrap()),
+            &self.runtime,
+            self.guard.take(),
+        )
+    }
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        if self.future.is_some() && tokio::runtime::Handle::try_current().is_ok() {
+            self.detach();
+        }
+    }
+}
+
+/// One managed MCP task.
+pub struct Task {
+    pub id: String,
+    pub server: String,
+    pub tool: String,
+
+    started: Instant,
+    connection: Arc<Server>,
+    runtime: Weak<Runtime>,
+    inbox: Arc<Inbox>,
+    state: Mutex<TaskState>,
+    changed: Notify,
+    check_now: Notify,
+}
+
+struct TaskState {
+    phase: Phase,
+    remote: Option<String>,
+    cancel_requested: bool,
+    uncertain: bool,
+    /// The final output, once it ended.
+    output: Option<ToolOutput>,
+    /// Why it ended, or the server's latest status message while it runs.
+    message: Option<String>,
+    /// The resource ownership of the call that started it.
+    guard: Option<crate::tools::scheduling::Guard>,
+}
+
+/// The MCP tasks of the current conversation.
+pub fn current() -> Option<Arc<Tasks>> {
+    crate::runtime::current().map(|runtime| runtime.mcp_tasks())
+}
+
+/// The task table of `runtime`, kept for as long as the conversation lives.
+pub(crate) fn tasks_for(runtime: &Runtime) -> Arc<Tasks> {
+    runtime.mcp_tasks()
+}
+
+impl Tasks {
+    pub(crate) fn new(inbox: Arc<Inbox>) -> Self {
+        Self {
+            inbox,
+            state: Mutex::default(),
+        }
+    }
+
+    /// Starts managing `created`, a write `server` runs as a task on `tool`.
+    /// `guard` is the call's resource ownership: it stays held, labelled with
+    /// the task id, until the server-side work ends.
+    fn adopt(
+        &self,
+        server: &Arc<Server>,
+        tool: &str,
+        work: Work,
+        runtime: &Arc<Runtime>,
+        guard: Option<crate::tools::scheduling::Guard>,
+    ) -> Arc<Task> {
+        let mut list = self.state.lock().unwrap();
+        list.started += 1;
+        let task = Arc::new(Task {
+            id: format!("mcp_{}", list.started),
+            server: server.name.clone(),
+            tool: tool.to_string(),
+            started: Instant::now(),
+            connection: server.clone(),
+            runtime: Arc::downgrade(runtime),
+            inbox: self.inbox.clone(),
+            state: Mutex::new(TaskState {
+                phase: Phase::Running,
+                output: None,
+                remote: None,
+                cancel_requested: false,
+                uncertain: false,
+                message: None,
+                guard,
+            }),
+            changed: Notify::new(),
+            check_now: Notify::new(),
+        });
+        if let Some(guard) = &mut task.state.lock().unwrap().guard {
+            guard.held_in_background(task.id.clone());
+        }
+        let watched = task.clone();
+        tokio::spawn(async move {
+            watched.watch(work).await;
+        });
+        list.tasks.push(task.clone());
+        // Forget the oldest finished tasks beyond the limit.
+        while list.tasks.iter().filter(|t| !t.running()).count() > MAX_KEPT {
+            let Some(i) = list.tasks.iter().position(|t| !t.running()) else {
+                break;
+            };
+            list.tasks.remove(i);
+        }
+        drop(list);
+        // After the table lock: listeners read the snapshot, which locks it.
+        runtime.changed();
+        task
+    }
+
+    pub fn get(&self, id: &str) -> Result<Arc<Task>, String> {
+        let list = self.state.lock().unwrap();
+        list.tasks
+            .iter()
+            .find(|t| t.id == id.trim())
+            .cloned()
+            .ok_or_else(|| {
+                let ids: Vec<&str> = list.tasks.iter().map(|t| t.id.as_str()).collect();
+                match ids.is_empty() {
+                    true => format!("No MCP task {id}; none was started"),
+                    false => format!("No MCP task {id} (there are {})", ids.join(", ")),
+                }
+            })
+    }
+
+    /// The tasks that still run.
+    pub fn running(&self) -> Vec<Arc<Task>> {
+        self.state
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .filter(|t| t.running())
+            .cloned()
+            .collect()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .filter(|t| t.running())
+            .count()
+    }
+
+    /// Drops the completion report of `id` from the inbox once its result
+    /// was taken out another way.
+    pub fn acknowledge(&self, id: &str) {
+        self.inbox.acknowledge(id);
+    }
+
+    /// Return immediately. The intent wakes the conversation, while the
+    /// actual outcome arrives only after the server confirms a terminal state.
+    pub async fn stop_for_user(&self, id: &str, wake: bool) -> Result<bool, String> {
+        let task = self.get(id)?;
+        if !task.request_cancel() {
+            return Ok(false);
+        }
+        self.inbox.push(format!(
+            "<mcp-task-notification>\nThe user requested cancellation of MCP task {}. Remote completion is unconfirmed. Do not repeat this write.\n</mcp-task-notification>", task.id
+        ), wake);
+        Ok(true)
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<bool, String> {
+        Ok(self.get(id)?.request_cancel())
+    }
+
+    pub fn stop_all(&self) -> usize {
+        self.running()
+            .iter()
+            .filter(|task| task.request_cancel())
+            .count()
+    }
+
+    /// The tasks that still run, for runtime snapshots.
+    pub fn snapshot(&self) -> Vec<Value> {
+        self.running()
+            .iter()
+            .map(|task| {
+                let state = task.state.lock().unwrap();
+                let mut item = json!({
+                    "id": task.id,
+                    "server": task.server,
+                    "tool": task.tool,
+                    "status": state.status(),
+                    "cancel_requested": state.cancel_requested,
+                    "elapsed_ms": task.started.elapsed().as_millis() as u64,
+                });
+                if let Some(message) = &state.message {
+                    item["message"] = json!(message);
+                }
+                item
+            })
+            .collect()
+    }
+}
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+impl TaskState {
+    fn status(&self) -> &'static str {
+        match self.phase {
+            Phase::Running if self.uncertain => "unknown",
+            Phase::Running if self.cancel_requested => "cancelling",
+            phase => phase.as_str(),
+        }
+    }
+}
+
+impl Task {
+    fn request_cancel(self: &Arc<Self>) -> bool {
+        let remote = {
+            let mut state = self.state.lock().unwrap();
+            if state.phase != Phase::Running || state.cancel_requested {
+                return false;
+            }
+            state.cancel_requested = true;
+            state.message =
+                Some("Cancellation requested. Waiting for the remote write to finish.".into());
+            state.remote.clone()
+        };
+        if let Some(remote) = remote {
+            self.cancel_remote(remote);
+        }
+        self.notify_runtime();
+        true
+    }
+
+    fn cancel_remote(self: &Arc<Self>, remote: String) {
+        let task = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(e) = task.connection.cancel_task(&remote).await {
+                    task.uncertain(format!(
+                        "Cancellation unconfirmed ({e}). Checking the server."
+                    ));
+                }
+                task.check_now.notify_one();
+            });
+        }
+    }
+
+    fn uncertain(&self, message: String) {
+        let mut state = self.state.lock().unwrap();
+        if state.phase != Phase::Running
+            || (state.uncertain && state.message.as_ref() == Some(&message))
+        {
+            return;
+        }
+        state.uncertain = true;
+        state.message = Some(message);
+        drop(state);
+        self.notify_runtime();
+    }
+
+    fn observed(&self, message: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if !state.uncertain && state.message == message {
+            return;
+        }
+        state.uncertain = false;
+        state.message = message;
+        drop(state);
+        self.notify_runtime();
+    }
+
+    pub fn running(&self) -> bool {
+        self.state.lock().unwrap().phase == Phase::Running
+    }
+
+    pub async fn finished(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.running() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// How it stands; with the output once it ended.
+    pub fn result(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        let mut result = json!({
+            "task_id": self.id,
+            "status": state.status(),
+            "server": self.server,
+            "tool": self.tool,
+            "elapsed_ms": self.started.elapsed().as_millis() as u64,
+        });
+        if let Some(message) = &state.message {
+            result["message"] = json!(message);
+        }
+        if let Some(output) = &state.output {
+            result["output"] = json!(output.content);
+            result["is_error"] = json!(output.is_error);
+        }
+        result
+    }
+
+    /// Polls the server until the task ends, then records and reports it.
+    async fn run(self: &Arc<Self>, work: Work) -> TaskOutcome {
+        let created = match work {
+            Work::Remote(created) => *created,
+            Work::InFlight(future) => match future.await {
+                Ok(CallToolResponse::Task(created)) => created,
+                Ok(CallToolResponse::Complete(result)) => {
+                    let output = convert_result(result);
+                    return TaskOutcome {
+                        phase: if output.is_error {
+                            Phase::Failed
+                        } else {
+                            Phase::Completed
+                        },
+                        output: Some(output),
+                        message: None,
+                    };
+                }
+                Ok(_) => {
+                    return TaskOutcome::new(
+                        Phase::Failed,
+                        "MCP write needs client input or returned an unexpected response.".into(),
+                    );
+                }
+                Err(e) => {
+                    return TaskOutcome::new(
+                        Phase::Failed,
+                        format!(
+                            "MCP write failed ({e}). Its effects are unknown. Do not replay it."
+                        ),
+                    );
+                }
+            },
+        };
+        let remote = created.task.task_id;
+        let cancel = {
+            let mut state = self.state.lock().unwrap();
+            state.remote = Some(remote.clone());
+            state.message = created.task.status_message;
+            state.cancel_requested
+        };
+        if cancel {
+            self.cancel_remote(remote.clone());
+        }
+        self.connection
+            .await_task(&remote, created.task.poll_interval_ms, None, Some(self))
+            .await
+    }
+
+    async fn watch(self: &Arc<Self>, work: Work) {
+        let outcome = self.run(work).await;
+        let guard = {
+            let mut state = self.state.lock().unwrap();
+            if state.phase != Phase::Running {
+                return;
+            }
+            state.phase = outcome.phase;
+            state.output = outcome.output;
+            state.message = outcome.message;
+            let guard = state.guard.take();
+            // The report goes out under the state lock, so nobody sees it
+            // finished but unreported.
+            if self.runtime.strong_count() > 0
+                && let Some(report) = self.notification(&state)
+            {
+                self.inbox.push_completion(self.id.clone(), report);
+            }
+            guard
+        };
+        drop(guard);
+        self.notify_runtime();
+        self.changed.notify_waiters();
+    }
+
+    fn notify_runtime(&self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.changed();
+        }
+    }
+
+    fn notification(&self, state: &TaskState) -> Option<String> {
+        let detail = match (&state.output, &state.message) {
+            (Some(output), _) if !output.content.trim().is_empty() => {
+                spill::shorten(output.content.trim(), MAX_EVENT_REPORT_BYTES, "mcp-task")
+            }
+            (_, Some(message)) => message.clone(),
+            _ => "(no output)".to_string(),
+        };
+        Some(format!(
+            "<mcp-task-notification>\nMCP task {} (server `{}`, tool `{}`) {}.\n{detail}\n</mcp-task-notification>",
+            self.id,
+            self.server,
+            self.tool,
+            state.phase.as_str()
+        ))
+    }
+}
+
 /// Starts or reaches the server and initializes the session. A stdio
 /// server's log starts afresh unless `append` (when reconnecting, so the
 /// reason it went away stays).
 async fn open(name: &str, config: &ServerConfig, append: bool) -> Result<Service> {
+    // SEP-2663: a server may run a long tool call as a task, which this
+    // client polls with `tasks/get` and can ask to cancel with `tasks/cancel`.
+    let mut capabilities = ClientCapabilities::default();
+    let mut extensions = ExtensionCapabilities::new();
+    extensions.insert(TASKS_EXTENSION_ID.to_string(), serde_json::Map::new());
+    capabilities.extensions = Some(extensions);
     let info = ClientConfig::new(
-        ClientCapabilities::default(),
+        capabilities,
         Implementation::new("harness", env!("CARGO_PKG_VERSION")),
     );
     let service = match config.transport()? {
@@ -586,6 +1544,22 @@ struct McpTool {
 
 #[async_trait]
 impl Tool for McpTool {
+    /// A read-only call is cancelled on steer: an in-flight `tools/call`
+    /// sends `notifications/cancelled`, and a server task it already
+    /// returned is asked to cancel with `tasks/cancel` ([Server::call_once],
+    /// [Server::await_read_task]). A write that has already begun must be
+    /// accounted for: it finishes (and a server task it returns is handed to
+    /// the task table before the steer is processed). Only a server's
+    /// `readOnlyHint: true` makes a tool read-only; a missing or untrusted
+    /// hint counts as a write.
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        if self.read_only {
+            crate::runtime::OnSteer::Cancel
+        } else {
+            crate::runtime::OnSteer::Finish
+        }
+    }
+
     fn name(&self) -> &str {
         &self.exposed
     }
@@ -641,7 +1615,29 @@ impl Tool for McpTool {
 
     async fn run(&self, input: Value) -> ToolOutput {
         match input {
-            Value::Object(args) => self.server.call(&self.tool, args, self.read_only).await,
+            Value::Object(args) => {
+                self.server
+                    .call(&self.tool, args, self.read_only, None)
+                    .await
+            }
+            _ => ToolOutput::error("Invalid input: expected a JSON object"),
+        }
+    }
+
+    /// The dispatcher's admission guard moves with the call, so a write the
+    /// server runs as a background task keeps its resource ownership until
+    /// the server-side work ends.
+    async fn run_admitted(
+        &self,
+        input: Value,
+        guard: crate::tools::scheduling::Guard,
+    ) -> ToolOutput {
+        match input {
+            Value::Object(args) => {
+                self.server
+                    .call(&self.tool, args, self.read_only, Some(guard))
+                    .await
+            }
             _ => ToolOutput::error("Invalid input: expected a JSON object"),
         }
     }

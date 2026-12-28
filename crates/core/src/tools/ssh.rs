@@ -13,6 +13,10 @@ use tokio::process::Command;
 
 use super::bash::{self, MAX_TIMEOUT_MS};
 use super::{Tool, ToolOutput, parse_input, scheduling};
+use crate::runtime::{
+    self, OnSteer,
+    process::{self, Outcome, Process},
+};
 use crate::security::sandbox;
 
 static CONFIG: OnceLock<Arc<Config>> = OnceLock::new();
@@ -92,7 +96,15 @@ impl Tool for SshTool {
         }
     }
 
+    fn on_steer(&self) -> OnSteer {
+        OnSteer::Cooperate
+    }
+
     async fn run(&self, input: Value) -> ToolOutput {
+        runtime::dispatch(self, input).await
+    }
+
+    async fn run_admitted(&self, input: Value, guard: scheduling::Guard) -> ToolOutput {
         let input: Input = parse_input!(input);
         let Some(target) = self.config.targets.get(&input.target) else {
             return ToolOutput::error(
@@ -102,11 +114,18 @@ impl Tool for SshTool {
         if input.timeout_ms == Some(0) {
             return ToolOutput::error("timeout_ms must be greater than zero");
         }
-        let (command, _guard) = match command(target, &input.command) {
+        let (command, sandbox) = match command(target, &input.command) {
             Ok(command) => command,
             Err(error) => return ToolOutput::error(error),
         };
-        let mut output = run_process(command, bash::timeout(input.timeout_ms)).await;
+        let mut output = run_process(
+            command,
+            bash::timeout(input.timeout_ms),
+            sandbox,
+            guard,
+            &format!("ssh {}", input.target),
+        )
+        .await;
         output.content = format!(
             "[remote target {} in {}]\n{}",
             input.target, target.directory, output.content
@@ -142,7 +161,13 @@ fn command(
     Ok((command, guard))
 }
 
-async fn run_process(mut command: Command, timeout_ms: u64) -> ToolOutput {
+async fn run_process(
+    mut command: Command,
+    timeout_ms: u64,
+    sandbox: Option<sandbox::Guard>,
+    guard: scheduling::Guard,
+    label: &str,
+) -> ToolOutput {
     let child = match command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -153,8 +178,16 @@ async fn run_process(mut command: Command, timeout_ms: u64) -> ToolOutput {
         Ok(child) => child,
         Err(error) => return ToolOutput::error(format!("Failed to start SSH. {error}")),
     };
-    let (waited, stdout, stderr) = bash::capture(child, timeout_ms, "ssh", "ssh-stderr").await;
-    let text = bash::joined(&stdout, &stderr);
+    let process = Process::new(child, sandbox, guard, Some(timeout_ms));
+    let shells = super::shells::current();
+    let (waited, stdout, stderr) = match process
+        .collect(label, ("ssh", "ssh-stderr"), shells.as_deref(), None)
+        .await
+    {
+        Outcome::Background(output) => return output,
+        Outcome::Exit(status, stdout, stderr) => (status, stdout, stderr),
+    };
+    let text = process::joined(&stdout, &stderr);
     match waited {
         Ok(Ok(status)) if status.success() => ToolOutput::ok(if text.is_empty() {
             "(no output)".into()

@@ -4,6 +4,7 @@ import { ArrowLeft, ChevronDown } from "lucide-react"
 import { api, type Subagent, type SubagentTranscriptEntry, type TurnFile } from "@harness/sdk"
 import Answer from "../Answer"
 import { clockText, SubagentList, useSubagents } from "../SubagentTree"
+import { waitReason } from "../runtime"
 import { AgentMark, subagentName, subagentStatusLabel } from "../subagents"
 import { ToolActivity } from "../ToolActivity"
 import TurnChanges from "../TurnChanges"
@@ -93,7 +94,7 @@ function AgentDetail({ agent, index, task, cwd, onBack }: {
       {detail.error && <p className="error">{detail.error.message}</p>}
       {detail.isLoading && <p className="hint">读取中…</p>}
       {data && <Transcript index={index} entries={data.transcript} running={running} cwd={cwd} worktree={current.worktree?.dir}/>}
-      {running && <p className="note">运行中…</p>}
+      {running && <p className="note">{waitReason(current.runtime) || "运行中…"}</p>}
       {data && !running && data.transcript.length <= (prompt ? 1 : 0) && <p className="hint">暂无执行记录</p>}
     </div>
   </section>

@@ -3,6 +3,7 @@
 // crates/core/src/protocol.rs; keep the two in step when adding event types.
 
 import type { Artifact, TurnFile } from "./workspace"
+import type { RuntimeSnapshot, RuntimeWait } from "./client"
 
 export type ContextUsage = { used_tokens: number; context_window_size: number; used_percentage: number }
 export type Question = { question: string; options: { label: string; description: string }[] }
@@ -26,7 +27,8 @@ export type TaskEvent =
   | { type: "tool_result"; name: string; id?: string; parent?: string; content: string; is_error: boolean; images?: MediaBlock[]; at?: number; duration_ms?: number; round?: number; step?: number }
   | { type: "hook"; message: string }
   | { type: "error" | "cancelled" | "done"; message?: string; elapsed_seconds?: number }
-  | { type: "status"; status: "idle" | "running" | "waiting" | "error" | "cancelled"; model: string; active?: boolean; started?: number; elapsed?: number }
+  | { type: "status"; status: "idle" | "running" | "waiting" | "error" | "cancelled"; model: string; active?: boolean; started?: number; elapsed?: number; wait?: RuntimeWait | null; runtime?: RuntimeSnapshot }
+  | { type: "runtime"; runtime: RuntimeSnapshot; wait?: RuntimeWait | null }
   | ({ type: "context" } & ContextUsage)
   | { type: "compact_start" }
   | { type: "compact_skipped"; round?: number }

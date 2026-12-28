@@ -8,11 +8,9 @@
 //! is brought up again until there is a reply. Nor does it wait for
 //! reasoning or a command that takes minutes.
 
-use std::time::Duration;
-
 use serde_json::{Value, json};
 
-use super::inbox::{Arrived, Inbox};
+use super::inbox::Arrived;
 use crate::llm::Message;
 
 /// How the announcement of a message starts.
@@ -32,35 +30,6 @@ working. It changes or adds to your task and takes precedence over your current 
 const REMINDERS: u8 = 2;
 /// How much of a message a reminder quotes.
 const QUOTED: usize = 300;
-
-/// How long a response that is still only reasoning may go on once a
-/// message waits, before it is given up for a request with the message.
-/// Most responses get to their point sooner.
-const REASONING_GRACE: Duration = Duration::from_secs(10);
-/// How long a command may go on in the foreground once a message waits.
-const COMMAND_GRACE: Duration = Duration::from_secs(5);
-
-/// Resolves when a message has waited long enough for a response that is
-/// still only reasoning.
-pub(super) async fn outwaits_reasoning(inbox: &Inbox) {
-    outwaits(inbox, REASONING_GRACE).await;
-}
-
-/// Resolves when a message has waited long enough for a command.
-pub(crate) async fn outwaits_command(inbox: &Inbox) {
-    outwaits(inbox, COMMAND_GRACE).await;
-}
-
-async fn outwaits(inbox: &Inbox, grace: Duration) {
-    loop {
-        inbox.message_waits().await;
-        tokio::time::sleep(grace).await;
-        // It may have been taken back.
-        if inbox.has_message() {
-            return;
-        }
-    }
-}
 
 /// Adds what arrived to the history. In the middle of the work, after tool
 /// results, messages are announced; after a finished reply they are simply
@@ -167,6 +136,8 @@ impl Unanswered {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::Inbox;
+    use std::time::Duration;
 
     fn text(text: &str) -> Value {
         json!({"type": "text", "text": text})
@@ -261,10 +232,13 @@ mod tests {
     async fn a_message_taken_back_interrupts_nothing() {
         let (inbox, grace) = (Inbox::default(), Duration::from_millis(10));
         let id = inbox.push_message(vec![text("a")], None);
-        let wait = tokio::time::timeout(Duration::from_millis(100), outwaits(&inbox, grace));
+        let wait = tokio::time::timeout(
+            Duration::from_millis(100),
+            crate::runtime::steer_after(&inbox, grace),
+        );
         let (waited, ()) = tokio::join!(wait, async { assert!(inbox.withdraw(id)) });
         assert!(waited.is_err());
         inbox.push_message(vec![text("b")], None);
-        outwaits(&inbox, grace).await;
+        crate::runtime::steer_after(&inbox, grace).await;
     }
 }

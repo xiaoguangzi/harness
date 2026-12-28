@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Square } from "lucide-react"
 import { api, type Subagent } from "@harness/sdk"
+import { waitReason } from "./runtime"
 import { AgentMark, subagentName, subagentStatusLabel } from "./subagents"
 
 export function clockText(seconds: number) {
@@ -41,7 +42,7 @@ export function AgentSummary({ agents, onOpen }: { agents: Subagent[]; onOpen: (
 }
 
 function preview(agent: Subagent) {
-  if (agent.status === "running" && agent.last_call) return agent.last_call
+  if (agent.status === "running") return waitReason(agent.runtime) || agent.last_call || agent.preview || ""
   if (agent.status === "stopped") return "已停止"
   return agent.preview?.replace(/^#{1,6}\s+/, "").replace(/\*\*|`/g, "") || ""
 }

@@ -24,7 +24,6 @@ pub(crate) use harness_workspace::spill;
 pub use harness_workspace::workdir;
 pub mod deepseek;
 pub mod install_skill;
-pub(crate) mod progress;
 pub mod question;
 #[allow(dead_code)] // `todo_write` isn't registered; see `with_defaults`
 pub mod todo;
@@ -206,10 +205,27 @@ pub trait Tool: Send + Sync {
             scheduling::Access::Workspace
         }
     }
+    /// The files this call writes, by resource key, for keeping same-file
+    /// writes in declaration order. A file-shaped `access` is used by default;
+    /// a tool with a broader access (an exclusive workspace or named resource)
+    /// overrides this to name the files it changes.
+    fn file_writes(&self, input: &Value) -> Vec<String> {
+        match self.access(input) {
+            scheduling::Access::File(key) => vec![key],
+            _ => Vec::new(),
+        }
+    }
     /// Renames the parameters a model gave under the Claude Code tool's
     /// names (`file_path`) to this tool's own, and drops those it has no use
     /// for: models trained on Claude Code's transcripts reach for them.
     fn normalize_input(&self, _input: &mut Map<String, Value>) {}
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Finish
+    }
+    /// A process handler transfers the guard with the child on handoff.
+    async fn run_admitted(&self, input: Value, _guard: scheduling::Guard) -> ToolOutput {
+        self.run(input).await
+    }
     async fn run(&self, input: Value) -> ToolOutput;
 }
 
@@ -439,11 +455,17 @@ impl ToolRegistry {
         let Some(tool) = self.tools.get(name) else {
             return ToolOutput::error(format!("Unknown tool: {name}"));
         };
-        let _guard = match scheduling::acquire(tool.access(&input)).await {
-            Ok(guard) => guard,
-            Err(held) => return ToolOutput::error(held),
-        };
-        tool.run(input).await
+        crate::runtime::dispatch(tool.as_ref(), input).await
+    }
+
+    /// The file keys a call of `name` with `input` writes, for holding
+    /// same-file declarations in order before hooks or scripts can reorder
+    /// them.
+    pub(crate) fn file_writes(&self, name: &str, input: &Value) -> Vec<String> {
+        self.tools
+            .get(name)
+            .map(|tool| tool.file_writes(input))
+            .unwrap_or_default()
     }
 }
 
@@ -837,33 +859,23 @@ pub(crate) async fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Resul
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let name = target.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
-    })?;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let temp = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    // Prepare through a drop-cleaned temporary file. No await between the
+    // commit and the caller's synchronous checkpoint/tracker updates: a hard
+    // stop cannot leave a detached rename running after its lease is dropped.
+    use std::os::unix::fs::PermissionsExt;
     let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
-    let result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .await?;
-        file.write_all(contents).await?;
-        drop(file);
-        if let Some(permissions) = permissions {
-            tokio::fs::set_permissions(&temp, permissions).await?;
-        }
-        tokio::fs::rename(&temp, &target).await
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".harness-write-");
+    if permissions.is_none() {
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp).await;
+    let (file, temp) = builder.tempfile_in(parent)?.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    file.write_all(contents).await?;
+    file.flush().await?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions).await?;
     }
-    result
+    drop(file);
+    temp.persist(target).map_err(|e| e.error)
 }

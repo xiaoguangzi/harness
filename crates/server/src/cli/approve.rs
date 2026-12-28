@@ -299,9 +299,18 @@ impl Asker for TerminalAsker {
         if !self.out.keys_routed() {
             return None;
         }
+        // A steer can revoke an approval queued behind another prompt.
+        struct Queued<'a>(&'a AtomicUsize);
+        impl Drop for Queued<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         self.waiting.fetch_add(1, Ordering::SeqCst);
+        let queued = Queued(&self.waiting);
         let _turn = self.turn.lock().await;
-        let waiting = self.waiting.fetch_sub(1, Ordering::SeqCst) - 1;
+        drop(queued);
+        let waiting = self.waiting.load(Ordering::SeqCst);
         // Closed when answered, or when the call that asks is dropped.
         struct Close<'a>(&'a Output);
         impl Drop for Close<'_> {

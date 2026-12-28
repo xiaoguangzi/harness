@@ -6,6 +6,7 @@ pub mod memory;
 pub mod mentions;
 pub mod prompt;
 pub mod protocol;
+pub mod runtime;
 pub mod security;
 pub mod session;
 pub mod settings;

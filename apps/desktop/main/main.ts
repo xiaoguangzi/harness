@@ -29,15 +29,20 @@ async function resolveWorkspaceFile(cwd: string, name: string): Promise<string> 
   return file
 }
 type Connection = { url: string; token: string; workspace_id: string }
-type Runtime = { server: Connection; cwd: string; browser: BrowserManager; window: BrowserWindow; contents: WebContents; view?: WebContentsView; dispose: () => void }
+type Runtime = { server: Connection; cwd: string; browser: BrowserManager; window: BrowserWindow; contents: WebContents; view?: WebContentsView; busy?: boolean; retain?: boolean; inFlight: number; lastActivity: number; dispose: () => void }
 const windows = new Map<BrowserWindow, Map<string, Runtime>>()
 const activeWorkspaces = new Map<BrowserWindow, Runtime>()
 const runtimeContexts = new Map<WebContents, Runtime>()
 const workspaceSwitches = new Map<BrowserWindow, Promise<void>>()
 const pendingSessions = new Map<WebContents, string>()
 const activeSessions = new Map<WebContents, string | null>()
-// Active workspace plus one recent workspace; older runtimes are released on switch.
+// Only idle, disposable workspaces count against the cache budget.
 const MAX_RETAINED_WORKSPACES = 2
+// Activity crosses two async channels (server stdout and the renderer's
+// active-session post). A workspace used moments ago may already own a turn
+// the main process has not heard about yet, so keep it through this switch.
+const WORKSPACE_GRACE_MS = 5000
+const ACTIVITY_PROBE_TIMEOUT_MS = 1500
 let partition = 0
 let quitting = false
 let lastWindow: BrowserWindow | undefined
@@ -335,6 +340,11 @@ async function startServer(cwd: string, contents: WebContents): Promise<{ connec
             return
           }
           if (typeof update?.active !== "boolean") return
+          const runtime = runtimeContexts.get(contents)
+          if (runtime) {
+            runtime.busy = update.active
+            if (update.active) runtime.lastActivity = Date.now()
+          }
           trackActivity(child, update.active)
           notifyWindows("background")
         })
@@ -342,6 +352,36 @@ async function startServer(cwd: string, contents: WebContents): Promise<{ connec
       } catch { halt(); reject(new Error("无法连接本地服务")) }
     })
   })
+}
+
+// Ask a candidate's own service whether it still owns running work, instead
+// of trusting only the asynchronous activity line and renderer polling.
+async function serverActive(runtime: Runtime): Promise<boolean> {
+  try {
+    const response = await fetch(runtime.server.url + "/api/tasks", {
+      headers: { Authorization: "Bearer " + runtime.server.token, Origin: origin, "X-Harness": "desktop" },
+      redirect: "error", signal: AbortSignal.timeout(ACTIVITY_PROBE_TIMEOUT_MS),
+    })
+    if (!response.ok) return true
+    const tasks: unknown = await response.json()
+    if (!Array.isArray(tasks)) return true
+    return tasks.some(task => {
+      if (!task || typeof task !== "object") return true
+      const entry = task as {
+        status?: unknown; active?: unknown; pending_permissions?: unknown; pending_questions?: unknown; pending_tasks?: unknown
+        runtime?: { calls?: unknown; processes?: unknown; tasks?: unknown; agents?: unknown } | null
+      }
+      return entry.status === "running" || entry.status === "waiting" || entry.active === true
+        || !!entry.pending_permissions || !!entry.pending_questions || !!entry.pending_tasks
+        || !!(Array.isArray(entry.runtime?.calls) && entry.runtime.calls.length)
+        || !!(Array.isArray(entry.runtime?.processes) && entry.runtime.processes.length)
+        || !!(Array.isArray(entry.runtime?.tasks) && entry.runtime.tasks.length)
+        || !!(Array.isArray(entry.runtime?.agents) && entry.runtime.agents.length)
+    })
+  } catch {
+    // If the service cannot answer, assume it may still own running work.
+    return true
+  }
 }
 
 async function temporary(first = false) {
@@ -480,6 +520,8 @@ async function serve(request: Request, contents: WebContents) {
       if (session !== null && session !== undefined && (typeof session !== "string" || !session.trim())) throw new Error("需要有效的会话")
       const value = typeof session === "string" ? session : null
       activeSessions.set(contents, value)
+      context.retain = (body as { retain?: boolean } | null)?.retain === true
+      context.lastActivity = Date.now()
       return Response.json({ session: value })
     } else if (path === "/desktop/new") {
       await openProject(await temporary(), window, url.searchParams.get("window") === "new")
@@ -554,21 +596,33 @@ async function serve(request: Request, contents: WebContents) {
   }
   const workspace = path.startsWith(prefix) ? path.slice(prefix.length) : ""
   const allowed = get
-    ? /^\/api\/sessions\/[\w.-]+\/trajectory(?:\/export)?$/.test(path) ||
+    ? path === "/api/runtime/resources" || /^\/api\/sessions\/[\w.-]+\/trajectory(?:\/export)?$/.test(path) ||
       /^\/api\/(info|sessions|sessions\/all|sessions\/projects|sessions\/overview|memory|schedules|extensions|mcp-servers|mcp-servers\/[\w.-]+|plugins(?:\/(?:marketplaces|available|details))?|tools|tasks|tasks\/\d+|tasks\/\d+\/(?:events|subagents|subagents\/[\w.-]+|checkpoints|permissions))$/.test(path) ||
       /^(files(\/(stat|content|office-edit|download|diff))?|events|artifacts|changes|project-changes)$/.test(workspace)
     : request.method === "PUT" ? workspace === "files/content" || workspace === "files/office-edit" || /^\/api\/(extensions|memory|mcp-servers|schedules\/[\w-]+)$/.test(path)
     : request.method === "DELETE" ? /^\/api\/(models|tasks\/\d+|mcp-servers\/[\w.-]+|sessions\/[\w.-]+|schedules\/[\w-]+)$/.test(path)
     : request.method === "POST" && (
-      /^\/api\/(history|memory\/(?:delete|enabled)|chrome|providers|providers\/enabled|providers\/models|models|models\/default|models\/title|deepseek|extensions\/(?:reload|switch|skills)|mcp-servers|mcp-servers\/import|tools|tools\/[\w.-]+|schedules|plugins\/(?:install|uninstall|enable|disable|configure|update|marketplaces\/(?:add|remove))|tasks|tasks\/\d+\/(?:messages(?:\/\d+\/withdraw)?|model|effort|cancel|fork|mode|browser|subagent-model|permissions\/\d+|questions\/\d+|subagents\/[\w.-]+\/stop|checkpoints|rewind)|sessions\/[\w.-]+\/(?:resume|fork|archive|project|title|auto-title))$/.test(path)
+      /^\/api\/(history|memory\/(?:delete|enabled)|chrome|providers|providers\/enabled|providers\/models|models|models\/default|models\/title|deepseek|extensions\/(?:reload|switch|skills)|mcp-servers|mcp-servers\/import|tools|tools\/[\w.-]+|schedules|plugins\/(?:install|uninstall|enable|disable|configure|update|marketplaces\/(?:add|remove))|tasks|tasks\/\d+\/(?:messages(?:\/\d+\/withdraw)?|model|effort|cancel|fork|mode|browser|subagent-model|permissions\/\d+|questions\/\d+|subagents\/[\w.-]+\/stop|processes\/[\w.-]+\/stop|checkpoints|rewind)|sessions\/[\w.-]+\/(?:resume|fork|archive|project|title|auto-title))$/.test(path)
       || /^(files\/(upload|search|move)|artifacts)$/.test(workspace))
   if (!allowed) {
     return Response.json({ error: `无法访问 ${request.method} ${path}：桌面代理未授权此接口` }, { status: 403 })
   }
-  const response = await fetch(server.url + path + url.search, {
-    method: request.method, headers, redirect: "error", signal: request.signal,
-    body: get ? undefined : await request.arrayBuffer(),
-  })
+  // Any task mutation from the renderer (new turn, message, stop) marks the
+  // workspace as just used, even before the server reports active work.
+  if (path.startsWith("/api/") && !get) context.lastActivity = Date.now()
+  if (!get) context.inFlight++
+  let response: Response
+  try {
+    response = await fetch(server.url + path + url.search, {
+      method: request.method, headers, redirect: "error", signal: request.signal,
+      body: get ? undefined : await request.arrayBuffer(),
+    })
+  } finally {
+    if (!get) {
+      context.inFlight--
+      context.lastActivity = Date.now()
+    }
+  }
   if (response.ok && ((request.method === "POST" && ["/api/providers", "/api/providers/enabled", "/api/models", "/api/models/default", "/api/models/title", "/api/deepseek"].includes(path)) ||
       (request.method === "DELETE" && path === "/api/models"))) {
     await synchronizeModels(server)
@@ -688,7 +742,7 @@ async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversa
         void ui.closeAllConnections().catch(() => {})
         void ui.clearData().catch(() => {})
       }
-      runtime = { server, cwd, browser, window, contents, view, dispose }
+      runtime = { server, cwd, browser, window, contents, view, dispose, inFlight: 0, lastActivity: Date.now() }
       runtimeContexts.set(contents, runtime)
       runtimes.set(cwd, runtime)
       contents.once("destroyed", dispose)
@@ -707,15 +761,43 @@ async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversa
       notifyWindows("newChat", [contents])
     }
     if (previous && previous !== runtime) {
+      // The old renderer must still receive its open-project response.
+      // Start its idle grace when it actually becomes hidden.
+      previous.lastActivity = Date.now()
       previous.browser.setActive(false)
       previous.view?.setVisible(false)
     }
     // Touch the active runtime last so eviction drops the least recently used one.
     runtimes.delete(cwd)
     runtimes.set(cwd, runtime)
-    for (const candidate of [...runtimes.values()]) {
-      if (runtimes.size <= MAX_RETAINED_WORKSPACES) break
-      if (candidate !== runtime) candidate.dispose()
+    // Disposing a renderer also stops its Rust process. Do not turn a
+    // workspace switch into cancellation of someone else's running turn.
+    // Busy, retained or recently used workspaces stay; only idle ones count
+    // against the budget. Before releasing one, ask its own service so an
+    // activity line or retain post still in flight cannot get it killed.
+    const others = [...runtimes.values()].filter(r => r !== runtime)
+    runtime.lastActivity = Date.now()
+    const protectedRuntime = (r: Runtime) =>
+      r === previous || r.busy || r.retain || r.inFlight > 0 || Date.now() - r.lastActivity < WORKSPACE_GRACE_MS
+    const candidates = others.filter(r => !protectedRuntime(r))
+    const protectedCount = others.length - candidates.length
+    const keep = Math.max(0, MAX_RETAINED_WORKSPACES - 1 - protectedCount)
+    let toDispose = Math.max(0, candidates.length - keep)
+    if (toDispose > 0) {
+      const active = await Promise.all(candidates.map(candidate => serverActive(candidate)))
+      for (const [index, candidate] of candidates.entries()) {
+        if (toDispose <= 0) break
+        if (active[index]) {
+          candidate.busy = true
+          candidate.lastActivity = Date.now()
+          continue
+        }
+        // Re-check: a renderer request may have reached this runtime while probing.
+        if (protectedRuntime(candidate)) continue
+        if (runtimes.get(candidate.cwd) !== candidate) continue
+        candidate.dispose()
+        toDispose--
+      }
     }
     activeWorkspaces.set(window, runtime)
     if (view) {

@@ -245,6 +245,25 @@ impl Tool for OfficeTool {
         }
     }
 
+    /// `run` and `pack` write `output_path` while holding the exclusive
+    /// workspace claim; name that file so edits declared before or after them
+    /// keep their order instead of racing their hooks.
+    fn file_writes(&self, input: &Value) -> Vec<String> {
+        let path = match input["action"].as_str() {
+            Some("run" | "pack") => input["output_path"].as_str(),
+            _ => None,
+        };
+        if let Some(path) = path
+            && let scheduling::Access::File(key) = scheduling::file_access(&json!({"path": path}))
+        {
+            return vec![key];
+        }
+        match self.access(input) {
+            scheduling::Access::File(key) => vec![key],
+            _ => Vec::new(),
+        }
+    }
+
     fn read_only(&self) -> bool {
         false
     }

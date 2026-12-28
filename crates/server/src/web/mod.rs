@@ -117,9 +117,18 @@ pub(super) fn notify_desktop(payload: Value) {
 async fn report_activity(state: &AppState) {
     use std::io::Write;
 
-    let mut active = false;
+    // Sync the parent with work that already exists when the reporter starts;
+    // the desktop side defaults to inactive and would otherwise miss it.
+    let mut active = state.tasks.lock().unwrap().values().any(|t| t.is_active());
+    if active && writeln!(std::io::stdout(), "{}", json!({"active": active})).is_err() {
+        return;
+    }
     loop {
-        TASK_STATUS_CHANGED.notified().await;
+        // Register before reading state so a change between the read and the
+        // await is not missed.
+        let changed = TASK_STATUS_CHANGED.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let busy = state.tasks.lock().unwrap().values().any(|t| t.is_active());
         if busy != active {
             active = busy;
@@ -127,6 +136,7 @@ async fn report_activity(state: &AppState) {
                 break;
             }
         }
+        changed.await;
     }
 }
 
@@ -327,6 +337,7 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         .route("/api/deepseek", post(save_deepseek))
         .route("/api/tools", get(list_tools))
         .route("/api/tools/{name}", post(call_tool))
+        .route("/api/runtime/resources", get(runtime_resources))
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/{id}", get(get_task).delete(delete_task))
         .route("/api/tasks/{id}/messages", post(send_message))
@@ -341,6 +352,10 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
             post(set_task_subagent_model),
         )
         .route("/api/tasks/{id}/cancel", post(cancel_task))
+        .route(
+            "/api/tasks/{id}/processes/{shell_id}/stop",
+            post(stop_process),
+        )
         .route("/api/tasks/{id}/fork", post(fork_task))
         .route("/api/tasks/{id}/events", get(task_events))
         .route("/api/tasks/{id}/subagents", get(list_subagents))
@@ -1547,6 +1562,47 @@ async fn start_scheduled_task(
     .await
 }
 
+fn collect_runtime_tasks(snapshot: &Value, tasks: &mut Vec<Value>) {
+    if let Some(items) = snapshot.get("tasks").and_then(Value::as_array) {
+        tasks.extend(items.iter().cloned());
+    }
+    if let Some(agents) = snapshot.get("agents").and_then(Value::as_array) {
+        for agent in agents {
+            if let Some(runtime) = agent.get("runtime") {
+                collect_runtime_tasks(runtime, tasks);
+            }
+        }
+    }
+}
+
+/// Cross-session view of the resource scheduler: who holds each resource
+/// and who is queued behind it, with session, task and subagent identity,
+/// plus every running long-lived MCP task.
+async fn runtime_resources(State(state): State<Shared>) -> Json<Value> {
+    let entries: Vec<Value> = harness_core::tools::scheduling::snapshot()
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "resources": entry.resources,
+                "owner": entry.owner,
+                "session": entry.session,
+                "task": entry.task,
+                "agent": entry.agent,
+                "agent_type": entry.agent_type,
+                "background": entry.background,
+                "running": entry.running,
+            })
+        })
+        .collect();
+    let live: Vec<_> = state.tasks.lock().unwrap().values().cloned().collect();
+    let mut tasks = Vec::new();
+    for task in &live {
+        collect_runtime_tasks(&task.runtime_snapshot(), &mut tasks);
+    }
+    Json(json!({ "entries": entries, "tasks": tasks }))
+}
+
 async fn list_tasks(State(state): State<Shared>) -> Json<Value> {
     let tasks = state.tasks.lock().unwrap();
     Json(Value::Array(
@@ -1573,6 +1629,17 @@ async fn get_subagent(
     Ok(Json(task.subagents.detail(&agent_id).map_err(|e| {
         api_error(StatusCode::NOT_FOUND, format!("{e:#}"))
     })?))
+}
+
+async fn stop_process(
+    State(state): State<Shared>,
+    Path((id, shell_id)): Path<(u64, String)>,
+) -> ApiResult<Json<Value>> {
+    let task = find_task(&state, id)?;
+    task.stop_process(&shell_id)
+        .await
+        .map_err(|e| api_error(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(task.summary()))
 }
 
 async fn stop_subagent(
@@ -2946,6 +3013,8 @@ async fn create_task(
 #[derive(Deserialize)]
 struct NewMessage {
     prompt: String,
+    #[serde(default)]
+    delivery: harness_core::runtime::Delivery,
     /// Images pasted into the prompt, resolving its `[Image #n]`
     /// placeholders; empty when the prompt carries none.
     #[serde(default)]
@@ -2990,7 +3059,7 @@ async fn send_message(
             .await?
         }
     };
-    task.send(work, user)
+    task.send_with_delivery(work, user, req.delivery)
         .map_err(|e| api_error(StatusCode::CONFLICT, e))?;
     Ok(Json(task.summary()))
 }
@@ -3287,9 +3356,12 @@ async fn task_events(
         })
         .map(|item| {
             item.map(|event| {
-                Event::default()
-                    .id(event.seq.to_string())
-                    .data(&*event.data)
+                let frame = Event::default().data(&*event.data);
+                if event.live {
+                    frame
+                } else {
+                    frame.id(event.seq.to_string())
+                }
             })
         });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))

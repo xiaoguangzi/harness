@@ -22,6 +22,7 @@ pub(crate) mod signature;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -42,6 +43,9 @@ const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// What the model gets back at most; the rest goes to a file.
 const MAX_OUTPUT_BYTES: usize = 36_000;
+/// How long a steered script may take to acknowledge `stop` before its
+/// already-started calls are drained without waiting for its thread.
+const STEER_STOP_GRACE: Duration = Duration::from_millis(500);
 /// The images and PDF documents the script's calls returned that come back
 /// with its output, at most.
 const MAX_IMAGES: usize = 8;
@@ -300,6 +304,10 @@ impl Tool for CodeTool {
         scheduling::Access::Concurrent
     }
 
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cooperate
+    }
+
     async fn run(&self, input: Value) -> ToolOutput {
         let input: Input = parse_input!(input);
         let timeout_ms = input
@@ -328,26 +336,67 @@ impl Tool for CodeTool {
         let mut notes = String::new();
         // Changes made, in case the script fails with only some of them.
         let mut changes: Vec<String> = Vec::new();
+        let mut unawaited = Vec::new();
+        let mut steered = false;
+        // Same-file order shared with the batch this code call runs in; calls
+        // are claimed when the script submits them, in declaration order.
+        let order = crate::runtime::file_order();
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
         let (printed, end) = loop {
+            let deadline_at = drain_deadline;
+            let deadline = async {
+                match deadline_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(deadline);
             tokio::select! {
+                biased;
+                _ = crate::runtime::steering(), if !steered => {
+                    // Stop JS (including timers and caught exceptions) without
+                    // dropping already admitted writes. Their results are still
+                    // collected while the script thread winds down (bounded).
+                    steered = true;
+                    stopped = Some("a new instruction arrived".into());
+                    stop.store(true, Ordering::Relaxed);
+                    reply_tx = None;
+                    call_rx.close();
+                    drain_deadline = Some(tokio::time::Instant::now() + STEER_STOP_GRACE);
+                }
                 ended = &mut done => {
                     break ended.unwrap_or_else(|_| (String::new(), End::Threw("the script's thread failed".into())));
                 }
-                Some(call) = call_rx.recv(), if running.len() < MAX_CONCURRENT_CALLS => {
-                    running.push(nested_call(&self.tools, call));
+                Some(mut call) = call_rx.recv(), if !steered && running.len() < MAX_CONCURRENT_CALLS => {
+                    self.tools.normalize_input(&call.name, &mut call.input);
+                    let id = crate::agent::next_nested_id();
+                    let files = self.tools.file_writes(&call.name, &call.input);
+                    let claim = order.claim(&id, &call.name, &files);
+                    running.push(Box::pin(nested_call(&self.tools, call, id, claim)));
                 }
                 Some(Returned { id, output, halted, change }) = running.next() => {
                     media.add(&output.images);
-                    if let Some(note) = output.notes { notes.push_str(&note); }
                     changes.extend(change);
                     if halted {
-                        stopped = Some("a hook stopped the turn".into());
+                        stopped = stopped.or_else(|| Some("a hook stopped the turn".into()));
                         stop.store(true, Ordering::Relaxed);
                         reply_tx = None;
+                    }
+                    if steered || reply_tx.is_none() {
+                        // The script is no longer waiting for replies: keep the
+                        // result of an already-started call for the model.
+                        if let Some(note) = output.notes { notes.push_str(&note); }
+                        unawaited.push((id, output.content, output.is_error));
                     } else if let Some(tx) = &reply_tx {
+                        if let Some(note) = output.notes { notes.push_str(&note); }
                         let value = output.value.map(|v| *v);
                         let _ = tx.send(Reply { id, ok: !output.is_error, text: output.content, value });
                     }
+                }
+                _ = &mut deadline => {
+                    // The script thread did not stop promptly; leave it to the
+                    // engine's stop flag and drain the calls already started.
+                    break (String::new(), End::Stopped);
                 }
             }
         };
@@ -358,11 +407,17 @@ impl Tool for CodeTool {
         // are still running: they are left to finish and their results are
         // reported to the model, rather than cancelled because the script
         // that started them did not wait. The timeout bounds the script's
-        // own execution, not its calls.
-        while let Ok(call) = call_rx.try_recv() {
-            running.push(nested_call(&self.tools, call));
+        // own execution, not its calls. A new instruction revokes calls the
+        // script queued but did not start.
+        if !steered {
+            while let Ok(mut call) = call_rx.try_recv() {
+                self.tools.normalize_input(&call.name, &mut call.input);
+                let id = crate::agent::next_nested_id();
+                let files = self.tools.file_writes(&call.name, &call.input);
+                let claim = order.claim(&id, &call.name, &files);
+                running.push(Box::pin(nested_call(&self.tools, call, id, claim)));
+            }
         }
-        let mut unawaited = Vec::new();
         while let Some(returned) = running.next().await {
             let Returned {
                 id,
@@ -376,7 +431,7 @@ impl Tool for CodeTool {
                 notes.push_str(&note);
             }
             if halted {
-                stopped = Some("a hook stopped the turn".into());
+                stopped.get_or_insert_with(|| "a hook stopped the turn".into());
                 stop.store(true, Ordering::Relaxed);
             }
             unawaited.push((id, output.content, output.is_error));
@@ -425,8 +480,14 @@ struct Returned {
 }
 
 /// Runs one call a script made, through the conversation so hooks,
-/// permissions and tracking apply.
-async fn nested_call(tools: &ToolRegistry, call: engine::Call) -> Returned {
+/// permissions and tracking apply. `id` and `claim` were taken when the
+/// script submitted the call, so same-file calls keep script order.
+async fn nested_call(
+    tools: &ToolRegistry,
+    call: engine::Call,
+    id: String,
+    claim: crate::runtime::FileClaim,
+) -> Returned {
     let what = changes_something(tools, &call.name, &call.input).then(|| {
         let input = &call.input;
         let on = ["path", "command", "description"]
@@ -443,8 +504,10 @@ async fn nested_call(tools: &ToolRegistry, call: engine::Call) -> Returned {
             .trim_end()
             .to_string()
     });
-    let (output, halted) =
-        spill::whole(crate::agent::run_nested(tools, &call.name, call.input)).await;
+    let (output, halted) = spill::whole(crate::agent::run_nested(
+        tools, &call.name, call.input, id, claim,
+    ))
+    .await;
     Returned {
         id: call.id,
         change: what.filter(|_| !output.is_error),

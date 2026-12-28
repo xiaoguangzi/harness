@@ -169,6 +169,10 @@ impl Tool for DeepSeekSearch {
     fn access(&self, _input: &Value) -> scheduling::Access {
         scheduling::Access::Concurrent
     }
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cancel
+    }
+
     async fn run(&self, input: Value) -> ToolOutput {
         let input: SearchInput = parse_input!(input);
         if input.query.trim().is_empty() {
@@ -237,6 +241,10 @@ impl Tool for DeepSeekFetch {
     fn access(&self, _input: &Value) -> scheduling::Access {
         scheduling::Access::Concurrent
     }
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cancel
+    }
+
     async fn run(&self, input: Value) -> ToolOutput {
         let input: FetchInput = parse_input!(input);
         let url = match reqwest::Url::parse(input.url.trim()) {

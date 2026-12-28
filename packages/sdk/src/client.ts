@@ -5,7 +5,60 @@ import type { ContextUsage, MediaBlock } from "./events"
 export type { ContextUsage, MediaBlock, Question, TaskEvent } from "./events"
 export type BrowserMode = "auto" | "builtin" | "chrome"
 export type ToolMode = "minimal" | "standard" | "full"
+/** Who a runtime call, wait or resource claim belongs to. */
+export type RuntimeIdentity = {
+  session?: string; task?: number; agent?: string; agent_type?: string
+}
+export type RuntimeCall = {
+  id: number; call_id: string; tool: string; parent: number | null; elapsed_ms: number
+  /** Human-readable status or wait reason for this call. */
+  reason?: string
+} & RuntimeIdentity & (
+  | { phase: "preparing" | "permission" | "running" | "finishing" | "capacity" | "post_hook" }
+  | {
+      phase: "resource"; resource: string; owner: string; background: string | null; queued: boolean
+      /** The session, task and subagent holding the resource, when known. */
+      holder?: RuntimeIdentity | null
+    }
+  | { phase: "waiting"; tasks: string[] }
+)
+/** The first call a task is waiting on, with holder and actor identity. */
+export type RuntimeWait = RuntimeIdentity & {
+  call: number; tool: string; phase: string; reason?: string
+  resource?: string | null; owner?: string | null; background?: string | null; queued?: boolean
+  tasks?: string[]; holder?: RuntimeIdentity | null
+}
+export type RuntimeProcess = {
+  id: string; command: string; service: boolean; elapsed_ms: number
+} & RuntimeIdentity
+/** A long-running MCP task managed by the conversation. */
+export type RuntimeMcpTask = {
+  id: string; server: string; tool: string; status?: string; cancel_requested?: boolean; message?: string; elapsed_ms: number
+} & RuntimeIdentity
+/** A subagent's live runtime, nested under its parent task. */
+export type RuntimeAgent = {
+  id: string; agent_type: string; status: string
+  runtime: RuntimeSnapshot
+  wait?: RuntimeWait | null
+}
+export type RuntimeSnapshot = {
+  calls: RuntimeCall[]
+  processes: RuntimeProcess[]
+  /** Running long-lived MCP tasks, which can be stopped by task id. */
+  tasks?: RuntimeMcpTask[]
+  /** Live runtimes of running subagents. */
+  agents?: RuntimeAgent[]
+}
+/** One held or queued resource claim in the cross-session scheduler. */
+export type RuntimeResource = {
+  id: number; resources: string[]; owner: string
+  session?: string | null; task?: number | null; agent?: string | null; agent_type?: string | null
+  background?: string | null; running: boolean
+}
+export type RuntimeResources = { entries: RuntimeResource[]; tasks?: RuntimeMcpTask[] }
+export type Delivery = "queue" | "steer"
 export type Subagent = {
+  runtime?: RuntimeSnapshot | null
   id: string; agent_type: string; label: string; description: string; model: string
   effort?: string; updated_at?: number; preview?: string
   status: "running" | "completed" | "failed" | "stopped"
@@ -58,6 +111,9 @@ export type Schedule = ScheduleInput & {
   last_session_id: string | null
 }
 export type Task = {
+  runtime?: RuntimeSnapshot
+  /** The call the task is waiting on, if any, with holder and actor identity. */
+  wait?: RuntimeWait | null
   interrupted?: boolean
   project_id?: string | null
   orchestrator?: boolean
@@ -75,7 +131,7 @@ export type Task = {
   pending_permissions: number
   pending_questions: number
   /** Messages sent while the task runs that the model has not read yet. */
-  queued?: { id: number; text: string; attachments?: string[] | null }[]
+  queued?: { id: number; delivery?: Delivery; text: string; attachments?: string[] | null }[]
   context?: ContextUsage
   tool_mode?: ToolMode
   browser_mode?: BrowserMode
@@ -159,11 +215,15 @@ export const api = {
   deleteTask: (id: number, session: string) => request<{ deleted: number }>(`tasks/${id}?session=${encodeURIComponent(session)}`, undefined, "DELETE"),
   tasks: () => request<Task[]>("tasks"),
   task: (id: number) => request<Task>(`tasks/${id}`),
+  /** Cross-session resource claims: holders and queued waiters. */
+  resources: () => request<RuntimeResources>("runtime/resources"),
   start: (prompt: string, model: string, tool_mode?: ToolMode, images: PastedImage[] = [], effort?: string, worktree = false, browser_mode?: BrowserMode) => request<Task>("tasks", { prompt, model, tool_mode, images, effort, worktree, browser_mode }),
   resume: (id: string) => request<Task>(`sessions/${encodeURIComponent(id)}/resume`, {}),
   forkTask: (id: number, turn?: number) => request<Task>(`tasks/${id}/fork`, turn === undefined ? {} : { turn }),
   forkSession: (id: string, turn?: number) => request<Task>(`sessions/${encodeURIComponent(id)}/fork`, turn === undefined ? {} : { turn }),
-  send: (id: number, prompt: string, images: PastedImage[] = []) => request<Task>(`tasks/${id}/messages`, { prompt, images }),
+  send: (id: number, prompt: string, images: PastedImage[] = [], delivery: Delivery = "steer") => request<Task>(`tasks/${id}/messages`, { prompt, images, delivery }),
+  /** Stops a background shell (`shell_N`) or a long-lived MCP task (`mcp_N`). */
+  stopProcess: (id: number, process: string) => request<Task>(`tasks/${id}/processes/${encodeURIComponent(process)}/stop`, {}),
   /** Takes back a queued message; fails once the model has read it. */
   withdraw: (id: number, message: number) =>
     request<{ text: string; images?: MediaBlock[] | null; task: Task }>(`tasks/${id}/messages/${message}/withdraw`, {}),
@@ -264,9 +324,15 @@ export function subscribe(id: number, receive: (event: TaskEvent, seq: number) =
         for (const frame of frames) {
           const seq = /^id: *(\d+)/m.exec(frame)
           const data = /^data: *(.*)$/m.exec(frame)
-          if (!seq || !data) continue
-          const number = Number(seq[1])
+          if (!data || signal.aborted) continue
           const event = JSON.parse(data[1]) as TaskEvent
+          if (!seq) {
+            // Live snapshots have no durable cursor. Reconnecting replays
+            // the transcript from the last numbered event.
+            if (event.type === "runtime" || event.type === "status") receive(event, last)
+            continue
+          }
+          const number = Number(seq[1])
           // A real reset (rewind) also has a new id. An old duplicate must
           // never erase frames we already rendered.
           if (number <= last || signal.aborted) continue

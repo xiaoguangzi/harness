@@ -43,7 +43,7 @@ pnpm desktop
 - `crates/server` 构建 harness 可执行程序。原命令行和 --web 继续可用。--desktop 使用精简模式，关闭 Chrome 扩展、用户插件、钩子和项目指令加载。Phase 4 增加用户 Skills 和 MCP 的显式开关，默认关闭。独立运行时，标准输出首行含回环地址及本次启动的凭证，应按密钥保护。
 - `apps/desktop` 主进程启动 Rust，使用独立 Electron session 通过自定义协议提供本地资源，仅代理允许的接口。主进程为 Rust 请求附加 Origin、Bearer 和 X-Harness。渲染器无 Node 接口，不能获取后端令牌或配置文件原文。
 - `packages/sdk` 复用任务、审批和会话 HTTP API。SSE 中断后从最后序号续传。`apps/web` 每 24 ms 按事件顺序批量更新正文与工具记录，按需加载 Markdown。连续成功的工具调用可以展开查看，向上滚动会暂停跟随。窗口刷新后可以在侧栏重新打开运行中的任务。
-- `crates/server/src/storage.rs` 维护 SQLite sessions 和 messages 两张表。每次工具批次或轮次结束后用事务保存快照。停止任务时先修复工具调用配对再保存。重启后从消息重建界面。进程内事件和在途任务未跨服务重启持久化，旧 JSONL 历史未自动导入。 工作区之外的项目归属保存在 sessions 表的 project_id 列（旧库启动时通过 ALTER TABLE 补充），设置归属不会改变会话按工作区列出的方式；`/api/sessions/projects` 按该列分组。
+- `crates/server/src/storage.rs` 维护 SQLite sessions 和 messages 两张表。每次工具批次或轮次结束后用事务保存快照。停止任务时先修复工具调用配对再保存。重启后从消息重建界面。进程内事件、在途任务、进程表、资源队列和审批等待未跨服务重启持久化（P2 持久化与恢复设计见 [p2-runtime-roadmap.md](p2-runtime-roadmap.md)），旧 JSONL 历史未自动导入。 工作区之外的项目归属保存在 sessions 表的 project_id 列（旧库启动时通过 ALTER TABLE 补充），设置归属不会改变会话按工作区列出的方式；`/api/sessions/projects` 按该列分组。
 
 ### 验证
 
@@ -173,3 +173,15 @@ Agent 仅可操作本轮创建的标签。默认逐次审批，点击「查看�
 - **协调者独立入口**：侧栏新增「新建项目」入口，创建 `orchestrator: true` 的任务：自动生成或继承 `project_id`，只保留 `session_*` 与只读上下文工具（无 `bash`/`edit`/`write`），系统提示改为项目协调者——必须用 `session_create` 派发每项工作，不得亲自执行；派发的会话继承其项目。`orchestrator` 随会话 `Meta` 与 SQLite 列持久化，`session_json`、`Task summary` 和概览输出均带该标记，概览显示「协调者」徽标。
 - **子代理 vs 会话提示**：有 `session_*` 时系统提示明确区分：`agent` 在本对话内运行、结果临时回传；`session_*` 是项目里独立可见的对话，用于独立工作项或项目线程。
 - **设计来源**：工具化派生自 Codex 把子任务交给独立会话并在工具层管理的做法，项目分组的协调者/线程模型参考 Claude Projects；两者在此合并为同一任务表上的 `project_id` 归属与 `session_*` 协调工具。
+
+## Phase R · 运行时与调度重构
+
+- **三个生命周期分离**：对话推进（Agent Loop、模型请求、历史）与任务执行（每会话 Runtime、工具调度、进程表）、资源所有权（工作区共享调度器）解耦。一个未结束的工具、进程或资源锁不再把其他事情绑在一起。
+- **消息控制**：Queue 排队（自然边界）、Steer 追加（尽快到安全边界；前台命令转入后台、脚本停在命令处、未完成的模型请求在 1 秒宽限期后带上消息重新请求）、Stop 停止（取消当前轮次、终止前台进程组、修复历史、保留未读排队消息）。未读消息可撤回；后台命令与后台子 Agent 不因轮次停止被杀死。
+- **统一工具调度**：登记任务 → PreToolUse → 权限检查 → 资源准入 → 执行 → PostToolUse → 按原始顺序返回；独立工具并行推进，等待权限/资源/慢 Hook 不阻塞同批其他工具；同文件连续编辑通过 `FileOrder`/`FileClaim` 保留声明顺序（顶层调用、Code Mode 嵌套按脚本提交顺序、`office_author` 输出）；PostToolUse/PostToolUseFailure/PermissionDenied/PostToolBatch 可被 Steer 跳过并保留已执行结果（Hook 边界与执行前准入不设 350ms 宽限期，Steer 到达即响应，撤回不恢复已跳过 Hook）；执行前等待可撤销。
+- **中断策略**：工具声明 Cancel（只读）、Cooperate（Bash/SSH/Code/Agent/Wait）、Finish（Edit/Write/有副作用 MCP），由调度器统一执行，不再在工具内加特殊中断判断。
+- **独立进程生命周期**：Bash 与 SSH 共用 `runtime/process.rs` 的进程生命周期；`yield_time_ms` 或 Steer 将前台进程交接为后台，保留原进程、进程组、输出、超时截止时间、沙箱和资源守卫，不重跑也不重算超时；每会话 8 个后台槽位，满时在 `capacity` 阶段等待并重新申请。
+- **资源调度**：`Concurrent` / `WorkspaceRead` / `Workspace` / `File` / `Resource` / `Startup`；多资源原子申请、冲突请求公平排队、取消即撤销；被后台持有者挡住约 1 秒后明确返回资源、占用者与后台 `shell_id`，不再沉默等待一分钟；worktree 是独立工作区（仍共享 `.git`）。
+- **Runtime 观测与接口**：任务摘要带 `runtime.calls`（阶段、耗时、原因、资源占用/排队或等待任务）、`runtime.processes`、`runtime.tasks`（MCP 长任务）与 `runtime.agents`（活动子代理及其 `wait`），以及按 `wait_priority` 返回优先级最高（同优先级取最早调用）的 `wait`；所有条目带 `Identity`（`session`/`task`/`agent`/`agent_type`，子代理 `task` 为父任务数字 ID）；任务摘要与 SSE 提供 `queued`、`queue`、`waiting`、`waiting_tasks`、`request_progress`，并新增实时 `runtime` 与 `status` 事件；`/api/runtime/resources` 返回 `{entries, tasks}`；后台命令/MCP 任务自然退出与用户停止触发 Runtime 变更并唤醒模型；`POST /api/tasks/{id}/processes/{shell_id}/stop` 兼容 `shell_N` 与 `mcp_N`（MCP 请求取消后继续持锁并查询远端终态）；SDK 暴露 `Delivery`、`RuntimeSnapshot`、`withdraw`、`stopProcess`、`resources()`；桌面端运行任务菜单（含 MCP 任务）与等待原因由快照驱动，多工作区切换通过 `serverActive` 探测、5 秒宽限期与 `retain` 避免误杀后台任务。
+- **验收基线**。2026-12-28 Rust 136 项和桌面 116 项通过，包含 Chrome 扩展与 macOS 原生通知。隔离的真实模型单独验证通过。详见架构文档第 7.3 节。
+- **文档与后续**：当前架构与限制见 [architecture-runtime.md](architecture-runtime.md)；P2 长期设计（统一任务管理器、稳定 Runtime 协议、自动工作树、可恢复任务状态、运行时指标、清理工具内部调度）见 [p2-runtime-roadmap.md](p2-runtime-roadmap.md)。

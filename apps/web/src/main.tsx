@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useMemo, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
-import { ArrowUp, AtSign, Blocks, CornerDownRight, FileText, Folder, Layers, GitBranch, ListTree, Paperclip, Plus, Square, Undo2, X } from "lucide-react"
+import { Activity, ArrowUp, AtSign, Blocks, CornerDownRight, FileText, Folder, Layers, GitBranch, ListTree, Paperclip, Plus, Square, Undo2, X } from "lucide-react"
 import { desktop, subscribe, Workspace, type ContextUsage, type Info, type ModelDetails, type Provider, type Session, type Task, type TaskEvent, type ToolMode } from "@harness/sdk"
 import { empty, reduceEvents } from "./transcript"
 import "./style.css"
@@ -19,6 +19,7 @@ import Menu from "./Menu"
 import Conversation, { RunStatus } from "./Conversation"
 import ModelPicker from "./ModelPicker"
 import { initAppearance } from "./appearance"
+import { callStatus } from "./runtime"
 import { subagentStatusLabel } from "./subagents"
 const Trajectory = lazy(() => import("./Trajectory"))
 
@@ -176,6 +177,11 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
     }
     let lastSubagentStatus = new Map<string, string>()
     const stop = subscribe(id, (event, seq) => {
+      if (event.type === "runtime") {
+        client.setQueryData<Task[]>(["tasks"], current => current?.map(item => item.id === id
+          ? { ...item, runtime: event.runtime, wait: event.wait } : item))
+        return
+      }
       if (event.type === "reset") {
         setContext(undefined)
         setCompacting(false)
@@ -447,6 +453,9 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
               lines.push(`  ${agent.label || agent.description || agent.agent_type} · ${subagentStatusLabel(agent.status)} · ${agent.tool_calls} 次工具调用 · ${agent.seconds} 秒${agent.last_call ? " · " + agent.last_call : ""}`)
             }
           }
+          for (const call of task?.runtime?.calls || []) lines.push(`${call.tool} #${call.id} · ${callStatus(call)}`)
+          for (const process of task?.runtime?.processes || []) lines.push(`${process.id} · ${process.command}`)
+          for (const item of task?.runtime?.tasks || []) lines.push(`${item.id} · MCP ${item.server}/${item.tool}`)
           if (task?.pending_tasks) lines.push(`后台任务：${task.pending_tasks} 个`)
           if (!lines.length) lines.push("当前没有正在运行的子代理或后台任务。")
           return lines.join("\n")
@@ -613,7 +622,7 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
         return false
     }
   }
-  function send() {
+  function send(delivery: "queue" | "steer" = "steer") {
     if ((!text.trim() && !images[draft]?.length && !draftFiles[draft]?.length) || sending || uploading) return
     const currentText = useDraft.getState().drafts[draft] || ""
     if (creatingProject && (subagents === false || [...name.trim()].length > 40)) return
@@ -636,7 +645,7 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
       const promptText = useDraft.getState().drafts[draft] || ""
       const pasted = images[draft] || []
       const prompt = pasted.length ? promptText + "\n" + pasted.map(image => "[Image #" + image.n + "]").join(" ") : promptText
-      const result = await (id ? api.send(id, prompt, pasted)
+      const result = await (id ? api.send(id, prompt, pasted, delivery)
         : creatingProject ? api.startOrchestrator(prompt, model, pasted, effort, name.trim() || undefined)
         : api.start(prompt, model, toolMode, pasted, effort, worktree))
       write(draft, "")
@@ -674,7 +683,7 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
       {task.queued.map(item => <li key={item.id}>
         <CornerDownRight size={14}/>
         <span className="truncate" title={item.text}>{item.text}</span>
-        <small>模型稍后读取</small>
+        <small>{item.delivery === "queue" ? "已排队" : "等待处理"}</small>
         <button type="button" aria-label="撤回并编辑" title="撤回并编辑" onClick={() => withdraw(item.id)}><Undo2 size={13}/></button>
       </li>)}
     </ul>}
@@ -720,7 +729,7 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
           }
           if (suggestions.length && e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); chooseSuggestion(suggestions[suggestionIndex]); return }
           if (suggestions.length && e.key === "Escape") { e.preventDefault(); setSuggestions([]); return }
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(running && e.altKey ? "queue" : "steer") }
         }}/>
     </div>
     <div className="composer-controls">
@@ -745,16 +754,43 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
       </label>}
       {(worktree || task?.worktree?.exists !== false && task?.worktree) && <span className="worktree-info" title={task?.worktree?.dir || "独立工作树"}><GitBranch size={14}/><span className="truncate">{task?.worktree?.branch || "独立工作树"}</span></span>}
       {uploading && !sending && <span className="note">正在上传…</span>}
+      {task?.runtime && (task.runtime.calls.length > 0 || task.runtime.processes.length > 0 || (task.runtime.tasks?.length ?? 0) > 0) &&
+        <Menu className="runtime-menu" label="查看运行任务" trigger={<Activity size={16}/>}>
+          {task.runtime.calls.map(call => <div key={call.id} className="runtime-item">
+            <strong>{call.tool} #{call.id}</strong>
+            <span>{callStatus(call)} · {Math.floor(call.elapsed_ms / 1000)} 秒</span>
+          </div>)}
+          {task.runtime.processes.map(process => <div key={process.id} className="runtime-item">
+            <strong>{process.id} · {process.service ? "后台服务" : "后台命令"} · {Math.floor(process.elapsed_ms / 1000)} 秒</strong>
+            <span>{process.command}</span>
+            <button aria-label={`停止 ${process.id}`} onClick={() => act(async () => {
+              const next = await api.stopProcess(id, process.id)
+              if (mounted.current) select(next)
+            })}><Square size={12}/>停止</button>
+          </div>)}
+          {(task.runtime.tasks || []).map(item => <div key={item.id} className="runtime-item">
+            <strong>{item.id} · MCP 任务 · {Math.floor(item.elapsed_ms / 1000)} 秒</strong>
+            <span>{item.server} · {item.tool}</span>
+            {item.status === "unknown" && <span>远端状态未知，仍保留写入锁</span>}
+            {item.status === "cancelling" && <span>等待远端确认取消</span>}
+            <button disabled={item.cancel_requested} aria-label={`停止 ${item.id}`} onClick={() => act(async () => {
+              const next = await api.stopProcess(id, item.id)
+              if (mounted.current) select(next)
+            })}><Square size={12}/>停止</button>
+          </div>)}
+        </Menu>}
       {!!id && !trajectory && <button type="button" className="icon-button traj-entry" title="查看轨迹" aria-label="查看轨迹" onClick={() => showTrajectory(true)}><ListTree size={16} strokeWidth={1.9}/></button>}
       <ContextMeter task={task} compacting={compacting} failed={setError} refresh={refresh} percent={contextPercent}
         title={`${(contextUsage?.used_tokens || 0).toLocaleString()} / ${contextWindowSize.toLocaleString()} tokens`}/>
       {model ? <ModelPicker model={model} models={models} providers={providers} modelDetails={modelDetails} effort={effort} disabled={running || sending} onModel={changeModel} onEffort={changeEffort}/> : <button className="model-missing" onClick={() => window.dispatchEvent(new Event("harness:settings"))}>连接模型服务</button>}
       {running ? <>
-        {!!text.trim() || !!images[draft]?.length || !!draftFiles[draft]?.length ? <button className="send-steering" aria-label="追加指令" disabled={sending || uploading} onClick={send}><ArrowUp size={15}/>追加</button> : null}
+        {!!text.trim() || !!images[draft]?.length || !!draftFiles[draft]?.length ? <>
+          <button className="send-steering" aria-label="排队发送" title="等当前工具完成再处理（Option + Enter）" disabled={sending || uploading} onClick={() => send("queue")}>排队</button>
+          <button className="send-steering" aria-label="追加指令" title="尽快处理，正在运行的命令可转入后台（Enter）" disabled={sending || uploading} onClick={() => send()}><ArrowUp size={15}/>追加</button></> : null}
         <button className="send stop" aria-label="停止任务" onClick={() => act(async () => { const next = await api.cancel(id); if (mounted.current) select(next) })}><Square size={11} fill="currentColor"/></button>
       </>
-        : creatingProject ? <button className="primary create-submit" disabled={cannotSend || subagents === false || [...name.trim()].length > 40} onClick={send}>创建项目</button>
-        : <button className="send" aria-label="发送" disabled={cannotSend} onClick={send}><ArrowUp size={20}/></button>}
+        : creatingProject ? <button className="primary create-submit" disabled={cannotSend || subagents === false || [...name.trim()].length > 40} onClick={() => send()}>创建项目</button>
+        : <button className="send" aria-label="发送" disabled={cannotSend} onClick={() => send()}><ArrowUp size={20}/></button>}
     </div>
   </div>
 
@@ -815,7 +851,13 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
 
 function App() {
   const { data: info, error } = useQuery({ queryKey: ["info"], queryFn: api.info })
-  const tasks = useQuery({ queryKey: ["tasks"], queryFn: api.tasks, refetchInterval: 3000, refetchIntervalInBackground: false })
+  const tasks = useQuery({
+    queryKey: ["tasks"], queryFn: api.tasks, refetchIntervalInBackground: false,
+    // Poll faster while a turn or background process is live so wait reasons
+    // and the runtime menu follow the scheduler without a long delay.
+    refetchInterval: query => query.state.data?.some(task =>
+      task.status === "running" || task.status === "waiting" || task.runtime?.calls.length || task.runtime?.processes.length || task.runtime?.tasks?.length) ? 1000 : 3000,
+  })
   const history = useQuery({ queryKey: ["sessions"], queryFn: api.sessions })
   // Polled like the tasks: another window saves conversations this one is not told of.
   const saved = useQuery({ queryKey: ["sessions", "all"], queryFn: api.allSessions, refetchInterval: 3000, refetchIntervalInBackground: false })
@@ -836,12 +878,18 @@ function App() {
   const [opening, expectOpening] = useState(false)
   const current = creatingProject ? undefined : tasks.data?.find(t => t.id === selection?.id) ?? selection
   const viewedSession = current?.session_id ?? null
+  const hasDraft = useDraft(s => Object.values(s.drafts).some(Boolean)
+    || Object.values(s.files).some(files => files.length > 0)
+    || Object.values(s.images).some(images => images.length > 0))
+  const dirty = usePanel(s => s.dirty)
+  const retain = Boolean(hasDraft || dirty || current?.runtime?.processes.length || current?.runtime?.tasks?.length
+    || tasks.data?.some(task => task.runtime?.processes.length || task.runtime?.tasks?.length))
   useEffect(() => {
     void fetch("/desktop/active-session", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session: viewedSession }),
+      body: JSON.stringify({ session: viewedSession, retain }),
     }).catch(() => {})
-  }, [viewedSession])
+  }, [viewedSession, retain])
   // The sidebar shows the project it knows until the next one's info is in: one change, no flicker.
   const shown = useRef(info?.cwd)
   if (info?.cwd) shown.current = info.cwd

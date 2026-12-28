@@ -155,7 +155,7 @@ async fn run(shell: &std::path::Path) -> Result<Vec<(OsString, OsString)>, Strin
         // as in a terminal, and may hold the pipe open.
         group.0 = None;
         if !read_done {
-            let _ = tokio::time::timeout(super::bash::PIPE_GRACE, reading).await;
+            let _ = tokio::time::timeout(crate::runtime::process::PIPE_GRACE, reading).await;
         }
         status.map_err(|e| e.to_string())?
     };

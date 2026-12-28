@@ -6,8 +6,11 @@
 //! `agent` starts one and waits for its report, or with `run_in_background`
 //! returns at once and the report arrives in a later message. Either way the
 //! subagent keeps its conversation, also over a restart: `message_agent`
-//! steers a running one or continues one that ended, and `stop_agent` stops
-//! it. [`runtime`] has how runs, reports and saving work.
+//! sends it a message without waiting (it joins a running subagent's inbox,
+//! read at its next safe boundary with `delivery: steer` or at its next
+//! natural turn boundary with `delivery: queue`; an idle one starts a new
+//! run), waits for the report that follows, or returns a handle at once, and
+//! `stop_agent` stops it. [`runtime`] has how runs, reports and saving work.
 //!
 //! These tools are called directly only, not from `code` scripts: a script
 //! that waits for a report can fail or time out around it, and prompts are
@@ -49,7 +52,7 @@ use crate::extensions::hooks::{self, Hooks};
 use crate::extensions::skills::{Fork, PluginDirs, Skill, parse_frontmatter, split_frontmatter};
 use crate::llm::{Client, Effort, Message};
 use crate::tools::{FileTracker, Tool, ToolOutput, ToolRegistry, parse_input};
-use runtime::{Run, Saved};
+use runtime::{Saved, Sent};
 pub use runtime::{Subagents, scope};
 
 const MAX_RESULT_BYTES: usize = 50_000;
@@ -831,6 +834,10 @@ struct Input {
 
 #[async_trait]
 impl Tool for AgentTool {
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cooperate
+    }
+
     fn access(&self, _input: &Value) -> crate::tools::scheduling::Access {
         crate::tools::scheduling::Access::Concurrent
     }
@@ -1063,8 +1070,9 @@ impl AgentTool {
             &self.reporter,
         ) {
             Ok(run) if background => ToolOutput::ok(format!(
-                "Started subagent {} in the background. Its report arrives in a later message.",
-                run.child.id
+                "Started subagent {} in the background. Its report arrives in a later message. Use wait_tasks \
+                 with task_id {} to wait for it, or message_agent to steer it.",
+                run.child.id, run.child.id
             )),
             Ok(run) => subagents.collect(&run).await,
             Err(e) => ToolOutput::error(format!("{e:#}")),
@@ -1133,7 +1141,7 @@ impl AgentTool {
         worktree: Option<worktree::Worktree>,
     ) -> ToolOutput {
         let (Some((subagents, mut client)), Some(id)) =
-            (runtime::current(), crate::tools::progress::call_id())
+            (runtime::current(), crate::runtime::call_id())
         else {
             return ToolOutput::error("A fork needs a conversation to start from");
         };
@@ -1222,6 +1230,10 @@ impl AgentTool {
 struct MessageInput {
     agent_id: String,
     message: String,
+    /// How a subagent that is working reads the message: `steer` at its next
+    /// safe boundary, `queue` at its next natural turn boundary.
+    #[serde(default)]
+    delivery: crate::runtime::Delivery,
     #[serde(default)]
     run_in_background: bool,
 }
@@ -1249,7 +1261,8 @@ impl MessageAgentTool {
         client: &Client,
         id: &str,
         message: String,
-    ) -> anyhow::Result<(Run, Option<String>)> {
+        mode: crate::runtime::Delivery,
+    ) -> anyhow::Result<Sent> {
         let loaded = match subagents.to_load(id)? {
             Some(saved) => {
                 let loaded = self.0.load(subagents, client, saved).await;
@@ -1257,12 +1270,16 @@ impl MessageAgentTool {
             }
             None => None,
         };
-        subagents.send(id, message, loaded)
+        subagents.send(id, message, mode, loaded)
     }
 }
 
 #[async_trait]
 impl Tool for MessageAgentTool {
+    fn on_steer(&self) -> crate::runtime::OnSteer {
+        crate::runtime::OnSteer::Cooperate
+    }
+
     fn access(&self, _input: &Value) -> crate::tools::scheduling::Access {
         crate::tools::scheduling::Access::Concurrent
     }
@@ -1272,10 +1289,12 @@ impl Tool for MessageAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Send a message to a subagent of this conversation. One that is working reads it at its next step, so \
-         you can correct or add to its task; one that finished, failed or was stopped goes on from where it was, \
-         with all it knows. The call waits for the report that follows, or with `run_in_background` returns at \
-         once and the report arrives in a later message."
+        "Send a message to a subagent of this conversation. One that is working reads it from its inbox at its next \
+         safe boundary (delivery: steer, the default) or at its next natural turn boundary (delivery: queue); one \
+         that finished, failed or was stopped goes on from where it was, with all it knows. The call then waits \
+         for the report that follows, or with `run_in_background` returns at once and the report arrives in a \
+         later message. A message from the user ends the wait, not the subagent. With task_id, wait_tasks waits \
+         for a background subagent without sending it anything."
     }
 
     fn input_schema(&self) -> Value {
@@ -1284,6 +1303,11 @@ impl Tool for MessageAgentTool {
             "properties": {
                 "agent_id": {"type": "string", "description": "The subagent's agent_id, e.g. explore-1."},
                 "message": {"type": "string", "description": "What to tell it. Apart from its own work it sees nothing of this conversation."},
+                "delivery": {
+                    "type": "string",
+                    "enum": ["steer", "queue"],
+                    "description": "For a subagent that is working: steer (default) has it yield at its next safe boundary and read the message; queue lets its current work reach a natural boundary first. Ignored when it is not running."
+                },
                 "run_in_background": {"type": "boolean", "description": "Return at once; the report arrives in a later message."}
             },
             "required": ["agent_id", "message"],
@@ -1299,17 +1323,32 @@ impl Tool for MessageAgentTool {
             );
         };
         let id = &input.agent_id;
-        match self.send(&subagents, &client, id, input.message).await {
-            Err(e) => ToolOutput::error(format!("{e:#}")),
-            Ok((run, _)) if !input.run_in_background => subagents.collect(&run).await,
-            Ok((_, Some(progress))) => ToolOutput::ok(format!(
-                "Subagent {id} is working ({progress}) and reads the message at its next step. Its report \
-                 arrives in a later message."
-            )),
-            Ok((_, None)) => ToolOutput::ok(format!(
-                "Subagent {id} goes on with the message in the background. Its report arrives in a later message."
-            )),
+        let sent = match self
+            .send(&subagents, &client, id, input.message, input.delivery)
+            .await
+        {
+            Ok(sent) => sent,
+            Err(e) => return ToolOutput::error(format!("{e:#}")),
+        };
+        if input.run_in_background {
+            return match sent {
+                Sent::Joined { progress, .. } => {
+                    let when = match input.delivery {
+                        crate::runtime::Delivery::Steer => "at its next safe boundary",
+                        crate::runtime::Delivery::Queue => "at its next natural turn boundary",
+                    };
+                    ToolOutput::ok(format!(
+                        "Subagent {id} is working ({progress}) and reads the message {when}. Its report arrives \
+                         in a later message. Use wait_tasks with task_id {id} to wait for it."
+                    ))
+                }
+                Sent::Started(_) => ToolOutput::ok(format!(
+                    "Subagent {id} goes on with the message in the background. Its report arrives in a later \
+                     message. Use wait_tasks with task_id {id} to wait for it."
+                )),
+            };
         }
+        subagents.collect(&sent.run()).await
     }
 }
 

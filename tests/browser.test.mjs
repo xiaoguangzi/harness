@@ -396,7 +396,9 @@ test('A single turn uses both browsers, with one-turn slash overrides', { timeou
   const approve = page.locator('.decision').filter({ hasText: 'tabs' }).getByText('允许一次')
   await approve.waitFor()
   await page.locator('.composer textarea').fill('/chrome 补充检查共享页面')
-  await page.getByLabel('追加指令').click()
+  // Keep the current approval active. Steer intentionally revokes pending
+  // admissions; queued input still cannot expand this turn's browser access.
+  await page.getByLabel('排队发送').click()
   await page.waitForFunction(() => document.querySelector('.composer textarea')?.value === '')
   await approve.click()
   await done(4)
