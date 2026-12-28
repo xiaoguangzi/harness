@@ -73,7 +73,7 @@ pub(super) struct Callable {
 /// it ended go to `done`; `timed_out` says whether its own time ran out.
 pub(super) struct Job {
     pub code: String,
-    pub calls: tokio::sync::mpsc::UnboundedSender<Call>,
+    pub calls: tokio::sync::mpsc::Sender<Call>,
     pub replies: std::sync::mpsc::Receiver<Reply>,
     pub stop: Arc<AtomicBool>,
     pub timeout_ms: u64,
@@ -248,7 +248,7 @@ struct State {
     limit: Arc<Mutex<Option<Arc<Limit>>>>,
     /// Where the running script's tool calls go; none between scripts, so
     /// code a finished script left behind calls nothing.
-    calls: Rc<RefCell<Option<tokio::sync::mpsc::UnboundedSender<Call>>>>,
+    calls: Rc<RefCell<Option<tokio::sync::mpsc::Sender<Call>>>>,
     /// Calls sent and not yet answered.
     outstanding: Rc<Cell<usize>>,
     timers: Timers,
@@ -294,7 +294,7 @@ impl State {
     fn run(
         &self,
         code: &str,
-        calls: tokio::sync::mpsc::UnboundedSender<Call>,
+        calls: tokio::sync::mpsc::Sender<Call>,
         replies: &std::sync::mpsc::Receiver<Reply>,
         stop: &Arc<AtomicBool>,
         timeout_ms: u64,
@@ -523,6 +523,7 @@ fn install<'js>(ctx: &Ctx<'js>, tools: &[Callable], state: &State) -> rquickjs::
     let globals = ctx.globals();
     let (calls, outstanding) = (state.calls.clone(), state.outstanding.clone());
     let (timers, printed) = (state.timers.clone(), state.printed.clone());
+    let active_limit = state.limit.clone();
     let next = Cell::new(0u64);
     let send = Function::new(
         ctx.clone(),
@@ -541,7 +542,17 @@ fn install<'js>(ctx: &Ctx<'js>, tools: &[Callable], state: &State) -> rquickjs::
                            running cannot call tools. Await each call inside the script.";
                 return Err(rquickjs::Exception::throw_message(&ctx, message));
             };
-            if calls.send(Call { id, name, input }).is_err() {
+            // Only the dedicated QuickJS thread can block. Stop closes
+            // this bounded channel, including when its consumer is dropped.
+            let limit = active_limit.lock().unwrap().clone();
+            if let Some(limit) = &limit {
+                limit.waiting();
+            }
+            let sent = calls.blocking_send(Call { id, name, input });
+            if let Some(limit) = &limit {
+                limit.resumed();
+            }
+            if sent.is_err() {
                 return Err(rquickjs::Exception::throw_message(
                     &ctx,
                     "the script is being stopped",
@@ -666,7 +677,8 @@ mod tests {
         let mut commands = Vec::new();
         let mut last = None;
         for code in scripts {
-            let (calls, mut made) = tokio::sync::mpsc::unbounded_channel::<Call>();
+            let (calls, mut made) =
+                tokio::sync::mpsc::channel::<Call>(crate::runtime::script::SCRIPT_BACKLOG);
             let (reply, replies) = std::sync::mpsc::channel();
             let (done, mut ended) = tokio::sync::oneshot::channel();
             session.run(Job {

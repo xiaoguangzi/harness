@@ -82,6 +82,9 @@ pub trait Backend: Send + Sync {
     fn enqueue_input(&self, _id: &str, _content: &[Value]) -> Result<Option<i64>> {
         Ok(None)
     }
+    fn withdraw_input(&self, _id: &str, _receipt: i64) -> Result<()> {
+        Ok(())
+    }
     fn pending_inputs(&self, _id: &str) -> Result<Vec<(i64, Vec<Value>)>> {
         Ok(Vec::new())
     }

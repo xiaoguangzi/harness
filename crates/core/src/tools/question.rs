@@ -120,6 +120,7 @@ impl Tool for AskUserQuestionTool {
             return ToolOutput::error(e);
         }
         let (asker, agent) = FRONTEND.try_with(Clone::clone).unwrap_or_default();
+        crate::runtime::phase(crate::runtime::Phase::Question);
         let answer = match asker {
             Some(asker) => tokio::select! {
                 biased;

@@ -236,6 +236,15 @@ impl Backend for Sqlite {
         Ok(Some(db.last_insert_rowid()))
     }
 
+    fn withdraw_input(&self, id: &str, receipt: i64) -> Result<()> {
+        let removed = self.db.lock().unwrap().execute(
+            "DELETE FROM session_inbox WHERE session_id=? AND receipt=?",
+            params![id, receipt],
+        )?;
+        ensure!(removed == 1, "pending input is no longer present");
+        Ok(())
+    }
+
     fn pending_inputs(&self, id: &str) -> Result<Vec<(i64, Vec<serde_json::Value>)>> {
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare(

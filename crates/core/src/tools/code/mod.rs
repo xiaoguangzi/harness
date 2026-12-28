@@ -22,11 +22,8 @@ pub(crate) mod signature;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,17 +32,12 @@ use engine::{Callable, End, Job, Reply, Session};
 
 pub const NAME: &str = "code";
 
-/// Bound fan-out (each glob may launch two subprocesses).
-const MAX_CONCURRENT_CALLS: usize = 16;
 /// The script's own execution time, not counting the time it waits for its
 /// tool calls: those have their own timeouts.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// What the model gets back at most; the rest goes to a file.
 const MAX_OUTPUT_BYTES: usize = 36_000;
-/// How long a steered script may take to acknowledge `stop` before its
-/// already-started calls are drained without waiting for its thread.
-const STEER_STOP_GRACE: Duration = Duration::from_millis(500);
 /// The images and PDF documents the script's calls returned that come back
 /// with its output, at most.
 const MAX_IMAGES: usize = 8;
@@ -258,15 +250,6 @@ impl CodeTool {
     }
 }
 
-/// Sets the flag that stops the script when the call is dropped.
-struct StopOnDrop(Arc<AtomicBool>);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
 #[async_trait]
 impl Tool for CodeTool {
     fn name(&self) -> &str {
@@ -304,6 +287,10 @@ impl Tool for CodeTool {
         scheduling::Access::Concurrent
     }
 
+    fn drains_on_cancel(&self) -> bool {
+        true
+    }
+
     fn on_steer(&self) -> crate::runtime::OnSteer {
         crate::runtime::OnSteer::Cooperate
     }
@@ -314,12 +301,11 @@ impl Tool for CodeTool {
             .timeout_ms
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1, MAX_TIMEOUT_MS);
-        let (call_tx, mut call_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (call_tx, call_rx) = tokio::sync::mpsc::channel(crate::runtime::script::SCRIPT_BACKLOG);
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let (done_tx, mut done) = tokio::sync::oneshot::channel();
+        let (done_tx, done) = tokio::sync::oneshot::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
-        let _stop_on_drop = StopOnDrop(stop.clone());
         self.session.run(Job {
             code: input.code,
             calls: call_tx,
@@ -329,114 +315,65 @@ impl Tool for CodeTool {
             timed_out: timed_out.clone(),
             done: done_tx,
         });
-        let mut reply_tx = Some(reply_tx);
-        let mut running = FuturesUnordered::new();
-        let mut stopped: Option<String> = None;
         let mut media = Media::default();
         let mut notes = String::new();
-        // Changes made, in case the script fails with only some of them.
-        let mut changes: Vec<String> = Vec::new();
+        let mut changes = Vec::new();
         let mut unawaited = Vec::new();
-        let mut steered = false;
-        // Same-file order shared with the batch this code call runs in; calls
-        // are claimed when the script submits them, in declaration order.
+        // Take each file claim on submission, before hooks can run out of order.
         let order = crate::runtime::file_order();
-        let mut drain_deadline: Option<tokio::time::Instant> = None;
-        let (printed, end) = loop {
-            let deadline_at = drain_deadline;
-            let deadline = async {
-                match deadline_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::pin!(deadline);
-            tokio::select! {
-                biased;
-                _ = crate::runtime::steering(), if !steered => {
-                    // Stop JS (including timers and caught exceptions) without
-                    // dropping already admitted writes. Their results are still
-                    // collected while the script thread winds down (bounded).
-                    steered = true;
-                    stopped = Some("a new instruction arrived".into());
-                    stop.store(true, Ordering::Relaxed);
-                    reply_tx = None;
-                    call_rx.close();
-                    drain_deadline = Some(tokio::time::Instant::now() + STEER_STOP_GRACE);
-                }
-                ended = &mut done => {
-                    break ended.unwrap_or_else(|_| (String::new(), End::Threw("the script's thread failed".into())));
-                }
-                Some(mut call) = call_rx.recv(), if !steered && running.len() < MAX_CONCURRENT_CALLS => {
-                    self.tools.normalize_input(&call.name, &mut call.input);
-                    let id = crate::agent::next_nested_id();
-                    let files = self.tools.file_writes(&call.name, &call.input);
-                    let claim = order.claim(&id, &call.name, &files);
-                    running.push(Box::pin(nested_call(&self.tools, call, id, claim)));
-                }
-                Some(Returned { id, output, halted, change }) = running.next() => {
-                    media.add(&output.images);
-                    changes.extend(change);
-                    if halted {
-                        stopped = stopped.or_else(|| Some("a hook stopped the turn".into()));
-                        stop.store(true, Ordering::Relaxed);
-                        reply_tx = None;
-                    }
-                    if steered || reply_tx.is_none() {
-                        // The script is no longer waiting for replies: keep the
-                        // result of an already-started call for the model.
-                        if let Some(note) = output.notes { notes.push_str(&note); }
-                        unawaited.push((id, output.content, output.is_error));
-                    } else if let Some(tx) = &reply_tx {
-                        if let Some(note) = output.notes { notes.push_str(&note); }
-                        let value = output.value.map(|v| *v);
-                        let _ = tx.send(Reply { id, ok: !output.is_error, text: output.content, value });
-                    }
-                }
-                _ = &mut deadline => {
-                    // The script thread did not stop promptly; leave it to the
-                    // engine's stop flag and drain the calls already started.
-                    break (String::new(), End::Stopped);
-                }
-            }
-        };
-        if timed_out.load(Ordering::Relaxed) {
-            stopped = Some(format!("it ran past its timeout of {timeout_ms} ms"));
-        }
-        // A script can end (return, throw, time out) while calls it started
-        // are still running: they are left to finish and their results are
-        // reported to the model, rather than cancelled because the script
-        // that started them did not wait. The timeout bounds the script's
-        // own execution, not its calls. A new instruction revokes calls the
-        // script queued but did not start.
-        if !steered {
-            while let Ok(mut call) = call_rx.try_recv() {
+        let (end, interrupt) = crate::runtime::script::execute_script(
+            call_rx,
+            reply_tx,
+            done,
+            stop,
+            |mut call| {
                 self.tools.normalize_input(&call.name, &mut call.input);
                 let id = crate::agent::next_nested_id();
                 let files = self.tools.file_writes(&call.name, &call.input);
                 let claim = order.claim(&id, &call.name, &files);
-                running.push(Box::pin(nested_call(&self.tools, call, id, claim)));
-            }
+                Box::pin(nested_call(&self.tools, call, id, claim))
+            },
+            |Returned {
+                 id,
+                 output,
+                 halted,
+                 change,
+             },
+             accepting| {
+                media.add(&output.images);
+                changes.extend(change);
+                if let Some(note) = output.notes {
+                    notes.push_str(&note);
+                }
+                let reply = if accepting && !halted {
+                    Some(Reply {
+                        id,
+                        ok: !output.is_error,
+                        text: output.content,
+                        value: output.value.map(|v| *v),
+                    })
+                } else {
+                    unawaited.push((id, output.content, output.is_error));
+                    None
+                };
+                (reply, halted)
+            },
+        )
+        .await;
+        let mut stopped = interrupt.map(str::to_owned);
+        if timed_out.load(Ordering::Relaxed) {
+            stopped = Some(format!("it ran past its timeout of {timeout_ms} ms"));
         }
-        while let Some(returned) = running.next().await {
-            let Returned {
-                id,
-                output,
-                halted,
-                change,
-            } = returned;
-            media.add(&output.images);
-            changes.extend(change);
-            if let Some(note) = output.notes {
-                notes.push_str(&note);
-            }
-            if halted {
-                stopped.get_or_insert_with(|| "a hook stopped the turn".into());
-                stop.store(true, Ordering::Relaxed);
-            }
-            unawaited.push((id, output.content, output.is_error));
-        }
-        drop(reply_tx);
+        let (printed, end) = end.unwrap_or_else(|| {
+            (
+                String::new(),
+                if stopped.is_some() {
+                    End::Stopped
+                } else {
+                    End::Threw("the script's thread failed".into())
+                },
+            )
+        });
         let mut output = finish(printed, end, stopped, media);
         if !unawaited.is_empty() {
             output.content.push_str(

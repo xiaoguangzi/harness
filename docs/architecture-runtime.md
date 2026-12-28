@@ -147,13 +147,13 @@ Bash 与 SSH 共用 `crates/core/src/runtime/process.rs` 的单一进程生命�
 - 收到 Steer 时，前台 Bash/SSH 自动交接为后台（`Outcome::Background`），返回 `shell_id` 和已产生的输出，并提示模型不要重复执行，用 `bash_output` / `wait_tasks` 继续读取。
 - 交接保留：原进程与进程组、stdout/stderr 输出捕获与 spill 文件连续性、沙箱守卫、原超时 deadline、资源调度守卫（`Guard::held_in_background` 标记为后台持有，供冲突归因使用）。
 - 进程正常退出时释放进程组所有权（允许命令有意启动的脱离任务继续）；被杀死或超时时终止整个进程组。
-- 直接用户命令（CLI `!command`、`bash::run_for_user`）：通过 `runtime::call("user", "bash", None, ...)` 登记为 user 任务，并用 `runtime::acquire(Access::Workspace)` 走统一资源调度，因此后台冲突仍约 1 秒快速反馈。但 CLI 独立 REPL 没有会话 Runtime scope：`runtime::call` / `acquire` 回退为直接执行并使用默认 requester，不会被 Steer 中断（`admission` 在无 runtime 时保持挂起），也没有进程表 / `shell_id`，总是等待最终结果。
+- CLI 的 `!command` 也通过会话 Runtime 登记调用和资源归属。它等待前台结果或 Ctrl-C，后台资源冲突仍在约一秒内反馈。
 
 ### 4.2 后台命令与容量
 
 - `bash` 的 `run_in_background: true` 立即返回 `shell_1` 形式的 ID；`background_kind` 为 `task`（默认，有限工作，阻止任务完成）或 `service`（常驻服务，必须显式声明 `resource`，如 `service:web`，不阻止任务完成）。
 - `bash_output` 返回自上次查看以来的增量输出（stdout+stderr，最新 30000 字节；内存窗口保留最新 1 MB）；超过 1 MB 时完整输出同步写入私有日志文件（上限 64 MB，写失败时标记并退回内存窗口）；`kill_shell` 停止命令及其启动的进程。保留最近 **16** 条已结束命令（`MAX_KEPT = 16`）供读取，超出时淘汰最旧的已结束命令。
-- 每个会话最多同时运行 **8** 个后台命令（`Shells` 的 `MAX_RUNNING`）。前台命令因 Steer 或 `yield_time_ms` 交接时若 8 槽已满，进入 `capacity` 阶段等待空位，槽位释放后重新申请；若等待期间 Steer 消息被撤回，撤销的是交接而不是命令。直接 `run_in_background` 启动在已满时会被拒绝并提示先停止一个。
+- 每个会话最多同时运行 **8** 个后台命令（`runtime/executor.rs` 的进程配额）。前台命令因 Steer 或 `yield_time_ms` 交接时若 8 槽已满，进入 `capacity` 阶段等待空位，槽位释放后重新申请；若等待期间 Steer 消息被撤回，撤销的是交接而不是命令。直接 `run_in_background` 启动在已满时会被拒绝并提示先停止一个。
 - 后台命令自行退出时通过 Inbox 报告给模型（空闲时开始一轮，忙碌时随下一次请求送达），同时经 `Shells::attach_runtime` / `Shell::notify_runtime` 触发 `runtime.changed()`，使任务摘要与 SSE 无需轮询即可更新。`wait_tasks` 等待一个或多个后台命令（`shell_N`）、子 Agent 或 MCP 长任务（`mcp_N`），支持 `mode: any/all`（`timeout_ms` 默认 300000，限制 10000–600000）；取走结果时对相应完成报告做一次性确认。超时、Steer 或中断等待都不会杀死后台任务。
 - 用户停止：`/stop shell_1`、桌面运行任务菜单的停止按钮、`POST /api/tasks/{id}/processes/{shell_id}/stop`（该端点也接受 `mcp_N`）。`Shells::stop` / `stop_all` 与 `stop_for_user(id, wake)` 以 `wake = true` 推送 `<shell-notification>`，空闲任务会因此开始一轮，忙碌任务在下一步读取；停止请求唤醒 watcher 让进程组被杀并排空管道后再通知，避免丢失输出。`/clear`、`/resume`、删除桌面任务或退出会杀掉该会话的后台命令。
 - 后台命令持有其资源守卫直到退出或被停止。若命令确实可能继续修改整个工作区，仍持有对应工作区资源；直接释放会导致文件覆盖、编译读取半成品或检查点失效。
@@ -270,11 +270,30 @@ Bash 与 SSH 共用 `crates/core/src/runtime/process.rs` 的单一进程生命�
 - 方法：`api.send(id, prompt, images, delivery)`（默认 `steer`）、`api.withdraw(id, message)`、`api.stopProcess(id, process)`（接受 `shell_N` 或 `mcp_N`）、`api.resources()`（`GET /api/runtime/resources`）、`api.cancel(id)`、`api.stopSubagent(id, agent)`；
 - `TaskEvent` 新增 `runtime`、`status` 事件（带 `wait` / `runtime` 快照）；子 Agent 列表与详情同样带 `runtime` 快照，可用于展示等待原因。
 
+<a id="runtime-v1"></a>
+### 6.4 任务协议 v1
+
+[事件 JSON Schema](runtime-protocol.schema.json) 与 [SDK 类型](../packages/sdk/src/runtime.ts) 描述运行事件。主会话和子代理共享事件序号、终态记录和指标。每个执行器保留自己作用域内的短句柄、配额与 I/O。工具结果继续由原有的模型历史保存。
+
+| 消费者 | 兼容行为 | v1 行为 |
+| --- | --- | --- |
+| 任务摘要及对话 SSE | 数字 `id`，原有 `calls/processes/tasks/agents`，实时 `runtime/status` | `runtime_task` 关联稳定 ID，历史游标独立 |
+| 资源视图 | 命令和文件互斥关系保持原语义 | 调度器记录请求方和占用方任务 ID。事件只记录资源类别和占用任务 ID |
+| SDK 和桌面 | 继续识别 `shell_N`、`mcp_N` 和子代理名 | 从快照接续事件，按稳定 ID 取消，轨迹面板展示耗时 |
+| CLI | `/tasks`、`/stop` 和 `!command` | 列出并停止 MCP 任务，等待完成报告，支持按稳定 ID 取消 |
+
+在 `/api/tasks/{id}/runtime` 下，`GET` 返回当前快照和游标。任务 ID 为 `t_` 加 32 位随机十六进制数。父子边使用 `parent`，模型调用使用 `call_id`，前后台交接保留原始 ID。快照含全部活动任务和最近 256 条终态。
+
+- `GET /events?after=N` 返回序号大于 N 的事件并持续订阅。首条序号为 1，`Last-Event-ID` 优先。窗口保留 2048 条，游标过期或超前时 `runtime.reset` 带完整快照，客户端替换当前视图后从其序号继续。未知附加字段可忽略。
+- `POST /wait` 接受 1 到 64 个不同的 `task_ids`、`mode`（`all` 或 `any`）以及 `timeout_ms`（默认 30000，最多 600000）。返回状态和 `completed` 或 `timeout`。等待不消费原工具输出。
+- `POST /{task_id}/cancel` 幂等，客户端不能覆盖工具的取消策略。已开始的写入可能最终成功。脚本取消只传播给该脚本的前台调用。等待任务取消不会停止等待目标。
+- `GET /metrics` 各耗时以毫秒为单位记录次数、总和、最大值与最近值。排队从登记到准入，执行从首次准入到交接或后置钩子，整体时间到终态。追加延迟从未撤回的 Steer 到下次请求、首段文本或无文本回复结束。指标只记录聚合数值和类别。
+
 ## 7. 后台容量与已知限制
 
 ### 7.1 容量
 
-- 每个会话最多 8 个后台命令（`tools/shells.rs`）和 8 个同时运行的子 Agent（`subagent/runtime.rs`）。
+- 每个会话保留 8 个后台命令和 8 个子 Agent 的独立配额。脚本最多同时驱动 16 个嵌套工具，未等待的调用也受限。QuickJS 线程与调度器之间最多暂存 32 个请求。
 - 前台命令交接为后台时若后台槽已满，进入 `capacity` 阶段等待空位并重新申请；直接启动后台命令或子 Agent 在已满时被拒绝，需先停止一个或等待结束。
 - 后台命令输出每命令最多保留 1 MB，`bash_output` 每次返回最新 30000 字节；已结束命令保留最近 16 条。
 - 后台容量管理不跨重启恢复（P2 设计见路线文档）。

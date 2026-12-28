@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useMemo, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
-import { Activity, ArrowUp, AtSign, Blocks, CornerDownRight, FileText, Folder, Layers, GitBranch, ListTree, Paperclip, Plus, Square, Undo2, X } from "lucide-react"
+import { ArrowUp, AtSign, Blocks, CornerDownRight, FileText, Folder, Layers, GitBranch, ListTree, Paperclip, Plus, Square, Undo2, X } from "lucide-react"
 import { desktop, subscribe, Workspace, type ContextUsage, type Info, type ModelDetails, type Provider, type Session, type Task, type TaskEvent, type ToolMode } from "@harness/sdk"
 import { empty, reduceEvents } from "./transcript"
 import "./style.css"
@@ -16,6 +16,7 @@ import { ContextMeter } from "./capabilities/TaskActivity"
 import { Navigation, busy, type BatchResult, type Entry, type SessionAction } from "./Navigation"
 import ProjectContext from "./ProjectContext"
 import Menu from "./Menu"
+import RuntimeMenu from "./RuntimeMenu"
 import Conversation, { RunStatus } from "./Conversation"
 import ModelPicker from "./ModelPicker"
 import { initAppearance } from "./appearance"
@@ -754,31 +755,7 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
       </label>}
       {(worktree || task?.worktree?.exists !== false && task?.worktree) && <span className="worktree-info" title={task?.worktree?.dir || "独立工作树"}><GitBranch size={14}/><span className="truncate">{task?.worktree?.branch || "独立工作树"}</span></span>}
       {uploading && !sending && <span className="note">正在上传…</span>}
-      {task?.runtime && (task.runtime.calls.length > 0 || task.runtime.processes.length > 0 || (task.runtime.tasks?.length ?? 0) > 0) &&
-        <Menu className="runtime-menu" label="查看运行任务" trigger={<Activity size={16}/>}>
-          {task.runtime.calls.map(call => <div key={call.id} className="runtime-item">
-            <strong>{call.tool} #{call.id}</strong>
-            <span>{callStatus(call)} · {Math.floor(call.elapsed_ms / 1000)} 秒</span>
-          </div>)}
-          {task.runtime.processes.map(process => <div key={process.id} className="runtime-item">
-            <strong>{process.id} · {process.service ? "后台服务" : "后台命令"} · {Math.floor(process.elapsed_ms / 1000)} 秒</strong>
-            <span>{process.command}</span>
-            <button aria-label={`停止 ${process.id}`} onClick={() => act(async () => {
-              const next = await api.stopProcess(id, process.id)
-              if (mounted.current) select(next)
-            })}><Square size={12}/>停止</button>
-          </div>)}
-          {(task.runtime.tasks || []).map(item => <div key={item.id} className="runtime-item">
-            <strong>{item.id} · MCP 任务 · {Math.floor(item.elapsed_ms / 1000)} 秒</strong>
-            <span>{item.server} · {item.tool}</span>
-            {item.status === "unknown" && <span>远端状态未知，仍保留写入锁</span>}
-            {item.status === "cancelling" && <span>等待远端确认取消</span>}
-            <button disabled={item.cancel_requested} aria-label={`停止 ${item.id}`} onClick={() => act(async () => {
-              const next = await api.stopProcess(id, item.id)
-              if (mounted.current) select(next)
-            })}><Square size={12}/>停止</button>
-          </div>)}
-        </Menu>}
+      {task && !!id && <RuntimeMenu key={id} task={task} act={act} select={next => { if (mounted.current) select(next) }}/> }
       {!!id && !trajectory && <button type="button" className="icon-button traj-entry" title="查看轨迹" aria-label="查看轨迹" onClick={() => showTrajectory(true)}><ListTree size={16} strokeWidth={1.9}/></button>}
       <ContextMeter task={task} compacting={compacting} failed={setError} refresh={refresh} percent={contextPercent}
         title={`${(contextUsage?.used_tokens || 0).toLocaleString()} / ${contextWindowSize.toLocaleString()} tokens`}/>
@@ -808,7 +785,7 @@ function Chat({ ws, cwd, projects, onProject, onNewChat, task, model, models, pr
     }
   }}>
     {trajectory && id ? <Suspense fallback={<div className="log"><p className="column hint">加载轨迹…</p></div>}>
-        <Trajectory key={task?.session_id} session={task?.session_id ?? ""} running={running} online={online} onClose={() => showTrajectory(false)}/>
+        <Trajectory taskId={id} key={task?.session_id} session={task?.session_id ?? ""} running={running} online={online} onClose={() => showTrajectory(false)}/>
       </Suspense> : !id ? opening ? <div className="log"/> : log.rows.length > 0 ? <Conversation log={log} id={0} running={false} cwd={cwd} act={act}/> :
       creatingProject ? <div className="column create-heading">
         <h1>新建项目</h1>

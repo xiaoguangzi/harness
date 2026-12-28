@@ -52,8 +52,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long after a failed reconnect calls fail without trying again.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 const MAX_OUTPUT_BYTES: usize = 100_000;
-/// Finished MCP tasks kept for `wait_tasks`; the oldest are forgotten first.
-const MAX_KEPT: usize = 16;
 /// Reports are cut to this many bytes in inbox notifications.
 const MAX_EVENT_REPORT_BYTES: usize = 20_000;
 /// Anthropic tool names must match `^[a-zA-Z0-9_-]{1,64}$`.
@@ -270,6 +268,7 @@ impl Server {
             let connection = self.clone();
             let name = tool.to_owned();
             let mut write = PendingWrite {
+                ticket: crate::runtime::ticket(),
                 server: self.clone(),
                 tool: tool.to_owned(),
                 runtime,
@@ -281,7 +280,12 @@ impl Server {
             let result = tokio::select! {
                 biased;
                 result = write.future.as_mut().unwrap() => result,
-                _ = crate::runtime::yield_requested(), if spill::for_script() => {
+                _ = async {
+                    tokio::select! {
+                        _ = crate::runtime::yield_requested() => {},
+                        _ = crate::runtime::cancelled() => {},
+                    }
+                }, if spill::for_script() => {
                     let task = write.detach();
                     return ToolOutput::error(format!(
                         "The admitted MCP write continues as {}. Do not repeat it. Use wait_tasks for its result.", task.id
@@ -638,7 +642,14 @@ impl Server {
         };
         let tasks = tasks_for(&runtime);
         let remote = created.task.task_id.clone();
-        let task = tasks.adopt(self, tool, Work::Remote(Box::new(created)), &runtime, guard);
+        let task = tasks.adopt(
+            self,
+            tool,
+            Work::Remote(Box::new(created)),
+            &runtime,
+            guard,
+            crate::runtime::ticket(),
+        );
         ToolOutput::ok(format!(
             "MCP task {} started: server `{}`, tool `{}` (server task `{}`). The server runs it in the \
              background; its result arrives in a later message. Use wait_tasks with task_id {} to wait for it.",
@@ -856,13 +867,16 @@ fn tool_response(result: ServerResult) -> Result<CallToolResponse, ServiceError>
 /// or stopped. Its resource guard stays held until the server-side work ends.
 pub struct Tasks {
     inbox: Arc<Inbox>,
-    state: Mutex<TaskList>,
+    executors: Arc<crate::runtime::executor::Executors>,
 }
 
-#[derive(Default)]
-struct TaskList {
-    tasks: Vec<Arc<Task>>,
-    started: usize,
+impl crate::runtime::executor::TaskExecutor for Task {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn running(&self) -> bool {
+        self.running()
+    }
 }
 
 type WriteFuture = BoxFuture<'static, Result<CallToolResponse, String>>;
@@ -874,6 +888,7 @@ enum Work {
 
 struct PendingWrite {
     runtime: Arc<Runtime>,
+    ticket: Option<crate::runtime::Ticket>,
     server: Arc<Server>,
     tool: String,
     guard: Option<crate::tools::scheduling::Guard>,
@@ -888,6 +903,7 @@ impl PendingWrite {
             Work::InFlight(self.future.take().unwrap()),
             &self.runtime,
             self.guard.take(),
+            self.ticket.take(),
         )
     }
 }
@@ -902,6 +918,7 @@ impl Drop for PendingWrite {
 
 /// One managed MCP task.
 pub struct Task {
+    ticket: Option<crate::runtime::Ticket>,
     pub id: String,
     pub server: String,
     pub tool: String,
@@ -939,11 +956,11 @@ pub(crate) fn tasks_for(runtime: &Runtime) -> Arc<Tasks> {
 }
 
 impl Tasks {
-    pub(crate) fn new(inbox: Arc<Inbox>) -> Self {
-        Self {
-            inbox,
-            state: Mutex::default(),
-        }
+    pub(crate) fn new(
+        inbox: Arc<Inbox>,
+        executors: Arc<crate::runtime::executor::Executors>,
+    ) -> Self {
+        Self { inbox, executors }
     }
 
     /// Starts managing `created`, a write `server` runs as a task on `tool`.
@@ -956,11 +973,11 @@ impl Tasks {
         work: Work,
         runtime: &Arc<Runtime>,
         guard: Option<crate::tools::scheduling::Guard>,
+        ticket: Option<crate::runtime::Ticket>,
     ) -> Arc<Task> {
-        let mut list = self.state.lock().unwrap();
-        list.started += 1;
         let task = Arc::new(Task {
-            id: format!("mcp_{}", list.started),
+            id: self.executors.mcp.next_id("mcp"),
+            ticket,
             server: server.name.clone(),
             tool: tool.to_string(),
             started: Instant::now(),
@@ -982,59 +999,33 @@ impl Tasks {
         if let Some(guard) = &mut task.state.lock().unwrap().guard {
             guard.held_in_background(task.id.clone());
         }
+        self.executors.mcp.register(task.clone());
+        if let Some(ticket) = &task.ticket {
+            let weak = Arc::downgrade(&task);
+            ticket.handoff(&task.id, crate::runtime::TaskKind::Mcp, move || {
+                if let Some(task) = weak.upgrade() {
+                    task.request_cancel();
+                }
+            });
+        }
         let watched = task.clone();
         tokio::spawn(async move {
             watched.watch(work).await;
         });
-        list.tasks.push(task.clone());
-        // Forget the oldest finished tasks beyond the limit.
-        while list.tasks.iter().filter(|t| !t.running()).count() > MAX_KEPT {
-            let Some(i) = list.tasks.iter().position(|t| !t.running()) else {
-                break;
-            };
-            list.tasks.remove(i);
-        }
-        drop(list);
-        // After the table lock: listeners read the snapshot, which locks it.
         runtime.changed();
         task
     }
 
     pub fn get(&self, id: &str) -> Result<Arc<Task>, String> {
-        let list = self.state.lock().unwrap();
-        list.tasks
-            .iter()
-            .find(|t| t.id == id.trim())
-            .cloned()
-            .ok_or_else(|| {
-                let ids: Vec<&str> = list.tasks.iter().map(|t| t.id.as_str()).collect();
-                match ids.is_empty() {
-                    true => format!("No MCP task {id}; none was started"),
-                    false => format!("No MCP task {id} (there are {})", ids.join(", ")),
-                }
-            })
+        self.executors.mcp.get(id, "MCP task")
     }
 
-    /// The tasks that still run.
     pub fn running(&self) -> Vec<Arc<Task>> {
-        self.state
-            .lock()
-            .unwrap()
-            .tasks
-            .iter()
-            .filter(|t| t.running())
-            .cloned()
-            .collect()
+        self.executors.mcp.running()
     }
 
     pub fn pending(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .tasks
-            .iter()
-            .filter(|t| t.running())
-            .count()
+        self.running().len()
     }
 
     /// Drops the completion report of `id` from the inbox once its result
@@ -1074,7 +1065,7 @@ impl Tasks {
             .map(|task| {
                 let state = task.state.lock().unwrap();
                 let mut item = json!({
-                    "id": task.id,
+                    "id": task.id, "runtime_task": task.ticket.as_ref().map(|t| t.id()),
                     "server": task.server,
                     "tool": task.tool,
                     "status": state.status(),
@@ -1118,6 +1109,9 @@ impl Task {
                 Some("Cancellation requested. Waiting for the remote write to finish.".into());
             state.remote.clone()
         };
+        if let Some(ticket) = &self.ticket {
+            ticket.cancelling();
+        }
         if let Some(remote) = remote {
             self.cancel_remote(remote);
         }
@@ -1269,6 +1263,17 @@ impl Task {
             guard
         };
         drop(guard);
+        if let Some(ticket) = &self.ticket {
+            use crate::runtime::TaskState as End;
+            ticket.finish(
+                match outcome.phase {
+                    Phase::Completed => End::Completed,
+                    Phase::Stopped => End::Cancelled,
+                    _ => End::Failed,
+                },
+                None,
+            );
+        }
         self.notify_runtime();
         self.changed.notify_waiters();
     }

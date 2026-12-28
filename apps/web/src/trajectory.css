@@ -50,3 +50,10 @@
   .traj-line small { width:42px }
   .traj-detail { padding-left:14px }
 }
+
+.traj-runtime { border-bottom:1px solid var(--line); padding:10px 16px; color:var(--muted); font-size:12px }
+.traj-runtime summary { cursor:pointer; color:var(--text) }
+.traj-runtime table { width:100%; margin:10px 0; font-variant-numeric:tabular-nums; text-align:right }
+.traj-runtime th { font-weight:500 }
+.traj-runtime :is(td,th) { padding:3px 0 }
+.traj-runtime :is(td,th):first-child { text-align:left }

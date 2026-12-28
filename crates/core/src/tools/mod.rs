@@ -222,6 +222,11 @@ pub trait Tool: Send + Sync {
     fn on_steer(&self) -> crate::runtime::OnSteer {
         crate::runtime::OnSteer::Finish
     }
+    /// Process and script executors drain their admitted work on a direct
+    /// task cancellation. Other cancellable tools can drop their wait.
+    fn drains_on_cancel(&self) -> bool {
+        false
+    }
     /// A process handler transfers the guard with the child on handoff.
     async fn run_admitted(&self, input: Value, _guard: scheduling::Guard) -> ToolOutput {
         self.run(input).await

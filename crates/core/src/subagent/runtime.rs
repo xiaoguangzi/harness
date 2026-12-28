@@ -38,7 +38,7 @@ use crate::session::checkpoint::FileHistory;
 use crate::tools::{ToolOutput, spill, truncate};
 
 /// Subagents of one conversation that may run at once.
-pub const MAX_RUNNING: usize = 8;
+pub const MAX_RUNNING: usize = crate::runtime::executor::AGENT_LIMIT;
 /// Subagents kept in memory; the oldest saved ones that rest are loaded
 /// again when they are continued.
 const MAX_LIVE: usize = 16;
@@ -116,6 +116,7 @@ pub struct Subagents {
 
 /// What the subagents of a conversation have in common.
 struct Shared {
+    manager: Arc<crate::runtime::TaskManager>,
     /// The parent's inbox, where reports go.
     parent: Arc<Inbox>,
     /// Where progress goes.
@@ -169,6 +170,7 @@ struct State {
     /// How long the last run took, once it ended.
     took: Option<Duration>,
     handle: Option<AbortHandle>,
+    execution: Option<(crate::runtime::Ticket, tokio::sync::OwnedSemaphorePermit)>,
     /// The last run's report, once it ended.
     output: Option<ToolOutput>,
     /// `None` for one that was saved and not continued since.
@@ -305,6 +307,9 @@ impl Subagents {
             hooks: Mutex::new(hooks),
             children: Mutex::new(Vec::new()),
             shared: Arc::new(Shared {
+                manager: parent
+                    .manager()
+                    .unwrap_or_else(crate::runtime::TaskManager::new),
                 parent,
                 reporter: Mutex::new(None),
                 store: Mutex::new(None),
@@ -382,7 +387,7 @@ impl Subagents {
             .unwrap()
             .get_or_insert_with(|| fallback.clone());
         let mut children = self.children.lock().unwrap();
-        check_capacity(&children)?;
+        let slot = self.shared.manager.executors.try_agent()?;
         let id = new_id(&children, agent_type);
         let child = Arc::new(Child {
             position: children.iter().map(|c| c.position + 1).max().unwrap_or(0),
@@ -404,6 +409,7 @@ impl Subagents {
                 updated_at: crate::session::now(),
                 took: None,
                 handle: None,
+                execution: None,
                 output: None,
                 live: Some(self.adopt(agent, &id, agent_type, worktree)),
                 worktree: None,
@@ -415,7 +421,7 @@ impl Subagents {
         });
         children.push(child.clone());
         // Started under the lock, so a message sent meanwhile cannot start it too.
-        let run = child.start(prompt)?;
+        let run = child.start(prompt, slot)?;
         let resting = rest(&children);
         drop(children);
         drop(resting);
@@ -443,6 +449,7 @@ impl Subagents {
             .unwrap_or_default();
         let session = agent.hooks().session_id();
         let runtime = agent.runtime().clone();
+        runtime.manager().attach(&self.shared.manager);
         runtime.set_identity(crate::runtime::Identity {
             session: (!session.is_empty())
                 .then_some(session)
@@ -541,7 +548,7 @@ impl Subagents {
                 return Ok(Sent::Joined { run, progress });
             }
         }
-        check_capacity(&children)?;
+        let slot = self.shared.manager.executors.try_agent()?;
         if let Some((agent, worktree)) = loaded {
             let mut state = child.state.lock().unwrap();
             if state.live.is_none() {
@@ -550,7 +557,7 @@ impl Subagents {
                 tree.leave();
             }
         }
-        let run = child.start(message)?;
+        let run = child.start(message, slot)?;
         let resting = rest(&children);
         drop(children);
         drop(resting);
@@ -786,15 +793,6 @@ fn find(children: &[Arc<Child>], id: &str) -> Result<Arc<Child>> {
     }
 }
 
-fn check_capacity(children: &[Arc<Child>]) -> Result<()> {
-    if children.iter().filter(|c| c.is_running()).count() >= MAX_RUNNING {
-        bail!(
-            "{MAX_RUNNING} subagents are already running; wait for one to finish or stop one first"
-        );
-    }
-    Ok(())
-}
-
 /// `explore-2`: a name the model and the user can tell from the others, not
 /// taken by any of `children`, saved ones included.
 fn new_id(children: &[Arc<Child>], agent_type: &str) -> String {
@@ -832,32 +830,6 @@ fn rest(children: &[Arc<Child>]) -> Vec<Arc<Live>> {
         .filter_map(|c| c.rest())
         .take(over)
         .collect()
-}
-
-/// Waits until the subagent's background work (commands and long-running MCP
-/// tasks) has all finished, so every completion report reaches the model
-/// together in one turn instead of one turn per finished task. A message
-/// from the parent ends the wait early; queued messages and reports do not.
-async fn wait_for_background(live: &Live) {
-    loop {
-        let shells = live.runtime.shells.pending_tasks();
-        let tasks = crate::extensions::mcp::tasks_for(&live.runtime).running();
-        if shells.is_empty() && tasks.is_empty() {
-            return;
-        }
-        let all = async {
-            for shell in &shells {
-                shell.finished().await;
-            }
-            for task in &tasks {
-                task.finished().await;
-            }
-        };
-        tokio::select! {
-            _ = all => {}
-            _ = live.inbox.input_wanted() => return,
-        }
-    }
 }
 
 impl Child {
@@ -910,6 +882,7 @@ impl Child {
                 updated_at: number("updated_at"),
                 took: Some(Duration::from_secs(number("seconds"))),
                 handle: None,
+                execution: None,
                 output: record["report"].as_str().map(|report| ToolOutput {
                     is_error: status != Status::Completed,
                     ..ToolOutput::ok(report)
@@ -984,7 +957,11 @@ impl Child {
     }
 
     /// Starts a run on `prompt`. Only one start may go on at a time.
-    fn start(self: &Arc<Self>, prompt: String) -> Result<Run> {
+    fn start(
+        self: &Arc<Self>,
+        prompt: String,
+        slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<Run> {
         let run = {
             let mut state = self.state.lock().unwrap();
             state.run += 1;
@@ -1002,6 +979,17 @@ impl Child {
         self.report(None);
         let mut state = self.state.lock().unwrap();
         let live = state.live.clone().context("the subagent is not loaded")?;
+        let weak = Arc::downgrade(self);
+        let ticket = self.shared.manager.subagent(&self.id, move || {
+            if let Some(child) = weak.upgrade() {
+                child.stop(
+                    Some(run),
+                    Some(("The user cancelled this subagent run", true)),
+                );
+            }
+        });
+        live.runtime.manager().set_parent(&ticket);
+        state.execution = Some((ticket, slot));
         let task = self.clone().run(live, run, prompt);
         // The run takes this lock to finish, so it cannot end before its
         // handle is stored.
@@ -1063,8 +1051,10 @@ impl Child {
                 return;
             }
             if ok {
-                live.runtime.shells.wait_for_activity().await;
-                wait_for_background(&live).await;
+                live.runtime
+                    .manager()
+                    .wait_for_background(&live.inbox)
+                    .await;
             }
             if !(ok && live.inbox.wants_turn())
                 && let Some(tree) = &live.worktree
@@ -1095,6 +1085,17 @@ impl Child {
                 state.took = Some(state.started.elapsed());
                 state.updated_at = crate::session::now();
                 state.handle = None;
+                if let Some((ticket, _slot)) = state.execution.take() {
+                    use crate::runtime::TaskState;
+                    ticket.finish(
+                        if output.is_error {
+                            TaskState::Failed
+                        } else {
+                            TaskState::Completed
+                        },
+                        None,
+                    );
+                }
                 state.output = Some(output.clone());
                 // Pushed under the lock, so nobody sees it finished but unreported.
                 let report = self.notification(&state);
@@ -1123,6 +1124,9 @@ impl Child {
                 handle.abort();
             }
             state.status = Status::Stopped;
+            if let Some((ticket, _slot)) = state.execution.take() {
+                ticket.finish(crate::runtime::TaskState::Cancelled, None);
+            }
             state.updated_at = crate::session::now();
             state.took = Some(state.started.elapsed());
             state.output = Some(self.stopped(note.map_or("It was stopped", |(why, _)| why)));

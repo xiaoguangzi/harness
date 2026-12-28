@@ -16,6 +16,7 @@ use library::*;
 mod history;
 mod memory;
 mod plugins;
+mod runtime;
 mod schedules;
 mod sessions;
 mod tasks;
@@ -358,6 +359,14 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         )
         .route("/api/tasks/{id}/fork", post(fork_task))
         .route("/api/tasks/{id}/events", get(task_events))
+        .route("/api/tasks/{id}/runtime", get(runtime::snapshot))
+        .route("/api/tasks/{id}/runtime/metrics", get(runtime::metrics))
+        .route("/api/tasks/{id}/runtime/events", get(runtime::events))
+        .route("/api/tasks/{id}/runtime/wait", post(runtime::wait))
+        .route(
+            "/api/tasks/{id}/runtime/{task}/cancel",
+            post(runtime::cancel),
+        )
         .route("/api/tasks/{id}/subagents", get(list_subagents))
         .route("/api/tasks/{id}/subagents/{agent_id}", get(get_subagent))
         .route(
@@ -1590,6 +1599,7 @@ async fn runtime_resources(State(state): State<Shared>) -> Json<Value> {
                 "task": entry.task,
                 "agent": entry.agent,
                 "agent_type": entry.agent_type,
+                "runtime_task": entry.runtime_task,
                 "background": entry.background,
                 "running": entry.running,
             })
@@ -3071,12 +3081,15 @@ async fn withdraw_message(
     Path((id, message)): Path<(u64, u64)>,
 ) -> ApiResult<Json<Value>> {
     let task = find_task(&state, id)?;
-    let event = task.withdraw(message).ok_or_else(|| {
-        api_error(
-            StatusCode::CONFLICT,
-            "the model has read this message already",
-        )
-    })?;
+    let event = task
+        .withdraw(message)
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::CONFLICT,
+                "the model has read this message already",
+            )
+        })?;
     Ok(Json(
         json!({"text": event["text"], "images": event["images"], "task": task.summary()}),
     ))

@@ -329,7 +329,7 @@ impl<'a> Repl<'a> {
         self.typing.draft.note_image(last);
         let past = self.editor.history().iter().cloned().collect();
         let pending =
-            self.agent.subagents().running_in_background() + self.agent.shells().pending();
+            self.agent.subagents().running_in_background() + self.agent.runtime().pending();
         if pending > 0 {
             self.out
                 .set_status(Some(&format!("Waiting for {pending} background tasks…")));

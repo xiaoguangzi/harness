@@ -229,10 +229,10 @@ pub struct Task {
     /// The agent's subagents and inbox, reachable while a turn holds the agent.
     pub subagents: Arc<Subagents>,
     shells: Arc<Shells>,
-    runtime: Arc<Runtime>,
+    pub(super) runtime: Arc<Runtime>,
     inbox: Arc<Inbox>,
-    /// The messages in the inbox by id, with the events that show them.
-    queued: Mutex<Vec<(u64, Value, Delivery)>>,
+    /// Serialize queue display events with transcript delivery.
+    publishing: Mutex<()>,
     pub(super) forks: Forks,
     pub tool_mode: ToolMode,
     pub browser_mode: Mutex<BrowserMode>,
@@ -799,7 +799,7 @@ impl Task {
                 shells: agent.shells().clone(),
                 runtime: agent.runtime().clone(),
                 inbox: agent.inbox().clone(),
-                queued: Mutex::default(),
+                publishing: Mutex::default(),
                 forks,
                 tool_mode,
                 browser_mode: Mutex::new(browser_mode),
@@ -876,35 +876,40 @@ impl Task {
     /// conversation, once the model reads it.
     fn queue_message(&self, content: Vec<Value>, event: Value, mode: Delivery) {
         let receipt = self.save_input(&content);
-        // Held while the message is published: the agent can take it at once.
-        let mut queued = self.queued.lock().unwrap();
-        queued.push((self.inbox.send_message(content, receipt, mode), event, mode));
-        self.push(json!({"type": "queue", "waiting": queued.len()}));
+        let _publish = self.publishing.lock().unwrap();
+        self.inbox.send_visible(content, receipt, mode, event);
+        self.push(json!({"type": "queue", "waiting": self.inbox.queued().len()}));
     }
 
-    /// Shows the messages `ids` in the conversation: they are part of it now.
     fn show_delivered(&self, ids: &[u64]) {
         if ids.is_empty() {
             return;
         }
-        let mut queued = self.queued.lock().unwrap();
-        for (_, event, _) in queued.extract_if(.., |(id, _, _)| ids.contains(id)) {
+        let _publish = self.publishing.lock().unwrap();
+        for event in self.inbox.take_display(ids) {
             self.push(event);
         }
-        self.push(json!({"type": "queue", "waiting": queued.len()}));
+        self.push(json!({"type": "queue", "waiting": self.inbox.queued().len()}));
     }
 
-    /// Takes back a message the model has not read yet; returns the event
-    /// that would have shown it.
-    pub(super) fn withdraw(&self, id: u64) -> Option<Value> {
-        let mut queued = self.queued.lock().unwrap();
-        if !self.inbox.withdraw(id) {
-            return None;
+    pub(super) fn withdraw(&self, id: u64) -> anyhow::Result<Option<Value>> {
+        let recorder = self
+            .recorder
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|rec| (rec.store().clone(), rec.meta().id));
+        let _publish = self.publishing.lock().unwrap();
+        let event = self.inbox.withdraw_visible(id, |receipt| {
+            if let Some((store, session)) = &recorder {
+                store.withdraw_input(session, receipt)?;
+            }
+            Ok(())
+        })?;
+        if event.is_some() {
+            self.push(json!({"type": "queue", "waiting": self.inbox.queued().len()}));
         }
-        let at = queued.iter().position(|(queued, _, _)| *queued == id)?;
-        let (_, event, _) = queued.remove(at);
-        self.push(json!({"type": "queue", "waiting": queued.len()}));
-        Some(event)
+        Ok(event)
     }
 
     fn mark_in_progress(&self, running: bool) {
@@ -1502,13 +1507,7 @@ impl Task {
             .keys()
             .copied()
             .collect();
-        let queued: Vec<Value> = self
-            .queued
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, event, delivery)| json!({"id": id, "delivery": delivery, "text": event["text"], "attachments": event["attachments"]}))
-            .collect();
+        let queued = self.inbox.queued();
         let pending_permissions = pending_permission_ids.len();
         let pending_questions = pending_question_ids.len();
         json!({

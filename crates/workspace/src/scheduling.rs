@@ -38,6 +38,7 @@ pub struct Requester {
     pub task: Option<u64>,
     pub agent: Option<String>,
     pub agent_type: Option<String>,
+    pub runtime_task: Option<String>,
 }
 
 impl Requester {
@@ -168,6 +169,7 @@ pub struct Blocker {
     pub task: Option<u64>,
     pub agent: Option<String>,
     pub agent_type: Option<String>,
+    pub runtime_task: Option<String>,
     pub background: Option<String>,
     pub queued: bool,
 }
@@ -205,6 +207,7 @@ pub struct ResourceStatus {
     pub task: Option<u64>,
     pub agent: Option<String>,
     pub agent_type: Option<String>,
+    pub runtime_task: Option<String>,
     pub background: Option<String>,
     pub running: bool,
 }
@@ -244,6 +247,7 @@ impl Guard {
                     task: entry.requester.task,
                     agent: entry.requester.agent.clone(),
                     agent_type: entry.requester.agent_type.clone(),
+                    runtime_task: entry.requester.runtime_task.clone(),
                     background: entry.background.clone(),
                     queued: !entry.running,
                 };
@@ -403,6 +407,7 @@ impl Scheduler {
                 task: entry.requester.task,
                 agent: entry.requester.agent.clone(),
                 agent_type: entry.requester.agent_type.clone(),
+                runtime_task: entry.requester.runtime_task.clone(),
                 background: entry.background.clone(),
                 running: entry.running,
             })
@@ -531,6 +536,7 @@ mod tests {
                 task: None,
                 agent: None,
                 agent_type: None,
+                runtime_task: None,
                 background: None,
                 queued: false,
             }
@@ -647,6 +653,7 @@ mod tests {
                 task: None,
                 agent: None,
                 agent_type: None,
+                runtime_task: None,
                 background: None,
                 queued: false,
             }
@@ -925,6 +932,7 @@ mod tests {
                 task: None,
                 agent: None,
                 agent_type: None,
+                runtime_task: None,
                 background: None,
                 queued: true,
             }
@@ -972,6 +980,7 @@ mod tests {
                 task: None,
                 agent: None,
                 agent_type: None,
+                runtime_task: None,
                 background: None,
                 queued: true,
             }
@@ -1079,6 +1088,7 @@ mod tests {
                 task: None,
                 agent: None,
                 agent_type: None,
+                runtime_task: None,
                 background: Some("bash-1".into()),
                 queued: false,
             }
@@ -1254,6 +1264,7 @@ mod tests {
                 task: None,
                 agent: None,
                 agent_type: None,
+                runtime_task: None,
                 background: None,
                 queued: false,
             }

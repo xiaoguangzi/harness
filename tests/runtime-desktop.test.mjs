@@ -359,3 +359,34 @@ test("Desktop workspaces: switching keeps active turns and background processes 
     throw error
   }
 })
+
+test("Desktop runtime: cancel one foreground call from the journal, keep its sibling and inspect metrics", { timeout: 30000 }, async t => {
+  const { home, start } = await desktop(t, "runtime-cancel")
+  const project = join(home, "project")
+  await mkdir(project)
+  const { url, requests } = await gateway(t, [
+    res => toolCalls(res, [
+      ["writer", "bash", { command: "touch ready; sleep 30; touch late" }],
+      ["after", "bash", { command: "touch complete" }],
+    ]),
+    res => respond(res, "仅取消了第一项"),
+  ])
+  await writeSettings(home, url)
+  const { page } = await start(project)
+  await page.locator(".composer textarea").fill("停止单个工具")
+  await page.getByLabel("发送", { exact: true }).click()
+  await until(() => exists(join(project, "ready")), "running command")
+  await page.getByLabel("查看运行任务", { exact: true }).click()
+  await page.getByLabel("取消 bash writer", { exact: true }).click()
+  await page.locator(".answer").getByText("仅取消了第一项", { exact: true }).waitFor()
+  const pairs = requests[1].messages.at(-1).content.filter(b => b.type === "tool_result")
+  assert.deepEqual(pairs.map(r => r.tool_use_id), ["writer", "after"])
+  assert.equal(pairs[0].is_error, true)
+  assert.ok(!pairs[1].is_error)
+  assert.equal(await exists(join(project, "late")), false)
+  assert.equal(await exists(join(project, "complete")), true)
+  await page.getByLabel("查看轨迹", { exact: true }).click()
+  await page.locator(".traj-runtime summary").click()
+  await page.getByText("工具排队", { exact: true }).waitFor()
+  await page.getByText("资源等待", { exact: true }).waitFor()
+})

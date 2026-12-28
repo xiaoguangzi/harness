@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from "react"
 import { ChevronDown, Download, RefreshCw, Search } from "lucide-react"
-import { api } from "@harness/sdk"
+import { api, type RuntimeMetrics } from "@harness/sdk"
 import { clip, filterTrajectory, formatDuration as time, formatTokens, KIND_LABELS, readingRows, summarizeInput,
   type TrajectoryItem as Item, type TrajectoryRaw } from "./trajectoryModel"
 import "./trajectory.css"
 
-type Props = { session: string; running?: boolean; online?: boolean; onClose: () => void }
+type Props = { taskId?: number; session: string; running?: boolean; online?: boolean; onClose: () => void }
 const lanes = ["输入", "模型", "工具"]
 const lane = (i: Item) => i.kind === "tool" || i.kind === "subagent" ? 2 : ["user", "note"].includes(i.kind) ? 0 : 1
 const nested = (i: Item) => i.kind === "tool" && i.toolId?.startsWith("code_")
@@ -93,8 +93,9 @@ function Row({ item: i, first, duration }: { item: Item; first: boolean; duratio
   </div>
 }
 
-export default function Trajectory({ session, running, online, onClose }: Props) {
+export default function Trajectory({ taskId, session, running, online, onClose }: Props) {
   const [events, setEvents] = useState<TrajectoryRaw[]>()
+  const [metrics, setMetrics] = useState<RuntimeMetrics>()
   const [error, fail] = useState("")
   const [version, refresh] = useState(0)
   const [query, search] = useState("")
@@ -112,6 +113,7 @@ export default function Trajectory({ session, running, online, onClose }: Props)
     let stopped = false, timer = 0
     async function load() {
       try {
+        if (taskId) void api.runtimeMetrics(taskId).then(data => { if (!stopped) setMetrics(data.metrics) }).catch(() => {})
         const result = await api.trajectory(session)
         if (!stopped) { setEvents(result.events ?? []); fail("") }
       } catch (e) { if (!stopped) fail(String(e)) }
@@ -119,7 +121,7 @@ export default function Trajectory({ session, running, online, onClose }: Props)
     }
     void load()
     return () => { stopped = true; clearTimeout(timer) }
-  }, [session, version, running, online])
+  }, [session, taskId, version, running, online])
   const items = useMemo(() => readingRows(events ?? []), [events])
   const visible = useMemo(() => {
     const list = items.filter(i => i.kind !== "tool" || (tools && (children || !nested(i))))
@@ -159,6 +161,20 @@ export default function Trajectory({ session, running, online, onClose }: Props)
       {requests.length} 次请求　最慢一次 {time(slow.durationMs)}{slow.ttftMs != null && " · 等待首包 " + time(slow.ttftMs)}{typeof slow.raw.stream_ms === "number" && " · 接收 " + time(slow.raw.stream_ms)}
     </button>}
     <div className="trajectory-body">
+      {metrics && duration && <details className="traj-runtime">
+        <summary>任务耗时 · {metrics.tool_exec_ms.count} 次执行 · {metrics.resource_contention_count} 次资源竞争</summary>
+        <table><thead><tr><th>阶段</th><th>次数</th><th>最近</th><th>最长</th></tr></thead>
+          <tbody>{Object.entries({
+            工具排队: metrics.tool_queue_ms, 权限确认: metrics.permission_ms, 资源等待: metrics.resource_wait_ms,
+            容量等待: metrics.capacity_wait_ms, 工具执行: metrics.tool_exec_ms, 转入后台: metrics.handoff_ms,
+            追加到下次请求: metrics.steer_boundary_ms, 追加到首次回复: metrics.message_response_ms,
+            工作树准备: metrics.worktree_setup_ms,
+          }).map(([label, sample]) => sample?.count ? <tr key={label}>
+            <td>{label}</td><td>{sample.count}</td><td>{time(sample.last)}</td><td>{time(sample.max)}</td>
+          </tr> : null)}</tbody>
+        </table>
+        <span>后台命令 {metrics.background_slots_in_use} · 子代理 {metrics.subagent_slots_in_use} · 冲突拒绝 {metrics.conflict_refusal_count}</span>
+      </details>}
       {error && <p role="alert">读取轨迹失败，点击上方刷新重试。{error}</p>}
       {!error && !visible.length && <p>{!events ? "正在加载轨迹…" : query ? "没有匹配的内容" : "暂无可显示的轨迹"}</p>}
       {visible.slice(0, limit).map((i, n) => <Row key={i.id} item={i} first={turns && visible[n-1]?.turn !== i.turn} duration={duration}/>)}

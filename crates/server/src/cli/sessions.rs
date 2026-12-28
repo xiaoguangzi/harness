@@ -333,6 +333,13 @@ pub(super) fn show_hook_notices(out: &Output, notices: Vec<String>) {
 /// Tells the agent which saved conversation it is: its hooks run for it,
 /// and its checkpoints are saved with it.
 pub(super) fn attach(agent: &mut Agent, rec: &Recorder) {
+    agent
+        .runtime()
+        .set_identity(harness_core::runtime::Identity {
+            session: Some(rec.meta().id),
+            agent: Some("main".into()),
+            ..Default::default()
+        });
     agent.set_autosave(Some(rec.autosave()));
     agent.hooks().set_session(&rec.meta().id, rec.file());
     agent

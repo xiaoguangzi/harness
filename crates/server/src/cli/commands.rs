@@ -29,6 +29,7 @@ pub struct View {
     session: String,
     pub subagents: Arc<Subagents>,
     pub shells: Arc<Shells>,
+    pub runtime: Arc<harness_core::runtime::Runtime>,
     /// Whether a turn runs: a model chosen meanwhile is used from the next.
     pub running: bool,
 }
@@ -43,6 +44,7 @@ impl View {
             session: agent.hooks().session_id(),
             subagents: agent.subagents().clone(),
             shells: agent.shells().clone(),
+            runtime: agent.runtime().clone(),
             running: false,
         }
     }
@@ -130,10 +132,27 @@ pub(super) async fn run(input: Input, view: &View, env: &Env, skills: &[Skill], 
                 print::failed(out, format!("Set for this session only: {e:#}"));
             }
         }
-        Input::Tasks => print::tasks(out, &view.subagents.list(), &view.shells.list()),
-        Input::Stop(None) => match (view.subagents.stop_all(), view.shells.stop_all()) {
-            (0, 0) => print::done(out, "No running tasks"),
-            (stopped, killed) => {
+        Input::Tasks => print::tasks(
+            out,
+            &view.subagents.list(),
+            &view.shells.list(),
+            &view.runtime.mcp_tasks().snapshot(),
+        ),
+        Input::Stop(None) => match (
+            view.subagents.stop_all(),
+            view.shells.stop_all(),
+            view.runtime.mcp_tasks().stop_all(),
+        ) {
+            (0, 0, 0) => print::done(out, "No running tasks"),
+            (stopped, killed, requested) => {
+                if requested > 0 {
+                    print::done(
+                        out,
+                        format!(
+                            "Requested cancellation of {requested} MCP tasks. Awaiting confirmation."
+                        ),
+                    );
+                }
                 let stopped = format!("{stopped} {}", text::plural(stopped, "subagent"));
                 print::done(
                     out,
@@ -143,6 +162,21 @@ pub(super) async fn run(input: Input, view: &View, env: &Env, skills: &[Skill], 
                     ),
                 );
             }
+        },
+        Input::Stop(Some(id)) if id.starts_with("mcp_") => {
+            match view.runtime.mcp_tasks().stop_for_user(&id, true).await {
+                Ok(true) => print::done(
+                    out,
+                    format!("Requested cancellation of {id}. Awaiting remote confirmation."),
+                ),
+                Ok(false) => print::done(out, format!("{id} ended or is already cancelling")),
+                Err(e) => print::failed(out, e),
+            }
+        }
+        Input::Stop(Some(id)) if id.starts_with("t_") => match view.runtime.manager().cancel(&id) {
+            Some(t) if t.state.terminal() => print::done(out, format!("{id} already ended")),
+            Some(_) => print::done(out, format!("Requested cancellation of {id}")),
+            None => print::failed(out, "No such runtime task"),
         },
         Input::Stop(Some(id)) if id.starts_with("shell_") => match view.shells.stop(&id) {
             Ok(true) => print::done(out, format!("Stopped {}", bold(&id))),
@@ -712,6 +746,16 @@ fn task_items(view: &View, running_only: bool) -> Vec<(String, Item)> {
                 },
             );
         }
+        items.push((id, item));
+    }
+    for task in view.runtime.mcp_tasks().snapshot() {
+        let id = task["id"].as_str().unwrap_or_default().to_owned();
+        let status = task["status"].as_str().unwrap_or_default();
+        let tool = task["tool"].as_str().unwrap_or_default();
+        let item = Item::new(&id, format!("{status} · MCP {tool}"))
+            .mark(mark(true, status))
+            .field("Task", "MCP")
+            .field("Status", status);
         items.push((id, item));
     }
     for (id, command, running) in view.shells.list() {

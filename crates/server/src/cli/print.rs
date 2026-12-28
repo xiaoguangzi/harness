@@ -587,8 +587,19 @@ pub(super) fn status_mark(status: &str) -> (&'static str, &'static str) {
     }
 }
 
-pub(super) fn tasks(out: &Output, subagents: &[Value], shells: &[(String, String, bool)]) {
-    if subagents.is_empty() && shells.is_empty() {
+pub(super) fn tasks(
+    out: &Output,
+    subagents: &[Value],
+    shells: &[(String, String, bool)],
+    mcp: &[Value],
+) {
+    for task in mcp {
+        let id = task["id"].as_str().unwrap_or_default();
+        let tool = task["tool"].as_str().unwrap_or_default();
+        let status = task["status"].as_str().unwrap_or_default();
+        out.line(format!("  {id} · MCP {} · {status}", text::printable(tool)));
+    }
+    if subagents.is_empty() && shells.is_empty() && mcp.is_empty() {
         done(
             out,
             "No subagents or background commands in this conversation",

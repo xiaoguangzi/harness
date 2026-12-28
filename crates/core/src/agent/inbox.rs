@@ -1,6 +1,7 @@
 //! The agent's inbox: what arrives for the model from outside its turn.
 
-use std::sync::{Arc, Mutex};
+use crate::runtime::TaskManager;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::runtime::Delivery;
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ use tokio::sync::Notify;
 pub struct Inbox {
     queue: Mutex<Queue>,
     arrived: Notify,
+    manager: OnceLock<Weak<TaskManager>>,
     /// Called after each push that wants a turn.
     on_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -23,6 +25,7 @@ struct Queue {
     entries: Vec<Entry>,
     next_id: u64,
     received: Vec<i64>,
+    delivered: std::collections::BTreeMap<u64, Value>,
 }
 
 enum Kind {
@@ -36,6 +39,7 @@ enum Kind {
 }
 
 struct Entry {
+    display: Option<Value>,
     id: u64,
     kind: Kind,
     blocks: Vec<Value>,
@@ -84,6 +88,14 @@ impl Arrived {
 }
 
 impl Inbox {
+    pub(crate) fn attach(&self, manager: &Arc<TaskManager>) {
+        let _ = self.manager.set(Arc::downgrade(manager));
+    }
+
+    pub(crate) fn manager(&self) -> Option<Arc<TaskManager>> {
+        self.manager.get().and_then(Weak::upgrade)
+    }
+
     /// Queues a note for the model. With `wake`, an idle agent should run a
     /// turn for it; otherwise it goes along with the next one.
     pub fn push(&self, text: String, wake: bool) {
@@ -92,7 +104,7 @@ impl Inbox {
 
     /// Queues content blocks as a note, like [`Inbox::push`].
     pub fn push_blocks(&self, blocks: Vec<Value>, wake: bool) {
-        self.enqueue(Kind::Note, blocks, wake, None);
+        self.enqueue(Kind::Note, blocks, wake, None, None);
     }
 
     /// Queues a message from whoever the agent works for; returns an id to
@@ -103,7 +115,66 @@ impl Inbox {
     }
 
     pub fn send_message(&self, blocks: Vec<Value>, receipt: Option<i64>, mode: Delivery) -> u64 {
-        self.enqueue(Kind::Message(mode), blocks, true, receipt)
+        self.enqueue(Kind::Message(mode), blocks, true, receipt, None)
+    }
+
+    /// The display event travels with the inbox item. There is no separate
+    /// queue that can diverge from what the model can actually receive.
+    pub fn send_visible(
+        &self,
+        blocks: Vec<Value>,
+        receipt: Option<i64>,
+        mode: Delivery,
+        display: Value,
+    ) {
+        self.enqueue(Kind::Message(mode), blocks, true, receipt, Some(display));
+    }
+
+    pub fn queued(&self) -> Vec<Value> {
+        self.queue.lock().unwrap().entries.iter().filter_map(|entry| {
+            let Kind::Message(delivery) = entry.kind else { return None };
+            let event = entry.display.as_ref()?;
+            Some(json!({"id": entry.id, "delivery": delivery, "text": event["text"], "attachments": event["attachments"]}))
+        }).collect()
+    }
+
+    pub fn take_display(&self, ids: &[u64]) -> Vec<Value> {
+        let mut queue = self.queue.lock().unwrap();
+        ids.iter()
+            .filter_map(|id| queue.delivered.remove(id))
+            .collect()
+    }
+
+    /// Commit the withdrawal before letting the model cross the delivery
+    /// boundary. If the durable delete fails the input stays in both places.
+    pub fn withdraw_visible(
+        &self,
+        id: u64,
+        forget: impl FnOnce(i64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<Value>> {
+        let mut queue = self.queue.lock().unwrap();
+        let Some(at) = queue
+            .entries
+            .iter()
+            .position(|e| e.id == id && e.display.is_some())
+        else {
+            return Ok(None);
+        };
+        if let Some(receipt) = queue.entries[at].receipt {
+            forget(receipt)?;
+        }
+        let entry = queue.entries.remove(at);
+        if let Some(manager) = self.manager() {
+            manager.queue(
+                queue.entries.iter().filter(|e| e.is_message()).count(),
+                None,
+                &[id],
+                false,
+            );
+        }
+        drop(queue);
+        self.arrived.notify_waiters();
+        Ok(entry.display)
     }
 
     pub fn push_completion(&self, key: String, text: String) {
@@ -120,13 +191,14 @@ impl Inbox {
             vec![json!({"type": "text", "text": text})],
             wake,
             None,
+            None,
         );
     }
 
     /// Queues a result like [`Inbox::push_completion`]; `receipt` names its
     /// saved copy, as for a message.
     pub fn push_saved_report(&self, key: String, blocks: Vec<Value>, receipt: Option<i64>) {
-        self.enqueue(Kind::Report(key), blocks, true, receipt);
+        self.enqueue(Kind::Report(key), blocks, true, receipt, None);
     }
 
     /// The receipts of what was taken out since the last call.
@@ -219,7 +291,14 @@ impl Inbox {
         }
     }
 
-    fn enqueue(&self, kind: Kind, blocks: Vec<Value>, wake: bool, receipt: Option<i64>) -> u64 {
+    fn enqueue(
+        &self,
+        kind: Kind,
+        blocks: Vec<Value>,
+        wake: bool,
+        receipt: Option<i64>,
+        display: Option<Value>,
+    ) -> u64 {
         // Reports and messages are published under a task's state lock,
         // which a frontend's hook takes too.
         let deferred = !matches!(kind, Kind::Note);
@@ -245,7 +324,18 @@ impl Inbox {
             } else {
                 let id = queue.next_id;
                 queue.next_id += 1;
+                if let Kind::Message(mode) = &kind
+                    && let Some(manager) = self.manager()
+                {
+                    manager.queue(
+                        queue.entries.iter().filter(|e| e.is_message()).count() + 1,
+                        Some((id, *mode)),
+                        &[],
+                        false,
+                    );
+                }
                 queue.entries.push(Entry {
+                    display,
                     id,
                     kind,
                     blocks,
@@ -271,24 +361,24 @@ impl Inbox {
 
     /// Takes back the message `id`, if it still waits.
     pub fn withdraw(&self, id: u64) -> bool {
-        !self.take_where(|e| e.id == id).is_empty()
+        !self.take_where(|e| e.id == id, false).is_empty()
     }
 
     pub fn clear(&self) {
-        self.take();
+        self.take_where(|_| true, false);
     }
 
     /// Takes everything waiting.
     pub fn take(&self) -> Arrived {
-        self.take_where(|_| true)
+        self.take_where(|_| true, true)
     }
 
     /// Takes only the messages, leaving reports and notes for the next turn.
     pub fn take_messages(&self) -> Arrived {
-        self.take_where(Entry::is_message)
+        self.take_where(Entry::is_message, true)
     }
 
-    fn take_where(&self, wanted: impl Fn(&Entry) -> bool) -> Arrived {
+    fn take_where(&self, wanted: impl Fn(&Entry) -> bool, delivered: bool) -> Arrived {
         let mut queue = self.queue.lock().unwrap();
         let mut taken = Arrived::default();
         for entry in std::mem::take(&mut queue.entries) {
@@ -298,11 +388,24 @@ impl Inbox {
             }
             queue.received.extend(entry.receipt);
             if entry.is_message() {
+                if delivered && let Some(event) = entry.display {
+                    queue.delivered.insert(entry.id, event);
+                }
                 taken.ids.push(entry.id);
                 taken.messages.push(entry.blocks);
             } else {
                 taken.notes.extend(entry.blocks);
             }
+        }
+        if !taken.ids.is_empty()
+            && let Some(manager) = self.manager()
+        {
+            manager.queue(
+                queue.entries.iter().filter(|e| e.is_message()).count(),
+                None,
+                &taken.ids,
+                delivered,
+            );
         }
         drop(queue);
         if !taken.ids.is_empty() {

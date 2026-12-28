@@ -11,11 +11,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
+use crate::runtime::{
+    TaskKind, TaskState, Ticket,
+    executor::{Executors, TaskExecutor},
+};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 use super::bash::spawn;
 use super::{Tool, ToolOutput, parse_input};
@@ -23,10 +27,6 @@ use crate::agent::Inbox;
 use crate::runtime::Runtime;
 use crate::runtime::process::{PIPE_GRACE, Process, WaitResult};
 
-/// Background commands of one conversation that may run at once.
-const MAX_RUNNING: usize = 8;
-/// Finished commands kept for `bash_output`; the oldest are forgotten first.
-const MAX_KEPT: usize = 16;
 /// Output kept per command; older output is dropped first.
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 /// Output `bash_output` returns at once: the newest part of what is new.
@@ -54,27 +54,30 @@ pub fn current() -> Option<Arc<Shells>> {
 pub struct Shells {
     /// Where a command that exits by itself is reported.
     pub(crate) inbox: Arc<Inbox>,
-    slots: Arc<Semaphore>,
-    state: Mutex<List>,
+    executors: Arc<Executors>,
     /// The conversation runtime this table belongs to, for change events.
     runtime: OnceLock<Weak<Runtime>>,
 }
 
-#[derive(Default)]
-struct List {
-    shells: Vec<Arc<Shell>>,
-    started: usize,
+impl TaskExecutor for Shell {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn running(&self) -> bool {
+        self.running()
+    }
 }
 
 pub(crate) struct Shell {
     pub(crate) id: String,
+    ticket: Option<Ticket>,
     command: String,
     started: Instant,
     state: Mutex<ShellState>,
     /// Wakes the watcher task to stop the process group itself, rather than
     /// aborting it while it may still be draining the pipes.
     stop: Notify,
-    kind: Kind,
+    pub(crate) kind: Kind,
     changed: Notify,
     /// Weak runtime, to publish process table changes without holding locks.
     runtime: Weak<Runtime>,
@@ -131,10 +134,13 @@ impl Drop for Shell {
 
 impl Shells {
     pub fn new(inbox: Arc<Inbox>) -> Self {
+        Self::with_executors(inbox, Arc::default())
+    }
+
+    pub(crate) fn with_executors(inbox: Arc<Inbox>, executors: Arc<Executors>) -> Self {
         Self {
             inbox,
-            slots: Arc::new(Semaphore::new(MAX_RUNNING)),
-            state: Mutex::new(List::default()),
+            executors,
             runtime: OnceLock::new(),
         }
     }
@@ -158,9 +164,7 @@ impl Shells {
         kind: Kind,
         execution: super::scheduling::Guard,
     ) -> Result<String, String> {
-        let permit = self.slots.clone().try_acquire_owned().map_err(|_| format!(
-            "{MAX_RUNNING} background commands are already running; stop one with kill_shell first"
-        ))?;
+        let permit = self.executors.try_process()?;
         let (child, sandboxed) = spawn(command)?;
         Ok(self.adopt(
             command,
@@ -171,11 +175,7 @@ impl Shells {
     }
 
     pub(crate) async fn reserve(&self) -> OwnedSemaphorePermit {
-        self.slots
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("session slots are never closed")
+        self.executors.reserve_process().await
     }
 
     pub(crate) fn adopt(
@@ -185,10 +185,9 @@ impl Shells {
         mut process: Process,
         permit: OwnedSemaphorePermit,
     ) -> String {
-        let mut list = self.state.lock().unwrap();
-        list.started += 1;
         let shell = Arc::new(Shell {
-            id: format!("shell_{}", list.started),
+            id: self.executors.processes.next_id("shell"),
+            ticket: crate::runtime::ticket(),
             command: command.to_string(),
             started: process.started,
             state: Mutex::new(ShellState {
@@ -206,58 +205,45 @@ impl Shells {
         });
         // Only a stable id crosses a conversation boundary, never command text.
         process.background(shell.id.clone());
+        self.executors.processes.register(shell.clone());
+        if let Some(ticket) = &shell.ticket {
+            let weak = Arc::downgrade(&shell);
+            ticket.handoff(
+                &shell.id,
+                if kind == Kind::Service {
+                    TaskKind::Service
+                } else {
+                    TaskKind::BackgroundProcess
+                },
+                move || {
+                    if let Some(shell) = weak.upgrade() {
+                        shell.kill(Some(true));
+                    }
+                },
+            );
+        }
         let watched = shell.clone();
         let inbox = self.inbox.clone();
         tokio::spawn(async move {
             watched.watch(process, &inbox, permit).await;
         });
-        list.shells.push(shell.clone());
-        Self::prune(&mut list);
-        let id = shell.id.clone();
-        drop(list);
         self.notify_runtime();
-        id
+        shell.id.clone()
     }
 
-    /// Forgets the oldest finished commands beyond the history limit.
-    fn prune(list: &mut List) {
-        while list.shells.iter().filter(|s| !s.running()).count() > MAX_KEPT {
-            let Some(i) = list.shells.iter().position(|s| !s.running()) else {
-                break;
-            };
-            list.shells.remove(i);
-        }
-    }
-
-    /// Forgets every command that has ended; returns how many there were.
-    /// Their logs are removed with them.
     pub fn clear_finished(&self) -> usize {
-        let mut list = self.state.lock().unwrap();
-        let before = list.shells.len();
-        list.shells.retain(|s| s.running());
-        before - list.shells.len()
+        self.executors.processes.clear_finished()
     }
 
     pub(crate) fn get(&self, id: &str) -> Result<Arc<Shell>, String> {
-        let list = self.state.lock().unwrap();
-        list.shells
-            .iter()
-            .find(|s| s.id == id.trim())
-            .cloned()
-            .ok_or_else(|| {
-                let ids: Vec<&str> = list.shells.iter().map(|s| s.id.as_str()).collect();
-                match ids.is_empty() {
-                    true => format!("No background command {id}; none was started"),
-                    false => format!("No background command {id} (there are {})", ids.join(", ")),
-                }
-            })
+        self.executors.processes.get(id, "background command")
     }
 
     /// Kills every command still running; returns how many there were.
     pub fn kill_all(&self) -> usize {
         // Kills happen outside the table lock: their runtime notifications
         // read the snapshot, which locks the table.
-        let shells = self.state.lock().unwrap().shells.clone();
+        let shells = self.executors.processes.all();
         shells.iter().filter(|shell| shell.kill(None)).count()
     }
 
@@ -282,34 +268,33 @@ impl Shells {
     }
 
     pub fn stop_all(&self) -> usize {
-        let shells = self.state.lock().unwrap().shells.clone();
+        let shells = self.executors.processes.all();
         shells.iter().filter(|s| s.kill(Some(true))).count()
     }
 
     /// Kills every command and forgets them, for a new conversation.
     pub fn reset(&self) {
         self.kill_all();
-        self.state.lock().unwrap().shells.clear();
+        self.executors.processes.clear();
     }
 
     /// `(id, command, running)` for each command, oldest first.
     pub fn list(&self) -> Vec<(String, String, bool)> {
-        let mut list = self.state.lock().unwrap();
-        Self::prune(&mut list);
-        list.shells
+        self.executors
+            .processes
+            .all()
             .iter()
             .map(|s| (s.id.clone(), s.command.clone(), s.running()))
             .collect()
     }
 
     pub(crate) fn snapshot(&self) -> Vec<Value> {
-        let list = self.state.lock().unwrap();
-        list.shells
+        self.executors.processes.all()
             .iter()
             .filter(|s| s.running())
             .map(|s| {
                 json!({
-                    "id": s.id, "command": crate::util::ellipsize(&s.command, 160),
+                    "id": s.id, "runtime_task": s.ticket.as_ref().map(Ticket::id), "command": crate::util::ellipsize(&s.command, 160),
                     "service": s.kind == Kind::Service,
                     "elapsed_ms": s.started.elapsed().as_millis() as u64,
                 })
@@ -317,25 +302,10 @@ impl Shells {
             .collect()
     }
 
-    /// A child agent has no frontend to wake its turn when a task ends.
-    /// Services do not delay completion. A message can always break this wait.
-    pub(crate) async fn wait_for_activity(&self) {
-        while !self.inbox.wants_turn() {
-            let Some(shell) = self.pending_tasks().into_iter().next() else {
-                return;
-            };
-            tokio::select! {
-                _ = self.inbox.wanted() => return,
-                _ = shell.finished() => {}
-            }
-        }
-    }
-
     pub fn pending(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .shells
+        self.executors
+            .processes
+            .all()
             .iter()
             .filter(|s| s.kind == Kind::Task && s.running())
             .count()
@@ -343,16 +313,13 @@ impl Shells {
 
     /// The running commands that [`Shells::pending`] counts.
     pub(crate) fn pending_tasks(&self) -> Vec<Arc<Shell>> {
-        let list = self.state.lock().unwrap();
-        let pending = list
-            .shells
-            .iter()
-            .filter(|s| s.kind == Kind::Task && s.running());
+        let list = self.executors.processes.all();
+        let pending = list.iter().filter(|s| s.kind == Kind::Task && s.running());
         pending.cloned().collect()
     }
 
     pub fn stop_pending(&self) -> usize {
-        let shells = self.state.lock().unwrap().shells.clone();
+        let shells = self.executors.processes.all();
         shells
             .iter()
             .filter(|s| s.kind == Kind::Task && s.kill(None))
@@ -494,6 +461,14 @@ impl Shell {
             }
         };
         drop(permit);
+        if let Some(ticket) = &self.ticket {
+            match state.status {
+                Status::Exited(Some(0)) => ticket.finish(TaskState::Completed, Some(0)),
+                Status::Exited(code) => ticket.finish(TaskState::Failed, code),
+                Status::Killed => ticket.finish(TaskState::Cancelled, None),
+                _ => ticket.finish(TaskState::Failed, None),
+            }
+        }
         drop(state);
         if let Some(wake) = user_stop {
             inbox.push(format!("<shell-notification>\nThe user stopped background command {}.\n</shell-notification>", self.id), wake);
@@ -526,6 +501,9 @@ impl Shell {
                 return false;
             }
             state.status = Status::Stopping(report);
+        }
+        if let Some(ticket) = &self.ticket {
+            ticket.cancelling();
         }
         self.stop.notify_waiters();
         self.notify_runtime();

@@ -126,6 +126,10 @@ struct Input {
 
 #[async_trait]
 impl Tool for BashTool {
+    fn drains_on_cancel(&self) -> bool {
+        true
+    }
+
     fn on_steer(&self) -> OnSteer {
         OnSteer::Cooperate
     }
@@ -290,13 +294,18 @@ pub(super) fn timeout(ms: Option<u64>) -> u64 {
 /// after the usual patience, and a dropped turn cancels it.
 pub async fn run_for_user(command: &str) -> ToolOutput {
     runtime::call("user", "bash", None, async {
-        super::snapshot::wait().await;
+        if let Err(reason) = runtime::admission(Phase::Preparing, super::snapshot::wait()).await {
+            return ToolOutput::error(reason);
+        }
         let execution = match runtime::acquire(super::scheduling::Access::Workspace).await {
             Ok(guard) => guard,
-            Err(held) => return ToolOutput::error(held),
+            Err(held) => {
+                runtime::outcome(true);
+                return ToolOutput::error(held);
+            }
         };
         let mut timed_out = false;
-        run_command(
+        let output = run_command(
             command,
             DEFAULT_TIMEOUT_MS,
             &mut timed_out,
@@ -304,7 +313,9 @@ pub async fn run_for_user(command: &str) -> ToolOutput {
             None,
             None,
         )
-        .await
+        .await;
+        runtime::outcome(output.is_error);
+        output
     })
     .await
 }

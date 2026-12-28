@@ -4,9 +4,19 @@
 //! model request until the current batch has produced one result per call.
 
 mod dispatcher;
+pub(crate) mod executor;
+mod manager;
+mod metrics;
+pub(crate) mod script;
+mod task;
+mod wait;
+pub(crate) use manager::Ticket;
+pub use manager::{MAX_EVENTS, MAX_FINISHED, TaskManager, now_ms};
+pub use metrics::{Metrics, Sample};
+pub use task::*;
 pub(crate) mod process;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -70,8 +80,14 @@ impl Identity {
 pub(crate) enum Phase {
     Preparing,
     Permission,
+    #[serde(rename = "permission")]
+    Approval,
+    #[serde(rename = "waiting")]
+    Question,
     Resource {
         resource: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_task: Option<String>,
         owner: String,
         background: Option<String>,
         queued: bool,
@@ -91,7 +107,8 @@ impl Phase {
     fn name(&self) -> &'static str {
         match self {
             Self::Preparing => "preparing",
-            Self::Permission => "permission",
+            Self::Permission | Self::Approval => "permission",
+            Self::Question => "waiting",
             Self::Resource { .. } => "resource",
             Self::Running => "running",
             Self::Finishing => "finishing",
@@ -106,7 +123,12 @@ impl Phase {
     /// not hide another call blocked on a resource, permission or dependency.
     fn wait_priority(&self) -> u8 {
         match self {
-            Self::Resource { .. } | Self::Permission | Self::Waiting { .. } | Self::Capacity => 0,
+            Self::Resource { .. }
+            | Self::Permission
+            | Self::Approval
+            | Self::Question
+            | Self::Waiting { .. }
+            | Self::Capacity => 0,
             Self::Finishing => 1,
             Self::PostHook => 2,
             Self::Preparing => 3,
@@ -117,13 +139,15 @@ impl Phase {
     fn reason(&self, tool: &str) -> String {
         match self {
             Self::Preparing => format!("preparing {tool}"),
-            Self::Permission => format!("{tool} is waiting for permission"),
+            Self::Question => "waiting for your answer".to_owned(),
+            Self::Permission | Self::Approval => format!("{tool} is waiting for permission"),
             Self::Resource {
                 resource,
                 owner,
                 background,
                 queued,
                 holder,
+                ..
             } => {
                 let mut by = owner.clone();
                 if let Some(holder) = holder {
@@ -149,9 +173,10 @@ impl Phase {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Task {
     id: u64,
+    runtime_task: TaskId,
     call_id: String,
     tool: String,
     parent: Option<u64>,
@@ -200,8 +225,7 @@ pub struct Runtime {
     pub(crate) inbox: Arc<Inbox>,
     pub(crate) shells: Arc<Shells>,
     mcp_tasks: Arc<McpTasks>,
-    tasks: Mutex<BTreeMap<u64, Task>>,
-    identity: Mutex<Identity>,
+    manager: Arc<TaskManager>,
     listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -214,31 +238,39 @@ tokio::task_local! {
 impl Runtime {
     pub(crate) fn new(inbox: Arc<Inbox>) -> Arc<Self> {
         Arc::new_cyclic(|weak: &Weak<Runtime>| {
-            let shells = Arc::new(Shells::new(inbox.clone()));
+            let manager = TaskManager::new();
+            inbox.attach(&manager);
+            let shells = Arc::new(Shells::with_executors(
+                inbox.clone(),
+                manager.executors.clone(),
+            ));
             shells.attach_runtime(weak);
             Self {
                 shells,
-                mcp_tasks: Arc::new(McpTasks::new(inbox.clone())),
+                mcp_tasks: Arc::new(McpTasks::new(inbox.clone(), manager.executors.clone())),
                 inbox,
-                tasks: Mutex::default(),
-                identity: Mutex::default(),
+                manager,
                 listeners: Mutex::default(),
             }
         })
     }
 
-    pub(crate) async fn scope<F: Future>(self: Arc<Self>, future: F) -> F::Output {
+    pub async fn scope<F: Future>(self: Arc<Self>, future: F) -> F::Output {
         SESSION.scope(self, future).await
     }
 
     /// Names the conversation, task and subagent this runtime belongs to.
     pub fn set_identity(&self, identity: Identity) {
-        *self.identity.lock().unwrap() = identity;
+        self.manager.set_identity(identity);
         self.changed();
     }
 
     pub fn identity(&self) -> Identity {
-        self.identity.lock().unwrap().clone()
+        self.manager.identity()
+    }
+
+    pub fn manager(&self) -> &Arc<TaskManager> {
+        &self.manager
     }
 
     /// Calls `listener` after any change to live calls, waits or resources.
@@ -255,6 +287,12 @@ impl Runtime {
         }
     }
 
+    /// Finite background work that should wake the conversation. Services
+    /// outlive the turn and do not make the CLI wait indefinitely.
+    pub fn pending(&self) -> usize {
+        self.shells.pending() + self.mcp_tasks.pending()
+    }
+
     /// The long-running MCP tasks of this conversation.
     pub fn mcp_tasks(&self) -> Arc<McpTasks> {
         self.mcp_tasks.clone()
@@ -262,9 +300,9 @@ impl Runtime {
 
     pub fn snapshot(&self) -> serde_json::Value {
         let identity = self.identity();
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = self.manager.live();
         let live: Vec<_> = tasks
-            .values()
+            .iter()
             .map(|task| Snapshot {
                 task,
                 identity: &identity,
@@ -303,9 +341,9 @@ impl Runtime {
     /// tier the oldest call wins.
     pub fn wait(&self) -> Option<serde_json::Value> {
         let identity = self.identity();
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = self.manager.live();
         let task = tasks
-            .values()
+            .iter()
             .filter(|task| !matches!(task.phase, Phase::Running))
             .min_by_key(|task| (task.phase.wait_priority(), task.id))?;
         let (resource, owner, background, queued, waiting, holder) = match &task.phase {
@@ -315,6 +353,7 @@ impl Runtime {
                 background,
                 queued,
                 holder,
+                ..
             } => (
                 Some(resource.clone()),
                 Some(owner.clone()),
@@ -479,10 +518,34 @@ impl FileClaim {
         }
         let tasks: Vec<String> = self.previous.iter().map(|(name, _)| name.clone()).collect();
         phase(Phase::Waiting { tasks });
-        for (_, mut wait) in self.previous.drain(..) {
-            let _ = wait.changed().await;
+        for (_, wait) in &mut self.previous {
+            tokio::select! {
+                _ = cancelled() => return self,
+                _ = wait.changed() => {}
+            }
         }
+        self.previous.clear();
         self
+    }
+}
+
+impl Drop for FileClaim {
+    fn drop(&mut self) {
+        // A cancelled middle writer must not remove a dependency of its
+        // successors. Forward its fence until every predecessor is done.
+        if self.previous.is_empty() || self._release.is_empty() {
+            return;
+        }
+        let previous = std::mem::take(&mut self.previous);
+        let release = std::mem::take(&mut self._release);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                for (_, mut wait) in previous {
+                    let _ = wait.changed().await;
+                }
+                drop(release);
+            });
+        }
     }
 }
 
@@ -494,6 +557,9 @@ pub(crate) fn file_order() -> Arc<FileOrder> {
 
 struct Call {
     runtime: Arc<Runtime>,
+    ticket: Ticket,
+    returned: std::cell::Cell<bool>,
+    tool: String,
     id: u64,
     root_id: String,
     progress: Option<Progress>,
@@ -501,7 +567,7 @@ struct Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        self.runtime.tasks.lock().unwrap().remove(&self.id);
+        self.ticket.close_call(self.returned.get());
         self.runtime.changed();
     }
 }
@@ -522,28 +588,65 @@ pub(crate) async fn call<F: Future>(
         .try_with(|call| (Some(call.id), call.root_id.clone(), call.progress.clone()))
         .unwrap_or_else(|_| (None, call_id.to_owned(), progress));
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    runtime.tasks.lock().unwrap().insert(
-        id,
+    let ticket = runtime.manager.register(
         Task {
             id,
+            runtime_task: String::new(),
             call_id: call_id.to_owned(),
             tool: tool.to_owned(),
             parent,
             phase: Phase::Preparing,
             since: Instant::now(),
         },
+        ticket().map(|t| t.id().to_owned()),
     );
     runtime.changed();
     CALL.scope(
         Call {
             runtime,
+            ticket,
+            tool: tool.to_owned(),
+            returned: std::cell::Cell::new(false),
             id,
             root_id,
             progress,
         },
-        future,
+        async move {
+            let result = future.await;
+            CALL.with(|call| call.returned.set(true));
+            result
+        },
     )
     .await
+}
+
+pub(crate) fn ticket() -> Option<Ticket> {
+    CALL.try_with(|call| call.ticket.clone()).ok()
+}
+
+pub(crate) fn outcome(error: bool) {
+    if error && let Some(ticket) = ticket() {
+        ticket.failed();
+    }
+}
+
+pub(crate) fn skipped() {
+    if let Some(ticket) = ticket() {
+        ticket.skipped();
+    }
+}
+
+pub(crate) async fn cancelled() {
+    match ticket() {
+        Some(ticket) => ticket.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn capacity_refused() {
+    if let Some(runtime) = current() {
+        runtime.manager.capacity_refused();
+    }
 }
 
 /// Forked conversations pair with the outer model's tool_use.
@@ -577,34 +680,18 @@ impl Drop for Waiting {
 
 pub(crate) fn phase(phase: Phase) {
     let _ = CALL.try_with(|call| {
-        let changed = {
-            let mut tasks = call.runtime.tasks.lock().unwrap();
-            if let Some(task) = tasks.get_mut(&call.id) {
-                task.phase = phase;
-                task.since = Instant::now();
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            call.runtime.changed();
-        }
+        call.ticket.phase(phase);
+        call.runtime.changed();
     });
 }
 
 fn requester() -> scheduling::Requester {
     CALL.try_with(|call| {
-        let owner = {
-            let tasks = call.runtime.tasks.lock().unwrap();
-            tasks
-                .get(&call.id)
-                .map(|task| format!("{} #{}", task.tool, call.id))
-                .unwrap_or_else(|| "workspace operation".to_owned())
-        };
+        let owner = format!("{} #{}", call.tool, call.id);
         let identity = call.runtime.identity();
         scheduling::Requester {
             owner,
+            runtime_task: Some(call.ticket.id().to_owned()),
             session: identity.session,
             task: identity.task,
             agent: identity.agent,

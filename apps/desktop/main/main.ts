@@ -596,13 +596,13 @@ async function serve(request: Request, contents: WebContents) {
   }
   const workspace = path.startsWith(prefix) ? path.slice(prefix.length) : ""
   const allowed = get
-    ? path === "/api/runtime/resources" || /^\/api\/sessions\/[\w.-]+\/trajectory(?:\/export)?$/.test(path) ||
+    ? path === "/api/runtime/resources" || /^\/api\/tasks\/\d+\/runtime(?:\/(?:events|metrics))?$/.test(path) || /^\/api\/sessions\/[\w.-]+\/trajectory(?:\/export)?$/.test(path) ||
       /^\/api\/(info|sessions|sessions\/all|sessions\/projects|sessions\/overview|memory|schedules|extensions|mcp-servers|mcp-servers\/[\w.-]+|plugins(?:\/(?:marketplaces|available|details))?|tools|tasks|tasks\/\d+|tasks\/\d+\/(?:events|subagents|subagents\/[\w.-]+|checkpoints|permissions))$/.test(path) ||
       /^(files(\/(stat|content|office-edit|download|diff))?|events|artifacts|changes|project-changes)$/.test(workspace)
     : request.method === "PUT" ? workspace === "files/content" || workspace === "files/office-edit" || /^\/api\/(extensions|memory|mcp-servers|schedules\/[\w-]+)$/.test(path)
     : request.method === "DELETE" ? /^\/api\/(models|tasks\/\d+|mcp-servers\/[\w.-]+|sessions\/[\w.-]+|schedules\/[\w-]+)$/.test(path)
     : request.method === "POST" && (
-      /^\/api\/(history|memory\/(?:delete|enabled)|chrome|providers|providers\/enabled|providers\/models|models|models\/default|models\/title|deepseek|extensions\/(?:reload|switch|skills)|mcp-servers|mcp-servers\/import|tools|tools\/[\w.-]+|schedules|plugins\/(?:install|uninstall|enable|disable|configure|update|marketplaces\/(?:add|remove))|tasks|tasks\/\d+\/(?:messages(?:\/\d+\/withdraw)?|model|effort|cancel|fork|mode|browser|subagent-model|permissions\/\d+|questions\/\d+|subagents\/[\w.-]+\/stop|processes\/[\w.-]+\/stop|checkpoints|rewind)|sessions\/[\w.-]+\/(?:resume|fork|archive|project|title|auto-title))$/.test(path)
+      /^\/api\/(history|memory\/(?:delete|enabled)|chrome|providers|providers\/enabled|providers\/models|models|models\/default|models\/title|deepseek|extensions\/(?:reload|switch|skills)|mcp-servers|mcp-servers\/import|tools|tools\/[\w.-]+|schedules|plugins\/(?:install|uninstall|enable|disable|configure|update|marketplaces\/(?:add|remove))|tasks|tasks\/\d+\/(?:runtime\/(?:wait|t_[0-9a-f]{32}\/cancel)|messages(?:\/\d+\/withdraw)?|model|effort|cancel|fork|mode|browser|subagent-model|permissions\/\d+|questions\/\d+|subagents\/[\w.-]+\/stop|processes\/[\w.-]+\/stop|checkpoints|rewind)|sessions\/[\w.-]+\/(?:resume|fork|archive|project|title|auto-title))$/.test(path)
       || /^(files\/(upload|search|move)|artifacts)$/.test(workspace))
   if (!allowed) {
     return Response.json({ error: `无法访问 ${request.method} ${path}：桌面代理未授权此接口` }, { status: 403 })

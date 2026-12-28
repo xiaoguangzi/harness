@@ -131,6 +131,8 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `POST /api/tasks/{id}/fork`、`POST /api/sessions/{id}/fork` | 把一个空闲任务或一个已保存会话复制成新的空闲任务（同时保存为新会话），返回新任务摘要；可选的 `{"turn": n}`（从 0 开始的用户消息序号）只保留到该消息的回复为止 |
 | `POST /api/tasks/{id}/messages` `{prompt, images?, delivery?}`、`/messages/{message}/withdraw`、`/processes/{shell_id}/stop`、`/model` `{model}`、`/effort` `{effort}`、`/subagent-model` `{model}`、`/cancel`；`DELETE /api/tasks/{id}` | 驱动任务；`delivery` 为 `steer`（默认，尽快到边界）或 `queue`（等自然边界）；`withdraw` 撤回模型尚未读取的消息；`/processes/{shell_id}/stop` 停止一个后台命令（`shell_N`）或 MCP 长任务（`mcp_N`），用户停止会唤醒空闲任务让模型处理；`/cancel` 停止当前轮次（后台命令保留，需显式停止）；`/effort` 与 `/subagent-model` 像 CLI 的 `/model` 一样设置本会话的思考强度和子代理模型（`null` 恢复配置默认）；删除任务时也会删除其已保存的对话 |
 | `GET /api/runtime/resources` | 跨会话调度视图 `{entries, tasks}`：已持有或排队中的资源声明（`resources`、`owner`、`session`、`task`、`agent`、`agent_type`、`background`、`running`），以及所有活动会话和子代理运行时中运行中的 MCP 长任务 |
+| `GET /api/tasks/{id}/runtime`、`/runtime/events?after={seq}`、`/runtime/metrics` | [运行协议 v1](docs/architecture-runtime.md#runtime-v1) 的任务快照、可重放事件流和会话指标 |
+| `POST /api/tasks/{id}/runtime/{task_id}/cancel`、`/runtime/wait` | 取消单个调用，或按 `{task_ids, mode?, timeout_ms?}` 等待结果。超时保留原任务 |
 | `GET /api/tasks/{id}/subagents`、`GET /api/tasks/{id}/subagents/{agent_id}`、`POST /api/tasks/{id}/subagents/{agent_id}/stop` | 列出 / 查看某个子代理及其对话记录 / 停止该任务的子代理；列表包含随会话保存的子代理，活动子代理带 `runtime` 快照 |
 | `POST /api/tasks/{id}/permissions/{question}` `{answer, message?}`、`/mode` `{mode}` | 回答 `permission` 事件（`allow`、`always`、`deny`），或设置该任务的[权限模式](#权限) |
 | `POST /api/tasks/{id}/questions/{question}` `{status, index?, text?}` | 回答 `user_question` 事件：`selected` 加从 0 开始的 index，`custom` 加 text，或 `cancelled`；结束后发出 `user_question_answered`，带 `status`（`selected`、`custom`、`cancelled`，调用已不在时为 `dropped`）和 `answer` |
@@ -157,7 +159,7 @@ pnpm desktop
 
 在 **设置 → 后台运行** 中可关闭关窗常驻，并选择熄屏时的行为。默认仅在至少一个项目有运行中或等待中的任务时阻止电脑自动睡眠。等待定时任务时可以选择「只要 Harness 在运行」，空闲时也会耗电。选择「跟随系统」可关闭防睡眠。屏幕仍可正常熄灭和锁定。合盖、手动睡眠、断网或退出应用仍可能中断任务。此设置只作用于桌面端。
 
-在 macOS 上，将 `HARNESS_TEST_CHROME` 设为 Chrome for Testing 应用包内的可执行文件路径，运行 `pnpm test:desktop` 即可包含真实扩展测试。测试使用临时浏览器配置和本地网页，由模拟模型服务发出工具调用，交替读取 Chrome 和 Electron 页面。`test:desktop` 列表还包含 `tests/steering.test.mjs`、`tests/runtime.test.mjs`、`tests/runtime-desktop.test.mjs`、`tests/archived-sessions.test.mjs` 以及 `package.json` 中的其他桌面测试。当前验证状态：工作区编译/构建通过，但本轮未运行任何测试——`tests/runtime-desktop.test.mjs` 已存在但未运行，`crates/workspace/src/scheduling.rs` 新增的 18 个调度器专项测试未运行，此前 16/16 的运行时集成结果是历史结果。
+在 macOS 上，将 `HARNESS_TEST_CHROME` 设为 Chrome for Testing 应用包内的可执行文件路径，运行 `pnpm test:desktop` 即可包含真实扩展测试。测试使用临时浏览器配置和本地网页，由模拟模型服务发出工具调用，交替读取 Chrome 和 Electron 页面。`test:desktop` 列表还包含 `tests/steering.test.mjs`、`tests/runtime.test.mjs`、`tests/runtime-desktop.test.mjs`、`tests/archived-sessions.test.mjs` 以及 `package.json` 中的其他桌面测试。协议、取消和重放测试在 `tests/runtime-protocol.test.mjs`。真实模型测试必须单独设置 `HARNESS_TEST_LIVE_MODEL=1`，会消耗模型额度。
 
 桌面端启动时优先打开上次使用的工作区，其次是最新添加的工作区。首次启动且还没有工作区时，进入临时目录 `~/.harness/workspaces/default`，它不会作为额外工作区列出。也可用 `HARNESS_WORKSPACE="$PWD" pnpm desktop` 打开当前目录。新桌面端读取已有模型设置，添加服务会更新用户配置和默认模型；模型设置中每个已配置服务都有开关，关闭后停用该服务并收起其模型列表，不会删除配置。新会话保存在 `~/.harness/data.db`，CLI 和旧版 Web 的会话仍保存在 JSONL 中。详见[重构记录](docs/refactor.md)。
 
@@ -379,7 +381,7 @@ macOS 通过 `osascript` 读取剪贴板（应用放入的任意图片格式均�
 | `/reload-plugins` | 从配置重新加载插件、技能、命令、代理和 hook，供下一个会话使用：当前会话还是空的则立即生效，否则从 `/clear` 或 `/resume` 起生效 |
 | `/sandbox` | 显示沙箱允许的操作（见[沙箱](#沙箱)） |
 | `/permissions [模式\|rules]` | 选择[权限模式](#权限)、直接设置（`/permissions plan`），或列出规则 |
-| `!命令` | 自己运行 `命令`，与模型的 `bash` 相同（开启沙箱时在沙箱中，但不受“禁止自行修改文件”的规则限制）；输出会显示出来，并随你的下一条消息交给模型。它在会话 Runtime 之外运行：不能被追加消息中断、不会转入后台，总是等待最终结果（仍走共享工作区调度器，后台占用者会快速反馈） |
+| `!命令` | 自己运行 `命令`，与模型的 `bash` 相同（开启沙箱时在沙箱中，但不受“禁止自行修改文件”的规则限制）；输出会显示出来，并随你的下一条消息交给模型。命令通过会话运行时登记并取得工作区资源，等待最终结果或 Ctrl-C，后台资源冲突会快速反馈 |
 | `/btw <问题>` | 就当前会话问一个旁支问题：模型根据已知信息回答，不调用工具，问题和回答都不会留在会话中。只发一次前缀相同的请求，所以会命中提示词缓存 |
 | `/copy [n]` | 把模型最后一条（或倒数第 `n` 条）回复复制到剪贴板：用 `pbcopy`、`wl-copy`、`xclip` 或 `xsel`，都没有时通过终端（OSC 52，终端允许时通过 SSH 也能用） |
 | `/export [文件]` | 把会话写成 Markdown 文件（默认 `harness-<会话>.md`）：提示、回复，以及每个工具调用和其结果的开头 |
@@ -444,6 +446,8 @@ Host *
 工具结果完成后会及时显示，并按调用 ID 配对；交给模型时仍是一批完整、按调用顺序排列的结果。每个工具声明自己的访问类型：只读工具和只读命令（`WorkspaceRead`）彼此以及和文件编辑并发，文件修改（`File`）只在同一文件上串行，未知写入工具和命令（`Workspace`）在工作区上串行；`Startup` 保护共享启动目录，`Resource` 让命名资源（如 `host:aliyun` 或 `service:web`）串行。后台命令会持有资源守卫直到退出或被停止；命令或文件修改等待后台命令持有的资源约一秒后会被拒绝，并告诉模型资源名、占用者和后台 `shell_id`，建议先做独立工作、用 `wait_tasks` 等待或用 `kill_shell` 停止（或把常驻服务改用 `service` 和自己的 `resource` 重新启动），而不是随那条命令一直挂着。取消等待者会撤销它的排队位置。只有能够与工作区安全并行的任务才应声明其他 `resource`；相同资源的命令会串行。已知目标原文时，`edit` 可直接对当前文件做唯一匹配。前提是代理有无须询问的 Read 权限、没有工具调用前后钩子，也没有尚未展示的子目录指令。批量替换、纯空白匹配和整文件匹配仍需先读。文件自上次读取后有变动时会拒绝编辑，`write` 覆盖已有文件前仍须完整读取。这些锁协调 harness 内的工具，不控制外部程序或未声明的远程资源；不自动推断命令依赖；同时修改文件的子代理可以用 [worktree 隔离](#子代理subagents)分开：每个工作目录是一个独立的工作区，worktree 中的子代理与主代理、其他 worktree 并行运行命令和修改文件，只有修改主检出中的文件，或调用可能改动状态的 MCP 工具（服务器是整个进程共用的）时才需要等待。各 worktree 共用仓库的 `.git`，同时在多个 worktree 里运行 git 命令可能碰到锁文件。
 
 ## 运行时与调度
+
+运行任务菜单可单独取消前台调用。轨迹面板的「任务耗时」显示工具排队、执行、资源等待、转入后台和追加消息响应等耗时。SDK 提供 `runtimeEvents()`、`api.runtimeTasks()`、`api.cancelRuntimeTask()`、`api.waitRuntimeTasks()` 与 `api.runtimeMetrics()`。
 
 运行时把三个生命周期分开：对话推进由 Agent Loop 负责模型请求与历史，任务执行由每个会话的 Runtime 与工具调度器负责，资源所有权由工作区共享的调度器负责。用户、父 Agent 或其他会话都通过运行时与 Agent 对话，而不是直接操作工具或进程。完整模型见 [docs/architecture-runtime.md](docs/architecture-runtime.md)，长期设计见 [docs/p2-runtime-roadmap.md](docs/p2-runtime-roadmap.md)。
 

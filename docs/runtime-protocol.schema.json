@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:harness:runtime:1",
+  "title": "Harness session runtime v1 event",
+  "type": "object",
+  "required": ["v", "seq", "at", "session_id", "type"],
+  "properties": {
+    "v": { "const": 1 },
+    "seq": { "$ref": "#/$defs/counter" },
+    "at": { "$ref": "#/$defs/counter" },
+    "session_id": { "type": "string", "minLength": 1 },
+    "type": { "type": "string" },
+    "task": { "$ref": "#/$defs/task" },
+    "snapshot": { "$ref": "#/$defs/snapshot" },
+    "queue": {
+      "type": "object",
+      "required": ["agent_id", "pending"],
+      "properties": {
+        "agent_id": { "$ref": "#/$defs/optionalString" },
+        "pending": { "$ref": "#/$defs/counter" }
+      }
+    }
+  },
+  "oneOf": [
+    { "properties": { "type": { "pattern": "^task\\.[a-z_]+$" } }, "required": ["task"] },
+    { "properties": { "type": { "const": "queue.changed" } }, "required": ["queue"] },
+    { "properties": { "type": { "const": "runtime.reset" } }, "required": ["snapshot"] }
+  ],
+  "$defs": {
+    "counter": { "type": "integer", "minimum": 0 },
+    "optionalString": { "type": ["string", "null"] },
+    "snapshot": {
+      "type": "object",
+      "required": ["v", "seq", "session_id", "tasks"],
+      "properties": {
+        "v": { "const": 1 },
+        "seq": { "$ref": "#/$defs/counter" },
+        "session_id": { "type": "string" },
+        "tasks": { "type": "array", "items": { "$ref": "#/$defs/task" } }
+      }
+    },
+    "task": {
+      "type": "object",
+      "required": ["id", "session_id", "call_id", "agent_id", "parent", "tool", "kind", "state", "phase", "wait", "cancel", "background", "handle", "access", "timing", "seq", "created_at", "updated_at", "elapsed_ms"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^t_[a-f0-9]{32}$" },
+        "session_id": { "type": "string" },
+        "call_id": { "$ref": "#/$defs/optionalString" },
+        "agent_id": { "$ref": "#/$defs/optionalString" },
+        "parent": { "type": ["string", "null"], "pattern": "^t_[a-f0-9]{32}$" },
+        "tool": { "type": "string" },
+        "kind": { "type": "string" },
+        "state": { "enum": ["queued", "running", "waiting", "cancelling", "background", "completed", "failed", "cancelled", "interrupted"] },
+        "phase": { "type": "string" },
+        "wait": {
+          "type": ["object", "null"],
+          "required": ["reason"],
+          "properties": {
+            "reason": { "enum": ["permission", "approval", "hook", "resource", "parent", "capacity", "user_question"] },
+            "owner_task": { "$ref": "#/$defs/optionalString" },
+            "tasks": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "cancel": { "enum": ["cancel", "finish", "cooperate"] },
+        "background": { "type": "boolean" },
+        "handle": { "$ref": "#/$defs/optionalString" },
+        "access": { "$ref": "#/$defs/optionalString" },
+        "input_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "seq": { "$ref": "#/$defs/counter" },
+        "created_at": { "$ref": "#/$defs/counter" },
+        "updated_at": { "$ref": "#/$defs/counter" },
+        "elapsed_ms": { "$ref": "#/$defs/counter" },
+        "duration_ms": { "$ref": "#/$defs/counter" },
+        "exit_code": { "type": "integer" },
+        "result_ref": { "type": "string" },
+        "error": { "type": "string" },
+        "recovery": { "type": "string" },
+        "timing": {
+          "type": "object",
+          "required": ["tool_queue_ms", "tool_exec_ms", "hook_ms", "permission_ms", "resource_wait_ms", "capacity_wait_ms", "dependency_wait_ms", "handoff_ms"],
+          "properties": {
+            "handoff_ms": { "type": ["integer", "null"], "minimum": 0 }
+          },
+          "additionalProperties": { "$ref": "#/$defs/counter" }
+        }
+      }
+    }
+  }
+}

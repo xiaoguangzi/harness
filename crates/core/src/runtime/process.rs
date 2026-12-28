@@ -118,6 +118,10 @@ impl Process {
                     status = &mut waiting => {
                         break Ok(status);
                     }
+                    _ = super::cancelled() => {
+                        super::skipped();
+                        break Ok(Ok(Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled by the user"))));
+                    }
                     slot = &mut handoff => break Err(slot),
                     chunk = async {
                         tokio::select! {
@@ -144,6 +148,11 @@ impl Process {
                     )
                 };
                 let _ = tokio::time::timeout(PIPE_GRACE, drain).await;
+                if let Ok(Ok(exit)) = &status
+                    && let Some(ticket) = super::ticket()
+                {
+                    ticket.exit_code(exit.code());
+                }
                 drop(self);
                 Ok(status)
             }

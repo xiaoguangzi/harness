@@ -183,7 +183,7 @@ async fn next(agent: &Agent, out: &Output) -> Next {
     if agent.inbox().wants_turn() {
         return Next::Turn;
     }
-    let running = agent.subagents().running_in_background() + agent.shells().pending();
+    let running = agent.subagents().running_in_background() + agent.runtime().pending();
     if running == 0 {
         return Next::Done;
     }

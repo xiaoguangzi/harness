@@ -18,7 +18,7 @@ export function callStatus(call: RuntimeCall): string {
     }
     case "finishing": return "收到追加指令，等待当前操作安全结束"
     case "capacity": return "后台已满，等待空位"
-    case "waiting": return "等待 " + call.tasks.join("、")
+    case "waiting": return call.tasks?.length ? "等待 " + call.tasks.join("、") : "等待你回答问题"
     case "post_hook": return "等待执行后钩子"
     case "running": return "运行中"
   }

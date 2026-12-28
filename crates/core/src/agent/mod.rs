@@ -774,13 +774,13 @@ impl Agent {
         hooks.set_client(client.clone());
         hooks.set_inbox(inbox.clone());
         hooks.set_permissions(permissions.clone());
+        let runtime = crate::runtime::Runtime::new(inbox.clone());
         let subagents = Arc::new(Subagents::new(
             inbox.clone(),
             usage.clone(),
             history.clone(),
             hooks.clone(),
         ));
-        let runtime = crate::runtime::Runtime::new(inbox.clone());
         Self {
             last_request: None,
             client,
@@ -2233,6 +2233,7 @@ impl Agent {
                 text_open = false;
                 let at = crate::protocol::unix_now();
                 first_bytes = None;
+                self.runtime.manager().request_started();
                 observer.on_request_start_at(at);
             }
             StreamEvent::ResponseBytes(bytes) => {
@@ -2243,6 +2244,9 @@ impl Agent {
                 observer.on_response_bytes(bytes);
             }
             StreamEvent::TextDelta(text) => {
+                if !text_open && !text.is_empty() {
+                    self.runtime.manager().responded();
+                }
                 text_open = true;
                 if let Some(partial) = self.streaming.lock().unwrap().as_mut() {
                     partial.push_str(text);
@@ -2301,6 +2305,9 @@ impl Agent {
             _ = crate::runtime::steer_after(&self.inbox, Duration::from_secs(1)) => None,
         }
         .transpose();
+        if matches!(response, Ok(Some(_))) {
+            self.runtime.manager().responded();
+        }
         for text in attempt.notices.into_inner().unwrap() {
             observer.on_hook(&text);
         }

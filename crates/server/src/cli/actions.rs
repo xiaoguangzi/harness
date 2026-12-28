@@ -24,7 +24,7 @@ const EXPORTED_RESULT_BYTES: usize = 4_000;
 pub async fn shell(agent: &Agent, command: &str, out: &Output) {
     out.set_status(Some(&format!("Running {}…", text::fit(command, 60))));
     let output = tokio::select! {
-        output = crate::tools::bash::run_for_user(command) => Some(output),
+        output = agent.runtime().clone().scope(crate::tools::bash::run_for_user(command)) => Some(output),
         _ = tokio::signal::ctrl_c() => None,
     };
     out.set_status(None);

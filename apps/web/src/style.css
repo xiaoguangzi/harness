@@ -542,7 +542,7 @@ aside.drawer { position: fixed; inset: 0 auto 0 0; z-index: 20; box-shadow: 15px
 .composer-controls > button.traj-entry[aria-pressed=true] svg { transform: rotate(90deg); }
 .composer-controls .popover, .composer-suggestions { bottom: calc(100% + 9px); }
 .composer-controls .insert-menu .popover { width: 216px; }
-.composer-controls .runtime-menu .popover { left: auto; right: 0; width: min(320px, 78vw); }
+.composer-controls .runtime-menu .popover { left: auto; right: 0; width: min(320px, 78vw); max-height: min(60vh, 520px); overflow-y: auto; }
 .runtime-item { display: grid; gap: 3px; padding: 8px; overflow-wrap: anywhere; }
 .runtime-item + .runtime-item { border-top: 1px solid var(--line-soft); }
 .runtime-item strong { font-weight: 500; color: var(--text); }

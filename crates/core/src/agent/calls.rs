@@ -296,6 +296,7 @@ impl Agent {
             Ok(check) => Box::pin(caller.run(id, name, input, check)).await,
             Err(error) => Ran::refused(ToolOutput::error(error), Outcome::default()),
         };
+        runtime::outcome(result.output.is_error);
         (started, result)
     }
 }
@@ -582,6 +583,7 @@ impl Caller<'_> {
             suggestions,
             agent,
         };
+        runtime::phase(Phase::Approval);
         self.permissions.ask(request).await
     }
 }
@@ -662,7 +664,11 @@ pub(crate) async fn run_nested(
         &id,
         name,
         None,
-        Box::pin(nested_call(tools, name, input, &id, claim)),
+        Box::pin(async {
+            let result = nested_call(tools, name, input, &id, claim).await;
+            runtime::outcome(result.0.is_error);
+            result
+        }),
     )
     .await
 }

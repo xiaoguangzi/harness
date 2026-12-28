@@ -1,4 +1,6 @@
 export * from "./workspace.ts"
+export * from "./runtime.ts"
+import type { RuntimeTasks, RuntimeTask, RuntimeMetrics, RuntimeWaitResult } from "./runtime"
 export type * from "./events"
 import type { TurnFile } from "./workspace"
 import type { ContextUsage, MediaBlock } from "./events"
@@ -7,7 +9,7 @@ export type BrowserMode = "auto" | "builtin" | "chrome"
 export type ToolMode = "minimal" | "standard" | "full"
 /** Who a runtime call, wait or resource claim belongs to. */
 export type RuntimeIdentity = {
-  session?: string; task?: number; agent?: string; agent_type?: string
+  runtime_task?: string; session?: string; task?: number; agent?: string; agent_type?: string
 }
 export type RuntimeCall = {
   id: number; call_id: string; tool: string; parent: number | null; elapsed_ms: number
@@ -53,7 +55,7 @@ export type RuntimeSnapshot = {
 export type RuntimeResource = {
   id: number; resources: string[]; owner: string
   session?: string | null; task?: number | null; agent?: string | null; agent_type?: string | null
-  background?: string | null; running: boolean
+  runtime_task?: string | null; background?: string | null; running: boolean
 }
 export type RuntimeResources = { entries: RuntimeResource[]; tasks?: RuntimeMcpTask[] }
 export type Delivery = "queue" | "steer"
@@ -217,6 +219,12 @@ export const api = {
   task: (id: number) => request<Task>(`tasks/${id}`),
   /** Cross-session resource claims: holders and queued waiters. */
   resources: () => request<RuntimeResources>("runtime/resources"),
+  runtimeTasks: (id: number) => request<RuntimeTasks>(`tasks/${id}/runtime`),
+  runtimeMetrics: (id: number) => request<{ v: 1; metrics: RuntimeMetrics }>(`tasks/${id}/runtime/metrics`),
+  cancelRuntimeTask: (id: number, task: string) =>
+    request<RuntimeTask>(`tasks/${id}/runtime/${encodeURIComponent(task)}/cancel`, {}),
+  waitRuntimeTasks: (id: number, task_ids: string[], mode: "any" | "all" = "all", timeout_ms?: number) =>
+    request<RuntimeWaitResult>(`tasks/${id}/runtime/wait`, { task_ids, mode, timeout_ms }),
   start: (prompt: string, model: string, tool_mode?: ToolMode, images: PastedImage[] = [], effort?: string, worktree = false, browser_mode?: BrowserMode) => request<Task>("tasks", { prompt, model, tool_mode, images, effort, worktree, browser_mode }),
   resume: (id: string) => request<Task>(`sessions/${encodeURIComponent(id)}/resume`, {}),
   forkTask: (id: number, turn?: number) => request<Task>(`tasks/${id}/fork`, turn === undefined ? {} : { turn }),

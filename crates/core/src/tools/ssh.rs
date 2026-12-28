@@ -96,6 +96,10 @@ impl Tool for SshTool {
         }
     }
 
+    fn drains_on_cancel(&self) -> bool {
+        true
+    }
+
     fn on_steer(&self) -> OnSteer {
         OnSteer::Cooperate
     }
