@@ -64,6 +64,9 @@ pub struct Store(Arc<dyn Backend>);
 
 /// The runtime saves whole snapshots at turn and tool boundaries.
 pub trait Backend: Send + Sync {
+    fn runtime(&self) -> Option<Arc<crate::runtime::RecoveryManager>> {
+        None
+    }
     fn save(&self, meta: &Meta, messages: &[Message]) -> Result<()>;
     fn supports_incremental(&self) -> bool {
         false

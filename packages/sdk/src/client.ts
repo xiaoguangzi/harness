@@ -1,6 +1,6 @@
 export * from "./workspace.ts"
 export * from "./runtime.ts"
-import type { RuntimeTasks, RuntimeTask, RuntimeMetrics, RuntimeWaitResult } from "./runtime"
+import type { RuntimeTasks, RuntimeTask, RuntimeMetrics, RuntimeOutput, RuntimeWaitResult } from "./runtime"
 export type * from "./events"
 import type { TurnFile } from "./workspace"
 import type { ContextUsage, MediaBlock } from "./events"
@@ -221,6 +221,10 @@ export const api = {
   resources: () => request<RuntimeResources>("runtime/resources"),
   runtimeTasks: (id: number) => request<RuntimeTasks>(`tasks/${id}/runtime`),
   runtimeMetrics: (id: number) => request<{ v: 1; metrics: RuntimeMetrics }>(`tasks/${id}/runtime/metrics`),
+  recoverRuntimeTask: (id: number, task_id: string, action: "acknowledge" | "adopt") =>
+    request<RuntimeTask>(`tasks/${id}/runtime/recover`, { task_id, action }),
+  runtimeOutput: (id: number, task: string) =>
+    request<RuntimeOutput>(`tasks/${id}/runtime/${encodeURIComponent(task)}/output`),
   cancelRuntimeTask: (id: number, task: string) =>
     request<RuntimeTask>(`tasks/${id}/runtime/${encodeURIComponent(task)}/cancel`, {}),
   waitRuntimeTasks: (id: number, task_ids: string[], mode: "any" | "all" = "all", timeout_ms?: number) =>

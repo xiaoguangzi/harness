@@ -157,9 +157,6 @@ impl Agent {
                         started.elapsed(),
                     );
                     if let Some(post) = &done.post { show_notices(post, observer); }
-                    // Kept for an interrupt before the round ends.
-                    let id = t["id"].as_str().unwrap_or("").to_string();
-                    self.finished.lock().unwrap().insert(id, tool_result(t, &done.output));
                     ran[i] = Some(done);
                 }
             }
@@ -296,6 +293,21 @@ impl Agent {
             Ok(check) => Box::pin(caller.run(id, name, input, check)).await,
             Err(error) => Ran::refused(ToolOutput::error(error), Outcome::default()),
         };
+        // Record the result before closing the task ticket. Readers of a
+        // terminal event can then recover it even during a parallel batch.
+        let receipt = tool_result(call, &result.output);
+        let scope = self.on_round.as_ref().map(|(position, _)| *position);
+        let position = self.archived_messages.len() + self.messages.len();
+        if let Err(e) = self
+            .runtime
+            .manager()
+            .record_result(scope, position, &receipt)
+        {
+            let _ = caller.shown.send(CallEvent::Notices(vec![format!(
+                "Could not checkpoint a tool result: {e:#}"
+            )]));
+        }
+        self.finished.lock().unwrap().insert(id.to_owned(), receipt);
         runtime::outcome(result.output.is_error);
         (started, result)
     }

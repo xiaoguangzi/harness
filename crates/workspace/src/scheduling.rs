@@ -67,7 +67,12 @@ const BACKGROUND_PATIENCE: Duration = Duration::from_secs(1);
 /// The same conflict relation drives admission, diagnostics and timeouts.
 /// File changes claim *all* their resources atomically. A waiter never
 /// holds a partial set, even when cancelled while spanning two worktrees.
-#[derive(Debug, PartialEq, Eq)]
+/// Serialized only in private local process records. Recovery reuses the
+/// exact canonical claims rather than resolving paths in a different cwd.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Lease(Vec<Claim>);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Claim {
     Workspace(PathBuf, bool), // exclusive when true
     Named(String),
@@ -217,6 +222,16 @@ pub struct ResourceStatus {
 pub struct Guard(Option<(Arc<Queue>, u64)>);
 
 impl Guard {
+    pub fn lease(&self) -> Option<Lease> {
+        let (queue, id) = self.0.as_ref()?;
+        let state = queue.state.lock().unwrap();
+        let entry = state
+            .entries
+            .iter()
+            .find(|entry| entry.id == *id && entry.running)?;
+        Some(Lease(entry.claims.clone()))
+    }
+
     pub fn held_in_background(&mut self, label: String) {
         let Some((queue, id)) = &self.0 else { return };
         let mut state = queue.state.lock().unwrap();
@@ -302,7 +317,15 @@ fn file_workspaces(key: &str, here: &Path) -> Vec<PathBuf> {
 
 impl Scheduler {
     fn submit(&self, access: Access, requester: Requester) -> Guard {
-        let claims = access.claims();
+        self.register(access.claims(), requester, None)
+    }
+
+    fn register(
+        &self,
+        claims: Vec<Claim>,
+        requester: Requester,
+        background: Option<String>,
+    ) -> Guard {
         if claims.is_empty() {
             return Guard(None);
         }
@@ -313,8 +336,8 @@ impl Scheduler {
             id,
             claims,
             requester,
-            running: false,
-            background: None,
+            running: background.is_some(),
+            background,
         });
         Guard(Some((self.0.clone(), id)))
     }
@@ -418,6 +441,12 @@ impl Scheduler {
 fn scheduler() -> &'static Scheduler {
     static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
     SCHEDULER.get_or_init(Scheduler::default)
+}
+
+/// An already running executor must retain ownership before the server
+/// advertises readiness. It never waits behind a newly submitted writer.
+pub fn restore(lease: Lease, requester: Requester, handle: String) -> Guard {
+    scheduler().register(lease.0, requester, Some(handle))
 }
 
 pub async fn acquire(access: Access) -> Result<Guard, String> {

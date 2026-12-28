@@ -166,6 +166,9 @@ test("Workspace → CSV attachment → approved chart and report → snapshots, 
     assert.equal(await temp.locator(".tree").getByText("sales.csv").count(), 0)
     await temp.locator('input[type="file"]').setInputFiles(join(project, "sales.csv"))
     await temp.getByTitle("上传并预览 sales.csv").click()
+    // The upload opens Preview asynchronously. Wait for the uploaded data
+    // before switching away, just like the original workspace above.
+    await temp.locator(".preview-body").getByText("West", { exact: true }).waitFor()
     await temp.locator(".ws-tabs").getByText("文件").click()
     await temp.locator(".tree").getByText("inputs").click()
     await temp.locator(".tree").getByText("sales.csv").first().waitFor()

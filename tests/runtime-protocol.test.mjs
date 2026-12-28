@@ -4,42 +4,11 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { respond } from "./support/desktop.mjs"
-import { batch, call, server } from "./support/runtime.mjs"
+import { batch, call, replay, server } from "./support/runtime.mjs"
 
 const gate = "while [ ! -f release ]; do sleep 0.04; done"
 const full = async () => ({ code_mode: false, desktop: { subagents: true } })
 const results = body => body.messages.flatMap(m => Array.isArray(m.content) ? m.content.filter(b => b.type === "tool_result") : [])
-
-export async function replay(events, path, until, headers = {}) {
-  const abort = new AbortController()
-  const stream = await events(path, AbortSignal.any([abort.signal, AbortSignal.timeout(6000)]), headers)
-  assert.equal(stream.status, 200)
-  const log = []
-  let partial = ""
-  try {
-    for await (const chunk of stream.body.pipeThrough(new TextDecoderStream())) {
-      const frames = (partial + chunk).split(/\r?\n\r?\n/)
-      partial = frames.pop()
-      for (const frame of frames) {
-        const data = frame.match(/^data: *(.*)$/m)
-        if (!data) continue
-        const event = JSON.parse(data[1])
-        assert.equal(event.v, 1)
-        assert.equal(event.seq, Number(frame.match(/^id: *(\d+)$/m)[1]))
-        assert.equal(typeof event.at, "number")
-        assert.ok(event.session_id)
-        if (event.task) {
-          assert.match(event.task.id, /^t_[a-f0-9]{32}$/)
-          assert.equal(event.task.seq, event.seq)
-          assert.equal(event.task.session_id, event.session_id)
-        }
-        log.push(event)
-        if (until(event, log)) return log
-      }
-    }
-  } finally { abort.abort() }
-  assert.fail("runtime stream ended before the requested cursor")
-}
 
 test("one stable ID across handoff, legacy views and resource ownership, replay and wait boundaries", { timeout: 20000 }, async t => {
   const secret = "sensitive-argument-test"

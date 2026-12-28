@@ -10,6 +10,7 @@ export type RuntimeTask = {
   tool: string
   kind: string
   state: RuntimeState
+  durability?: "ephemeral" | "recoverable" | "adoptable"
   phase: string
   cancel: "cancel" | "cooperate" | "finish"
   wait: null | { reason: "hook" | "permission" | "approval" | "user_question" | "capacity" }
@@ -31,7 +32,7 @@ export type RuntimeTask = {
   exit_code?: number
   error?: string
   result_ref?: string
-  recovery?: string
+  recovery?: "adoptable" | "adopted" | "finished" | "dropped" | "remote_unknown" | "review" | "identity_unverified" | "acknowledged"
 }
 export type RuntimeTasks = { v: 1; session_id: string; seq: number; tasks: RuntimeTask[]; processes?: RuntimeTask[] }
 export type RuntimeEvent = { v: 1; seq: number; at: number; session_id: string } & (
@@ -47,8 +48,9 @@ export type RuntimeMetrics = {
   handoff_ms: RuntimeSample; worktree_setup_ms: RuntimeSample; resource_contention_count: number
   conflict_refusal_count: number; capacity_refusal_count: number; background_slots_in_use: number
   subagent_slots_in_use: number; worktree_merge_conflicts: number; recovery_count: number
-  recovered_interrupted: number; completed_by_kind: Record<string, number>
+  recovered_interrupted: number; recovered_adopted: number; completed_by_kind: Record<string, number>
 }
+export type RuntimeOutput = { v: 1; task_id: string; output: { text: string; offset: number; end: number; truncated: boolean } }
 export type RuntimeWaitResult = { v: 1; seq: number; tasks: RuntimeTask[]; reason: "completed" | "timeout" }
 
 export function isTerminal(task: RuntimeTask) {

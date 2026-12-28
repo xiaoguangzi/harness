@@ -30,6 +30,11 @@ impl<T> Default for Registry<T> {
 }
 
 impl<T: TaskExecutor> Registry<T> {
+    pub fn resume_after(&self, seq: u64) {
+        self.next
+            .fetch_max(seq.saturating_add(1), Ordering::Relaxed);
+    }
+
     pub fn next_id(&self, prefix: &str) -> String {
         format!("{prefix}_{}", self.next.fetch_add(1, Ordering::Relaxed))
     }
@@ -99,6 +104,10 @@ impl Default for Executors {
 }
 
 impl Executors {
+    pub(super) fn claim_recovered(&self) -> Option<OwnedSemaphorePermit> {
+        self.background.clone().try_acquire_owned().ok()
+    }
+
     pub fn try_process(&self) -> Result<OwnedSemaphorePermit, String> {
         self.background.clone().try_acquire_owned().map_err(|_| {
             super::capacity_refused();

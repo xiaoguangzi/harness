@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use super::{Tool, ToolOutput, parse_input};
 use crate::runtime::{
@@ -257,7 +257,10 @@ async fn execute(input: Value, guard: super::scheduling::Guard) -> ToolOutput {
         let Some(shells) = super::shells::current() else {
             return ToolOutput::error("Background commands only run within a conversation");
         };
-        return match shells.start(&input.command, input.background_kind, guard) {
+        return match shells
+            .start(&input.command, input.background_kind, guard)
+            .await
+        {
             Ok(id) => ToolOutput::ok(format!(
                 "Started in the background as {id}. Read its output with bash_output, and stop it with \
                  kill_shell. Continue independent work; use wait_tasks when you need its result. \
@@ -328,11 +331,10 @@ async fn run_command(
     shells: Option<std::sync::Arc<super::shells::Shells>>,
     yield_ms: Option<u64>,
 ) -> ToolOutput {
-    let (child, sandboxed) = match spawn(command) {
+    let process = match spawn(command, execution, Some(timeout_ms), false).await {
         Ok(spawned) => spawned,
         Err(e) => return ToolOutput::error(e),
     };
-    let process = Process::new(child, sandboxed, execution, Some(timeout_ms));
     let (waited, stdout, stderr) = match process
         .collect(
             command,
@@ -437,7 +439,30 @@ pub fn added_commands() -> Vec<String> {
 /// Starts `bash -c command` with its output piped, in the sandbox when it
 /// is on, in a process group of its own so its children can be killed with
 /// it. Keep the guard until the process exits.
-pub(super) fn spawn(command: &str) -> Result<(Child, Option<sandbox::Guard>), String> {
+pub(super) async fn spawn(
+    command: &str,
+    execution: super::scheduling::Guard,
+    timeout: Option<u64>,
+    service: bool,
+) -> Result<Process, String> {
+    let (mut cmd, guard) = prepare(command)?;
+    if runtime::current().is_some_and(|rt| rt.manager().persistent()) && runtime::ticket().is_some()
+    {
+        return runtime::supervisor::spawn(cmd, guard, execution, timeout, service)
+            .await
+            .map_err(|e| format!("Failed to start supervised Bash: {e:#}"));
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn bash: {e}"))?;
+    Ok(Process::new(child, guard, execution, timeout))
+}
+
+fn prepare(command: &str) -> Result<(Command, Option<sandbox::Guard>), String> {
     crate::subagent::worktree::check_command(command)?;
     // A subagent in a worktree runs its commands there.
     let command = &super::workdir::command(command);
@@ -479,15 +504,7 @@ pub(super) fn spawn(command: &str) -> Result<(Child, Option<sandbox::Guard>), St
     for name in HIDDEN_ENV.read().unwrap().iter() {
         cmd.env_remove(name);
     }
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
-    child
-        .map(|child| (child, guard))
-        .map_err(|e| format!("Failed to spawn bash: {e}"))
+    Ok((cmd, guard))
 }
 
 /// Kills a process group with SIGKILL when dropped, unless its id was

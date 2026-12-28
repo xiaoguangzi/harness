@@ -51,6 +51,7 @@ pub struct Metrics {
     pub worktree_merge_conflicts: u64,
     pub recovery_count: u64,
     pub recovered_interrupted: u64,
+    pub recovered_adopted: u64,
     pub completed_by_kind: BTreeMap<String, u64>,
 }
 
@@ -100,6 +101,22 @@ impl Clock {
             contended: false,
             capacity: false,
         }
+    }
+
+    pub(super) fn restored(view: &TaskView) -> Self {
+        let mut clock = Self::new();
+        clock.start = clock
+            .start
+            .checked_sub(Duration::from_millis(view.elapsed_ms))
+            .unwrap_or(clock.start);
+        clock.admitted = clock
+            .start
+            .checked_add(Duration::from_millis(view.timing.tool_queue_ms));
+        clock.executed = clock
+            .admitted
+            .and_then(|t| t.checked_add(Duration::from_millis(view.timing.tool_exec_ms)));
+        clock.timing = view.timing.clone();
+        clock
     }
 
     pub fn transition(&mut self, old: &Phase, next: &Phase) {

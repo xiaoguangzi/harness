@@ -194,6 +194,7 @@ struct AppState {
     forks: Forks,
     live: RwLock<Live>,
     tasks: Mutex<BTreeMap<u64, Arc<Task>>>,
+    session_changes: tokio::sync::Mutex<()>,
     next_id: AtomicU64,
     token: String,
     workspace: Option<Arc<workspace::Workspace>>,
@@ -255,6 +256,9 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         )?)
     };
 
+    if let Some(recovery) = store.as_ref().and_then(|store| store.runtime()) {
+        recovery.startup().await?;
+    }
     let home = Some(crate::util::harness_home().context("missing home directory")?);
     let workspace = {
         let ws = workspace::Workspace::open(home.as_deref().context("missing home directory")?)?;
@@ -303,6 +307,7 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         forks: setup.forks,
         live: RwLock::new(live),
         tasks: Mutex::new(BTreeMap::new()),
+        session_changes: tokio::sync::Mutex::new(()),
         next_id: AtomicU64::new(1),
         token,
         workspace,
@@ -363,6 +368,11 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         .route("/api/tasks/{id}/runtime/metrics", get(runtime::metrics))
         .route("/api/tasks/{id}/runtime/events", get(runtime::events))
         .route("/api/tasks/{id}/runtime/wait", post(runtime::wait))
+        .route("/api/tasks/{id}/runtime/recover", post(runtime::recover))
+        .route(
+            "/api/tasks/{id}/runtime/{task}/output",
+            get(runtime::output),
+        )
         .route(
             "/api/tasks/{id}/runtime/{task}/cancel",
             post(runtime::cancel),
@@ -452,8 +462,18 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
     for task in &tasks {
         task.interrupt_for_shutdown();
     }
-    for task in tasks {
+    for task in &tasks {
         task.save_cancelled().await;
+    }
+    let drain = futures::future::join_all(tasks.iter().map(|task| task.shells.drain()));
+    if tokio::time::timeout(std::time::Duration::from_secs(3), drain)
+        .await
+        .is_err()
+    {
+        eprintln!("timed out draining background commands during shutdown");
+    }
+    if let Some(recovery) = state.store.as_ref().and_then(|store| store.runtime()) {
+        recovery.flush().await?;
     }
     Ok(())
 }
@@ -1649,6 +1669,7 @@ async fn stop_process(
     task.stop_process(&shell_id)
         .await
         .map_err(|e| api_error(StatusCode::NOT_FOUND, e))?;
+    task.runtime.manager().flush().await.map_err(bad_request)?;
     Ok(Json(task.summary()))
 }
 
@@ -2159,6 +2180,7 @@ async fn resume_session(
 }
 
 async fn resume_session_in(state: &Shared, session: &str) -> ApiResult<Json<Value>> {
+    let _change = state.session_changes.lock().await;
     restore_session(state, session, Vec::new()).await
 }
 
@@ -2250,6 +2272,13 @@ async fn restore_session(
         };
         Agent::new(client, tools, system)
     };
+    if let Some(recovery) = store.runtime() {
+        agent
+            .runtime()
+            .manager()
+            .bind(&recovery, &meta.id)
+            .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?;
+    }
     agent.restore(messages);
     let mut notes = Vec::new();
     if let Some(dir) = crate::session::checkpoint::session_dir(&meta.id)
@@ -2333,6 +2362,7 @@ mod restore_tests {
             forks: Forks::default(),
             live: RwLock::new(live),
             tasks: Mutex::new(BTreeMap::new()),
+            session_changes: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
             token: "test".into(),
             workspace: None,
@@ -2985,6 +3015,14 @@ async fn create_task(
         orchestrator,
         scope,
     );
+    if let Some(recovery) = state.store.as_ref().and_then(|store| store.runtime())
+        && let Some(session) = task.session_id()
+    {
+        task.runtime
+            .manager()
+            .bind(&recovery, &session)
+            .map_err(bad_request)?;
+    }
     if project_id.is_some() {
         task.set_project_id(project_id);
     }
@@ -3212,6 +3250,15 @@ async fn delete_task(
 ) -> ApiResult<Json<Value>> {
     let task = {
         let mut tasks = state.tasks.lock().unwrap();
+        if tasks
+            .get(&id)
+            .is_some_and(|task| task.runtime.manager().has_detached())
+        {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "请先接管或停止恢复中的进程",
+            ));
+        }
         if let Some(session) = req.session
             && let Some(task) = tasks.get(&id)
             && (task.session_id().as_deref() != Some(session.as_str()) || task.is_active())
@@ -3222,7 +3269,7 @@ async fn delete_task(
             .remove(&id)
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "no such task"))?
     };
-    task.cancel();
+    task.interrupt_for_shutdown();
     // Open event streams may keep the task alive for a while; its subagents
     // stop now.
     task.subagents.reset();
@@ -3303,6 +3350,12 @@ async fn delete_session_from(
     let (meta, _) = store
         .load(id)
         .map_err(|e| api_error(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    let _change = state.session_changes.lock().await;
+    let _lease = store
+        .runtime()
+        .map(|r| r.deletion_lease(&meta.id))
+        .transpose()
+        .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?;
     let holders: Vec<Arc<Task>>;
     {
         let mut tasks = state.tasks.lock().unwrap();

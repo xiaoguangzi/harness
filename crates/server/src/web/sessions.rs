@@ -1254,6 +1254,7 @@ mod tests {
             forks: Forks::default(),
             live: RwLock::new(live),
             tasks: Mutex::new(BTreeMap::new()),
+            session_changes: tokio::sync::Mutex::new(()),
             next_id: AtomicU64::new(1),
             token: "test".into(),
             workspace: None,

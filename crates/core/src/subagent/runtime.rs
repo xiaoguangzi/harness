@@ -1007,7 +1007,7 @@ impl Child {
         let mut content = vec![json!({"type": "text", "text": prompt})];
         loop {
             let mut agent = live.agent.lock().await;
-            agent.set_on_round(self.saver());
+            agent.set_on_round(self.position, self.saver());
             // A stopped run leaves the history to repair before counting it.
             agent.finish_cancelled().await;
             let start = agent.conversation_len();
@@ -1283,16 +1283,21 @@ impl Child {
     fn saver(self: &Arc<Self>) -> crate::agent::OnRound {
         let child = Arc::downgrade(self);
         let last = Mutex::new(Instant::now());
-        Arc::new(move |conversation| {
-            let Some(child) = child.upgrade() else { return };
+        Arc::new(move |conversation, checkpoint| {
+            let Some(child) = child.upgrade() else {
+                return Ok(());
+            };
             {
                 let mut last = last.lock().unwrap();
-                if last.elapsed() < SAVE_EVERY {
-                    return;
+                if !checkpoint && last.elapsed() < SAVE_EVERY {
+                    return Ok(());
                 }
                 *last = Instant::now();
             }
-            child.save(Some(&conversation()));
+            if !child.save(Some(&conversation())) && checkpoint {
+                anyhow::bail!("could not save the subagent recovery snapshot");
+            }
+            Ok(())
         })
     }
 
@@ -1303,13 +1308,13 @@ impl Child {
     }
 
     /// Saves how it is doing, and its conversation if given.
-    fn save(&self, messages: Option<&[Message]>) {
+    fn save(&self, messages: Option<&[Message]>) -> bool {
         let Some(store) = self.shared.store.lock().unwrap().clone() else {
-            return;
+            return false;
         };
         let mut saving = self.saving.lock().unwrap();
         if saving.forgotten {
-            return;
+            return false;
         }
         let mut record = self.detail();
         let reported = self.reported();
@@ -1334,6 +1339,7 @@ impl Child {
             self.shared
                 .report(&json!({"type": "hook", "message": message}));
         }
+        saved
     }
 
     /// Saves what is not saved as it is now.

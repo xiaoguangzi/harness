@@ -84,7 +84,13 @@ pub(crate) async fn acquire(access: Access) -> Result<Guard, String> {
             ticket.conflict_refused();
         }
     })?;
-    phase(Phase::Running);
+    // Keep the lease while the journal commits. Cancellation during this
+    // barrier can still revoke admission without starting an executor.
+    if let Some(runtime) = super::current() {
+        admission(Phase::Running, runtime.manager().flush())
+            .await?
+            .map_err(|e| format!("Could not journal tool execution: {e:#}"))?;
+    }
     Ok(guard)
 }
 

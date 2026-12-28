@@ -312,6 +312,8 @@ impl Sandbox {
         }
         if let Some(home) = home {
             add(&home.join(".harness/oauth"), Access::Hidden);
+            add(&home.join(".harness/runtime-processes"), Access::Hidden);
+            add(&home.join(".harness/data.runtime-locks"), Access::Hidden);
             add(&home.join(".harness/plugins/secrets.json"), Access::Hidden);
         }
 

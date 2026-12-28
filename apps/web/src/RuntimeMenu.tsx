@@ -38,7 +38,9 @@ export default function RuntimeMenu({ task, act, select }: {
       onClick={() => act(() => api.cancelRuntimeTask(id, record.id))}><Square size={12}/>取消</button>
   }
   const stop = (handle: string) => act(async () => select(await api.stopProcess(id, handle)))
-  return <Menu className="runtime-menu" label="查看运行任务" trigger={<Activity size={16}/>}>
+  const pending = extra.filter(item => item.recovery && item.recovery !== "adopted").length
+  return <Menu className="runtime-menu" label="查看运行任务" title={pending ? `${pending} 个任务需要确认` : undefined}
+    trigger={<><Activity size={16}/>{pending > 0 && <span className="recovery-count">{pending}</span>}</>}>
     {calls.map(call => <div key={call.id} className="runtime-item">
       <strong>{call.tool} #{call.id}</strong>
       <span>{callStatus(call)} · {Math.floor(call.elapsed_ms / 1000)} 秒</span>
@@ -47,6 +49,7 @@ export default function RuntimeMenu({ task, act, select }: {
     {processes.map(process => <div key={process.id} className="runtime-item">
       <strong>{process.id} · {process.service ? "后台服务" : "后台命令"} · {Math.floor(process.elapsed_ms / 1000)} 秒</strong>
       <span>{process.command}</span>
+      {process.runtime_task && records.get(process.runtime_task)?.result_ref && <Output id={id} task={process.runtime_task}/>}
       <button aria-label={`停止 ${process.id}`} onClick={() => stop(process.id)}><Square size={12}/>停止</button>
     </div>)}
     {remote.map(item => <div key={item.id} className="runtime-item">
@@ -58,12 +61,46 @@ export default function RuntimeMenu({ task, act, select }: {
     </div>)}
     {extra.map(item => <div key={item.id} className="runtime-item">
       <strong>{item.agent_id && item.agent_id !== "main" ? item.agent_id + " · " : ""}{item.tool}</strong>
-      <span>{item.handle || item.call_id} · {item.state === "waiting" ? "等待中" : item.background ? "后台运行中" : "执行中"}</span>
-      {cancel(item)}
+      <span>{item.handle || item.call_id} · {description(item)}</span>
+      {item.result_ref?.startsWith("process:") && <Output id={id} task={item.id}/>}
+      <div className="runtime-actions">
+        {item.recovery === "adoptable" && item.state === "background" && <button
+          onClick={() => act(() => api.recoverRuntimeTask(id, item.id, "adopt"))}>接管进程</button>}
+        {isTerminal(item) && item.recovery && <button
+          onClick={() => act(() => api.recoverRuntimeTask(id, item.id, "acknowledge"))}>已核对</button>}
+        {cancel(item)}
+      </div>
     </div>)}
   </Menu>
 }
 
 function visible(task: RuntimeTask) {
-  return !isTerminal(task)
+  return !isTerminal(task) || !!task.recovery && !["acknowledged", "adopted"].includes(task.recovery)
+}
+
+function description(item: RuntimeTask) {
+  if (item.state === "cancelling") return "正在停止"
+  switch (item.recovery) {
+    case "adoptable": return "已核验本机进程，仍在运行"
+    case "finished": return item.exit_code != null ? `已结束，退出码 ${item.exit_code}` : "进程已结束"
+    case "remote_unknown": return "远端状态未知，请先核对执行结果"
+    case "identity_unverified": return "进程身份无法核验，请检查本机任务"
+    case "dropped": return "原确认请求已失效"
+    case "review": return "执行中断，请核对已有结果"
+  }
+  return item.state === "waiting" ? "等待中" : item.background ? "后台运行中" : "执行中"
+}
+
+function Output({id, task}: {id: number; task: string}) {
+  const [text, setText] = useState("")
+  return <details className="runtime-output" onToggle={event => {
+    if (!event.currentTarget.open) return
+    setText("正在读取…")
+    void api.runtimeOutput(id, task).then(({output}) => {
+      setText((output.truncated ? "仅显示部分输出\n" : "") + (output.text || "暂无输出"))
+    }).catch(() => setText("输出已过期或暂时无法读取"))
+  }}>
+    <summary>查看输出</summary>
+    <pre>{text}</pre>
+  </details>
 }

@@ -1,5 +1,11 @@
-//! Desktop sessions. One connection per server, one transaction per snapshot.
-use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path, sync::Mutex};
+//! Desktop sessions. One transaction per snapshot and a bounded runtime journal.
+mod runtime;
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Result, bail, ensure};
 use harness_core::{
@@ -9,7 +15,8 @@ use harness_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 struct Sqlite {
-    db: Mutex<Connection>,
+    db: Arc<Mutex<Connection>>,
+    runtime: Arc<harness_core::runtime::RecoveryManager>,
     cwd: String,
 }
 
@@ -117,11 +124,11 @@ pub fn open(path: &Path, cwd: String) -> Result<Store> {
             PRIMARY KEY(session_id, position)
         ) WITHOUT ROWID;",
     )?;
+    tx.execute_batch(include_str!("storage/runtime.sql"))?;
     tx.commit()?;
-    Ok(Store::with_backend(Sqlite {
-        db: Mutex::new(db),
-        cwd,
-    }))
+    let db = Arc::new(Mutex::new(db));
+    let runtime = runtime::JournalDb::open(path, db.clone(), &cwd)?;
+    Ok(Store::with_backend(Sqlite { db, runtime, cwd }))
 }
 
 fn meta(row: &Row<'_>) -> rusqlite::Result<Meta> {
@@ -202,6 +209,10 @@ impl Sqlite {
                 ])?;
             }
         }
+        tx.execute(
+            "DELETE FROM pending_tool_results WHERE session_id=? AND scope=-1",
+            [&m.id],
+        )?;
         for receipt in &m.received {
             tx.execute(
                 "DELETE FROM session_inbox WHERE session_id=? AND receipt=?",
@@ -214,6 +225,9 @@ impl Sqlite {
 }
 
 impl Backend for Sqlite {
+    fn runtime(&self) -> Option<Arc<harness_core::runtime::RecoveryManager>> {
+        Some(self.runtime.clone())
+    }
     fn save(&self, m: &Meta, messages: &[Message]) -> Result<()> {
         self.save_range(m, messages, 0, messages.len())
     }
@@ -303,6 +317,7 @@ impl Backend for Sqlite {
             messages.push(session::parse_message(serde_json::from_str(&row?)?)?);
         }
         ensure!(messages.len() == m.messages, "incomplete session");
+        runtime::apply_results(&tx, &m.id, -1, &mut messages)?;
         Ok((m, messages))
     }
 
@@ -372,6 +387,10 @@ impl Backend for Sqlite {
             return Ok(false);
         }
         if let Some(messages) = messages {
+            tx.execute(
+                "DELETE FROM pending_tool_results WHERE session_id=? AND scope=?",
+                params![id, position],
+            )?;
             let messages: Vec<_> = messages.iter().map(session::message_json).collect();
             tx.execute(
                 "INSERT OR REPLACE INTO subagent_messages VALUES (?,?,?)",
@@ -387,10 +406,9 @@ impl Backend for Sqlite {
     }
 
     fn load_subagent_messages(&self, id: &str, position: usize) -> Result<Vec<Message>> {
-        let body: Option<String> = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let body: Option<String> = tx
             .query_row(
                 "SELECT body FROM subagent_messages WHERE position=? AND session_id=
                  (SELECT id FROM sessions WHERE cwd=? AND id=?)",
@@ -398,12 +416,22 @@ impl Backend for Sqlite {
                 |row| row.get(0),
             )
             .optional()?;
-        body.map_or_else(|| Ok(Vec::new()), |body| session::parse_messages(&body))
+        let Some(body) = body else {
+            return Ok(Vec::new());
+        };
+        let mut messages = session::parse_messages(&body)?;
+        runtime::apply_results(&tx, id, i64::try_from(position)?, &mut messages)?;
+        Ok(messages)
     }
 
     fn clear_subagents(&self, id: &str) -> Result<()> {
         ensure!(id != "", "no session id given");
         let db = self.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM pending_tool_results WHERE scope>=0 AND session_id IN
+            (SELECT id FROM sessions WHERE cwd=? AND substr(id,1,length(?))=?)",
+            params![self.cwd, id, id],
+        )?;
         for table in ["subagents", "subagent_messages"] {
             db.execute(
                 &format!(

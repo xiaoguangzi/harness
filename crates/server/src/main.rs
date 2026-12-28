@@ -57,8 +57,15 @@ Options:
 Settings: ~/.harness/settings.json (or $HARNESS_SETTINGS)
 ";
 
+fn main() -> Result<ExitCode> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--runtime-supervisor")) {
+        return harness_core::runtime::supervisor::run();
+    }
+    run_harness()
+}
+
 #[tokio::main]
-async fn main() -> Result<ExitCode> {
+async fn run_harness() -> Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Chrome started this process for the extension: nothing but its
     // messages may go to stdout.

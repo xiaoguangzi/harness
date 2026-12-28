@@ -1,7 +1,9 @@
 // Desktop runtime acceptance: Electron renderer, desktop main-process proxy,
 // the real Rust server and real Bash process groups. Only the model is scripted.
 import assert from "node:assert/strict"
-import { access, mkdir, writeFile } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
+import { once } from "node:events"
+import { access, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { describe, test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
@@ -389,4 +391,55 @@ test("Desktop runtime: cancel one foreground call from the journal, keep its sib
   await page.locator(".traj-runtime summary").click()
   await page.getByText("工具排队", { exact: true }).waitFor()
   await page.getByText("资源等待", { exact: true }).waitFor()
+})
+
+test("Electron can inspect and adopt a live process after a backend crash without resubmitting its command", { timeout: 32000 }, async t => {
+  const { home, start } = await desktop(t, "runtime-adopt")
+  const cwd = join(home,"project")
+  await mkdir(cwd)
+  const {url, requests} = await gateway(t, [
+    res => toolCalls(res, [["build", "bash", {
+      command: "echo $$ >> runs; echo before-crash; for ((i=0;i<600;i++)); do [ -e release ] && break; sleep .05; done; echo after-restart",
+      run_in_background: true,
+    }]]),
+    res => respond(res, "后台编译中"),
+    res => toolCalls(res, [["read-back", "bash_output", {shell_id:"shell_1"}]]),
+    res => respond(res,"已收齐输出"),
+  ])
+  await writeSettings(home, url)
+  const {page,app} = await start(cwd)
+  await page.locator(".composer textarea").fill("恢复后台编译")
+  await page.getByLabel("发送", {exact:true}).click()
+  await page.locator(".answer").getByText("后台编译中").waitFor()
+  const original = await readFile(join(cwd,"runs"),"utf8")
+  const electron = app.process()
+  const service = execFileSync("ps", ["-axo", "pid=,ppid=,command="], {encoding:"utf8"})
+    .split("\n").map(row => row.trim().split(/\s+/))
+    .find(([,ppid,...args]) => Number(ppid) === electron.pid && args.at(-1) === "--desktop")
+  assert.ok(service)
+  const closed = once(electron,"exit")
+  process.kill(Number(service[0]),"SIGKILL")
+  electron.kill("SIGKILL")
+  await closed
+  const {page: restored} = await start(cwd)
+  try {
+    await restored.locator(".session-list .session").first().click({timeout:2500}).catch(async () => {
+      await restored.locator(".session-list").getByText(/恢复后台编译|运行时测试/).first().click()
+    })
+    await restored.getByLabel("查看运行任务", {exact:true}).click()
+    const item = restored.locator(".runtime-menu .runtime-item").filter({hasText:"shell_1"})
+    await item.getByText(/已核验本机进程/).waitFor()
+    await item.getByText("查看输出",{exact:true}).click()
+    await item.locator("pre").getByText("before-crash").waitFor()
+    await item.getByRole("button",{name:"接管进程"}).click()
+    await until(async () => (await api(restored,"tasks")).body[0].runtime.processes.length === 1, "adopted process")
+    assert.equal(requests.length,2)
+    await writeFile(join(cwd,"release"),"")
+    await restored.locator(".answer").getByText("已收齐输出").waitFor()
+    assert.match(JSON.stringify(requests[3].messages.at(-1)),/before-crash.*after-restart/)
+    assert.equal(await readFile(join(cwd,"runs"),"utf8"),original)
+  } catch (error) {
+    await report(restored)
+    throw error
+  }
 })

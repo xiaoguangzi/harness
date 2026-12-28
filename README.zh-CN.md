@@ -133,6 +133,7 @@ harness --bare --output-format json "列出 src 里的 TODO 注释" | jq -r .res
 | `GET /api/runtime/resources` | 跨会话调度视图 `{entries, tasks}`：已持有或排队中的资源声明（`resources`、`owner`、`session`、`task`、`agent`、`agent_type`、`background`、`running`），以及所有活动会话和子代理运行时中运行中的 MCP 长任务 |
 | `GET /api/tasks/{id}/runtime`、`/runtime/events?after={seq}`、`/runtime/metrics` | [运行协议 v1](docs/architecture-runtime.md#runtime-v1) 的任务快照、可重放事件流和会话指标 |
 | `POST /api/tasks/{id}/runtime/{task_id}/cancel`、`/runtime/wait` | 取消单个调用，或按 `{task_ids, mode?, timeout_ms?}` 等待结果。超时保留原任务 |
+| `POST /api/tasks/{id}/runtime/recover`、`GET /api/tasks/{id}/runtime/{task_id}/output` | 用 `{task_id, action}` 接管本地命令（`adopt`）或确认已核对中断记录（`acknowledge`），按需读取命令输出 |
 | `GET /api/tasks/{id}/subagents`、`GET /api/tasks/{id}/subagents/{agent_id}`、`POST /api/tasks/{id}/subagents/{agent_id}/stop` | 列出 / 查看某个子代理及其对话记录 / 停止该任务的子代理；列表包含随会话保存的子代理，活动子代理带 `runtime` 快照 |
 | `POST /api/tasks/{id}/permissions/{question}` `{answer, message?}`、`/mode` `{mode}` | 回答 `permission` 事件（`allow`、`always`、`deny`），或设置该任务的[权限模式](#权限) |
 | `POST /api/tasks/{id}/questions/{question}` `{status, index?, text?}` | 回答 `user_question` 事件：`selected` 加从 0 开始的 index，`custom` 加 text，或 `cancelled`；结束后发出 `user_question_answered`，带 `status`（`selected`、`custom`、`cancelled`，调用已不在时为 `dropped`）和 `answer` |
@@ -449,6 +450,8 @@ Host *
 
 运行任务菜单可单独取消前台调用。轨迹面板的「任务耗时」显示工具排队、执行、资源等待、转入后台和追加消息响应等耗时。SDK 提供 `runtimeEvents()`、`api.runtimeTasks()`、`api.cancelRuntimeTask()`、`api.waitRuntimeTasks()` 与 `api.runtimeMetrics()`。
 
+Web 和桌面服务在 SQLite 中保存运行事件、任务状态和指标。服务意外退出后，重新打开会话可在运行任务菜单里核对中断、查看日志、停止或接管通过身份校验的本地 Bash 命令。接管沿用原进程和超时。系统不会重放工具或沿用未决审批。SSH 和 MCP 远端写入可能已经生效，重试前请先核对。运行日志可能包含敏感输出，保存在本机 `~/.harness/runtime-processes`，每个命令最多 64 MiB，服务启动时清理超过 7 天的闲置日志。SDK 提供 `api.recoverRuntimeTask()` 和 `api.runtimeOutput()`。
+
 运行时把三个生命周期分开：对话推进由 Agent Loop 负责模型请求与历史，任务执行由每个会话的 Runtime 与工具调度器负责，资源所有权由工作区共享的调度器负责。用户、父 Agent 或其他会话都通过运行时与 Agent 对话，而不是直接操作工具或进程。完整模型见 [docs/architecture-runtime.md](docs/architecture-runtime.md)，长期设计见 [docs/p2-runtime-roadmap.md](docs/p2-runtime-roadmap.md)。
 
 - **消息**：`queue` 排队，等当前工作到达自然边界（当前工具批次或回复结束）；`steer` 追加，立即请求边界（前台命令转入后台并返回 `shell_id`，脚本停在该命令处，未完成的模型请求在 1 秒宽限期后放弃并带上消息重新请求）；`stop` 停止，取消当前轮次、终止前台进程组、修复历史并保留未读的排队消息。被追加消息打断的脚本不再接受新的嵌套调用，等待脚本线程退出最多 500 毫秒，已准入的嵌套调用返回结果或后台句柄。后台命令和后台子 Agent 不会因停止轮次被杀掉，需显式停止。尚未读取的消息可以撤回。
@@ -458,7 +461,7 @@ Host *
 - **MCP 任务**：只有服务器设置 `readOnlyHint: true` 的工具才算只读，缺少注解按写处理。只读调用可取消：放弃请求时发送 `notifications/cancelled`，只读服务器任务被放弃时发送 `tasks/cancel`。服务器以任务返回的长时间写操作由会话托管为 `mcp_N`：后台轮询 `tasks/get`、继续持有资源守卫，并列在 `runtime.tasks`、`/api/runtime/resources` 和桌面运行任务菜单中；`wait_tasks` 可等待它，`POST /api/tasks/{id}/processes/{shell_id}/stop`（或菜单）可请求取消。取消回执对应 `cancelling`，远端查询失败显示 `unknown` 并退避重试。收到服务端终态前持续持有写锁。脚本中已准入的 MCP 写入可以在脚本结束后转到后台，不会再次提交。
 - **资源**：访问类型包括 `Concurrent`、`WorkspaceRead`（只读命令和读取，彼此及与文件编辑并发）、`File`（同一文件串行，不同文件并发）、`Workspace`（未知修改独占工作区）、`Resource`（命名资源串行）和 `Startup`（共享启动目录）。多资源原子申请；冲突请求之间公平排队；取消等待即撤销排队票。被后台持有者挡住约一秒后返回明确冲突错误，给出资源、占用者和 `shell_id`，并建议 `wait_tasks`、`kill_shell` 或先做独立工作，而不是等到命令结束。每个 worktree 是独立工作区；worktree 之间仍共享 `.git`。
 - **Runtime API/SDK**：任务摘要带 `runtime.calls`（`phase` 为 `preparing`、`permission`、`resource`、`running`、`finishing`、`capacity`、`waiting`、`post_hook`，并含 `elapsed_ms`、`reason`、资源占用者/持有者/排队状态或等待任务 ID）、`runtime.processes`、`runtime.tasks`（MCP 任务）、`runtime.agents`（活动子代理运行时及其 `wait`）和 `wait`（按 `wait_priority` 返回优先级最高的等待原因，同优先级取最早调用）；`queued` 列出未读消息及其投递方式。每个条目都带身份（`session`、`task`、`agent`、`agent_type`；子代理的 `task` 是父任务数字 ID）。`POST /api/tasks/{id}/messages` 接受 `delivery`，`/messages/{message}/withdraw` 撤回未读消息，`/processes/{shell_id}/stop` 停止后台命令或 `mcp_N`，`GET /api/runtime/resources` 返回调度器和所有运行中 MCP 任务的 `{entries, tasks}`。SSE 还会发送实时 `runtime` 与 `status` 事件（带 `wait` 和 `runtime`）。SDK 提供 `send(..., delivery)`、`withdraw`、`stopProcess`、`resources()`、`cancel`、`RuntimeIdentity`/`RuntimeSnapshot`/`RuntimeWait`/`RuntimeMcpTask`/`RuntimeAgent`/`RuntimeResources`/`Delivery`；桌面端的运行任务菜单（含 MCP 任务）和等待原因由该快照驱动。
-- **已知限制**：未知写命令仍可能持有工作区并与后续编辑冲突（现已快速反馈）；已经开始的外部写操作（MCP、SSH 远端）仍可能需要等待完成；`tasks/cancel` 是协作式取消；脚本的动态目标可能延迟同批后续文件写入；后台容量满时需等待或手动停止占用进程；模型请求仍保持单会话串行；同一轮次仍需为每个工具调用形成完整结果（工具可提前返回句柄或中断结果）。自动工作树分配、可恢复任务状态（包括把 MCP 任务迁入统一 TaskManager）、覆盖所有长期外部工具的统一任务协议和运行时指标已在 [docs/p2-runtime-roadmap.md](docs/p2-runtime-roadmap.md) 中设计，尚未实现。
+- **已知限制**：未知写命令仍可能持有工作区并与后续编辑冲突（现已快速反馈）；已经开始的外部写操作（MCP、SSH 远端）仍可能需要等待完成；`tasks/cancel` 是协作式取消；脚本的动态目标可能延迟同批后续文件写入；后台容量满时需等待或手动停止占用进程；模型请求仍保持单会话串行；同一轮次仍需为每个工具调用形成完整结果（工具可提前返回句柄或中断结果）。
 
 ## 大输出
 

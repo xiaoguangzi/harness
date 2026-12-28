@@ -33,6 +33,8 @@ pub use steer::sent_while_working;
 pub use usage::UsageLog;
 
 /// Told to the model about a turn the user cancelled.
+/// Protocol repair for a result that the executor never delivered before restart.
+pub const MISSING_RESULT: &str = "Harness stopped before recording this result. Check for partial effects before retrying. Remote work may still be running.";
 pub const INTERRUPTED: &str = "[Interrupted by the user]";
 /// Tells the model plan mode went on or off.
 const PLAN_ON: &str = "<permission-mode>Plan mode is on: research with the tools that only read, then present a plan for \
@@ -111,7 +113,7 @@ you already know, without calling any tools; neither the question nor your answe
 don't start or plan any work.";
 
 /// Gets the conversation so far, if it asks for it.
-pub(crate) type OnRound = Arc<dyn Fn(&dyn Fn() -> Vec<Message>) + Send + Sync>;
+pub(crate) type OnRound = Arc<dyn Fn(&dyn Fn() -> Vec<Message>, bool) -> Result<()> + Send + Sync>;
 
 /// Receives progress events so the frontend decides how to display them.
 pub trait Observer: Send {
@@ -378,7 +380,7 @@ pub struct Agent {
     compact_window: Option<u64>,
     max_turns: Option<u32>,
     /// Called after each round of tool calls.
-    on_round: Option<OnRound>,
+    on_round: Option<(usize, OnRound)>,
     pub(crate) color: Option<String>,
     /// Which tool calls run, ask or are refused; shared with the subagents.
     permissions: Arc<Permissions>,
@@ -1047,21 +1049,62 @@ impl Agent {
 
     /// Has `hook` called after each round of tool calls, e.g. to save a
     /// subagent's conversation.
-    pub(crate) fn set_on_round(&mut self, hook: OnRound) {
-        self.on_round = Some(hook);
+    pub(crate) fn set_on_round(&mut self, position: usize, hook: OnRound) {
+        self.on_round = Some((position, hook));
     }
 
     /// Saves the conversation, valid as it is between rounds, and its
     /// checkpoints. A failed incremental write forces a full retry next round.
     fn save_round(&mut self, observer: &mut dyn Observer) {
-        if let Some(hook) = &self.on_round {
-            hook(&|| self.conversation());
+        if let Err(error) = self.save_messages(false) {
+            self.saved_prefix = 0;
+            observer.on_hook(&format!(
+                "Conversation autosave failed. Will retry a full save: {error:#}"
+            ));
+        } else if self.autosave.is_some() {
+            self.saved_prefix = self.messages.len();
+            self.subagents.sync();
+            if self.checkpoints {
+                let _ = self.history.save();
+            }
+        }
+    }
+
+    // Persist a valid, fully paired recovery snapshot before any tool can
+    // start. Completed calls replace their own placeholder on load. The live
+    // conversation and the request cache never see the temporary message.
+    fn checkpoint_calls(&mut self, calls: &[Value]) -> Result<()> {
+        if !self.runtime.manager().persistent() || calls.is_empty() {
+            return Ok(());
+        }
+        let results = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "type": "tool_result", "tool_use_id": call["id"], "is_error": true,
+                    "content": MISSING_RESULT
+                })
+            })
+            .collect();
+        self.messages.push(Message::user(results));
+        let saved = self.save_messages(true);
+        self.messages.pop();
+        if let Err(error) = saved {
+            self.saved_prefix = 0;
+            bail!("Could not checkpoint tool calls before execution: {error:#}");
+        }
+        Ok(())
+    }
+
+    fn save_messages(&self, checkpoint: bool) -> Result<()> {
+        if let Some((_, hook)) = &self.on_round {
+            hook(&|| self.conversation(), checkpoint)?;
         }
         let Some(autosave) = &self.autosave else {
-            return;
+            return Ok(());
         };
         autosave.received(self.inbox.take_receipts());
-        let saved = if autosave.supports_incremental() && self.saved_prefix > 0 {
+        if autosave.supports_incremental() && self.saved_prefix > 0 {
             let active_from = self.saved_prefix.saturating_sub(1).min(self.messages.len());
             let tail = self.conversation_tail(active_from);
             let global_from = self.archived_messages.len() + active_from;
@@ -1069,18 +1112,6 @@ impl Agent {
             autosave.save_from(&tail, global_from, total, self.client.spec())
         } else {
             autosave.save(&self.conversation(), self.client.spec())
-        };
-        if let Err(error) = saved {
-            self.saved_prefix = 0;
-            observer.on_hook(&format!(
-                "Conversation autosave failed. Will retry a full save: {error:#}"
-            ));
-        } else {
-            self.saved_prefix = self.messages.len();
-            self.subagents.sync();
-            if self.checkpoints {
-                let _ = self.history.save();
-            }
         }
     }
 
@@ -2010,6 +2041,7 @@ impl Agent {
                 _ => return Ok(()),
             }
 
+            self.checkpoint_calls(&tool_uses)?;
             let tools_start = Instant::now();
             let (mut results, halted, activity) = self
                 .run_cached_calls(&tool_uses, &response.invalid_tool_inputs, observer)

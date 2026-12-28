@@ -154,11 +154,22 @@ pub struct Timings {
     pub handoff_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Durability {
+    #[default]
+    Ephemeral,
+    Recoverable,
+    Adoptable,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskView {
     #[serde(flatten)]
     pub descriptor: TaskDescriptor,
     pub state: TaskState,
+    #[serde(default)]
+    pub durability: Durability,
     pub phase: String,
     pub wait: Option<WaitReason>,
     pub background: bool,

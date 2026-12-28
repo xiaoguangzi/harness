@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 
+pub(super) mod recovery;
 use super::metrics::{Clock, Metrics, ms};
+use super::store::{TaskStore, Transition};
 use super::task::*;
 use super::{Delivery, Identity, OnSteer, Phase, Task};
 
@@ -34,6 +36,10 @@ struct Running {
     clock: Clock,
     cancel: watch::Sender<bool>,
     stop: Option<Cancel>,
+    launching: Option<Box<super::supervisor::ProcessRecord>>,
+    reserved: Option<tokio::sync::OwnedSemaphorePermit>,
+    completion: Option<Arc<OnceLock<TaskView>>>,
+    adoption: Option<tokio::sync::oneshot::Sender<crate::tools::shells::Adopted>>,
     failed: bool,
     cancelled: bool,
 }
@@ -69,6 +75,10 @@ impl State {
 }
 
 struct Journal {
+    store: Option<Arc<dyn TaskStore>>,
+    lease: Option<Arc<std::fs::File>>,
+    last_shell: u64,
+    last_mcp: u64,
     session: String,
     state: Mutex<State>,
     changed: watch::Sender<u64>,
@@ -78,6 +88,10 @@ impl Journal {
     fn new(session: String) -> Self {
         Self {
             session,
+            store: None,
+            lease: None,
+            last_shell: 0,
+            last_mcp: 0,
             state: Mutex::default(),
             changed: watch::channel(0).0,
         }
@@ -101,6 +115,24 @@ impl Journal {
             task,
             queue,
         });
+        if let Some(store) = &self.store {
+            let metrics = event
+                .task
+                .as_ref()
+                .filter(|t| t.state.terminal() || t.background)
+                .map(|_| Box::new(state.metrics.clone()));
+            let process = event
+                .task
+                .as_ref()
+                .and_then(|view| state.active.get_mut(view.id()))
+                .and_then(|task| task.launching.take());
+            store.append(Transition {
+                lease: self.lease.clone(),
+                event: event.clone(),
+                metrics,
+                process,
+            });
+        }
         state.events.push_back(event);
         if state.events.len() > MAX_EVENTS {
             state.events.pop_front();
@@ -124,6 +156,9 @@ impl Journal {
         };
         let mut view = task.snapshot();
         view.state = outcome;
+        if view.recovery.as_deref() == Some("adoptable") {
+            view.recovery = Some("finished".into());
+        }
         view.seq = state.seq + 1;
         view.updated_at = now_ms();
         view.duration_ms = Some(view.elapsed_ms);
@@ -147,6 +182,9 @@ impl Journal {
                 .metrics
                 .capacity_wait_ms
                 .record(view.timing.capacity_wait_ms);
+        }
+        if let Some(cell) = task.completion {
+            let _ = cell.set(view.clone());
         }
         state.metrics.finish(&view, task.clock.admitted.is_some());
         state.finished.push_back(view.clone());
@@ -245,6 +283,11 @@ impl TaskManager {
                 input_digest: None,
             },
             state: TaskState::Queued,
+            durability: if journal.store.is_some() {
+                Durability::Recoverable
+            } else {
+                Durability::Ephemeral
+            },
             phase: "preparing".into(),
             wait: Some(WaitReason::Hook),
             background: false,
@@ -279,6 +322,10 @@ impl TaskManager {
                 visible,
                 cancel,
                 stop: None,
+                launching: None,
+                reserved: None,
+                completion: None,
+                adoption: None,
                 failed: false,
                 cancelled: false,
             },
@@ -356,6 +403,18 @@ impl TaskManager {
             .unwrap()
             .metrics
             .capacity_refusal_count += 1;
+    }
+
+    pub fn has_detached(&self) -> bool {
+        self.journal.get().is_some_and(|journal| {
+            journal
+                .state
+                .lock()
+                .unwrap()
+                .active
+                .values()
+                .any(|task| task.adoption.is_some())
+        })
     }
 
     pub fn metrics(&self) -> Metrics {
@@ -448,23 +507,27 @@ impl TaskManager {
         let mut changes = self.subscribe();
         let until = tokio::time::Instant::now() + timeout;
         let mut timed_out = false;
-        let mut results: HashMap<String, TaskView> = HashMap::new();
+        // A burst can evict a completed task before a woken waiter polls.
+        // Pin only the terminal views a live waiter requested.
+        let results = {
+            let mut state = self.journal().state.lock().unwrap();
+            ids.iter()
+                .map(|id| {
+                    if let Some(task) = state.active.get_mut(id) {
+                        return Some(task.completion.get_or_insert_with(Default::default).clone());
+                    }
+                    Some(Arc::new(OnceLock::from(state.find(id)?)))
+                })
+                .collect::<Option<Vec<_>>>()?
+        };
         loop {
             changes.borrow_and_update();
             let (seq, tasks) = {
                 let state = self.journal().state.lock().unwrap();
                 let tasks = ids
                     .iter()
-                    .map(|id| {
-                        if let Some(done) = results.get(id) {
-                            return Some(done.clone());
-                        }
-                        let task = state.find(id)?;
-                        if task.state.terminal() {
-                            results.insert(id.clone(), task.clone());
-                        }
-                        Some(task)
-                    })
+                    .zip(&results)
+                    .map(|(id, result)| result.get().cloned().or_else(|| state.find(id)))
                     .collect::<Option<Vec<_>>>()?;
                 (state.seq, tasks)
             };
@@ -529,6 +592,9 @@ impl TaskManager {
             state.metrics.steer_boundary_ms.record(ms(start.elapsed()));
             messages.responding.push(start);
         }
+        if let Some(store) = &self.journal().store {
+            store.metrics(&self.journal().session, state.metrics.clone());
+        }
     }
 
     pub(crate) fn responded(&self) {
@@ -542,6 +608,9 @@ impl TaskManager {
                 .metrics
                 .message_response_ms
                 .record(ms(start.elapsed()));
+        }
+        if let Some(store) = &self.journal().store {
+            store.metrics(&self.journal().session, state.metrics.clone());
         }
     }
 }
@@ -562,6 +631,31 @@ impl Ticket {
 
     pub async fn cancelled(&self) {
         let _ = self.signal.clone().wait_for(|stop| *stop).await;
+    }
+
+    pub(crate) async fn persist_process(
+        &self,
+        record: super::supervisor::ProcessRecord,
+    ) -> anyhow::Result<()> {
+        let Some(store) = &self.journal.store else {
+            anyhow::bail!("missing process journal")
+        };
+        {
+            let mut state = self.journal.state.lock().unwrap();
+            let Some(task) = state.active.get_mut(&self.id) else {
+                anyhow::bail!("tool already ended")
+            };
+            task.view.result_ref = Some(format!("process:{}", self.id));
+            task.view.durability = Durability::Adoptable;
+            task.launching = Some(Box::new(record));
+            self.journal.update(&mut state, &self.id, "task.updated");
+        }
+        store.flush().await?;
+        anyhow::ensure!(
+            !*self.signal.borrow(),
+            "cancelled before starting the command"
+        );
+        Ok(())
     }
 
     pub fn exit_code(&self, code: Option<i32>) {
@@ -680,6 +774,7 @@ impl Ticket {
             && t.view.state != TaskState::Cancelling
         {
             t.view.state = TaskState::Cancelling;
+            t.cancel.send_replace(true);
             self.journal.update(&mut state, &self.id, "task.updated");
         }
     }
@@ -774,6 +869,21 @@ mod tests {
             TaskState::Completed
         );
         assert_eq!(manager.metrics().tool_exec_ms.count, 1);
+    }
+
+    #[tokio::test]
+    async fn a_waiter_keeps_a_terminal_event_that_left_the_window_before_its_next_poll() {
+        let manager = TaskManager::new();
+        let target = run(&manager, 1);
+        let ids = [target.id.clone()];
+        let mut waiting = Box::pin(manager.wait(&ids, WaitMode::All, Duration::from_secs(5)));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        target.finish(TaskState::Completed, Some(7));
+        for id in 2..MAX_FINISHED as u64 + 4 {
+            run(&manager, id).finish(TaskState::Completed, None);
+        }
+        assert!(manager.cancel(target.id()).is_none());
+        assert_eq!(waiting.await.unwrap().tasks[0].exit_code, Some(7));
     }
 
     #[tokio::test]

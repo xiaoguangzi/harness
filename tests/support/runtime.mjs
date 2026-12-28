@@ -98,3 +98,34 @@ export async function backend(t, home, cwd, { executable = resolve("target/debug
 
 export const texts = message => message.content.filter(block => block.type === "text").map(block => block.text)
 export const result = message => JSON.stringify(message.content.find(block => block.type === "tool_result"))
+
+export async function replay(events, path, until, headers = {}) {
+  const abort = new AbortController()
+  const stream = await events(path, AbortSignal.any([abort.signal, AbortSignal.timeout(6000)]), headers)
+  assert.equal(stream.status, 200)
+  const log = []
+  let partial = ""
+  try {
+    for await (const chunk of stream.body.pipeThrough(new TextDecoderStream())) {
+      const frames = (partial + chunk).split(/\r?\n\r?\n/)
+      partial = frames.pop()
+      for (const frame of frames) {
+        const data = frame.match(/^data: *(.*)$/m)
+        if (!data) continue
+        const event = JSON.parse(data[1])
+        assert.equal(event.v, 1)
+        assert.equal(event.seq, Number(frame.match(/^id: *(\d+)$/m)[1]))
+        assert.equal(typeof event.at, "number")
+        assert.ok(event.session_id)
+        if (event.task) {
+          assert.match(event.task.id, /^t_[a-f0-9]{32}$/)
+          assert.equal(event.task.seq, event.seq)
+          assert.equal(event.task.session_id, event.session_id)
+        }
+        log.push(event)
+        if (until(event, log)) return log
+      }
+    }
+  } finally { abort.abort() }
+  assert.fail("runtime stream ended before the requested cursor")
+}

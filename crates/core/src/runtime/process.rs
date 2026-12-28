@@ -2,6 +2,7 @@
 //! exit or yield a handle with an output snapshot. No respawn, new timeout,
 //! or gap in process-group, sandbox or workspace ownership at handoff.
 
+use std::os::fd::AsRawFd;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ pub(crate) type WaitResult = Result<std::io::Result<ExitStatus>, tokio::time::er
 pub(crate) struct Process {
     // Field drop order matters on abort, including before the first poll.
     group: KillGroup,
+    control: Option<tokio::process::ChildStdin>,
     child: Option<Child>,
     _sandbox: Option<sandbox::Guard>,
     execution: Option<Guard>,
@@ -47,11 +49,36 @@ impl Process {
         let started = Instant::now();
         Self {
             group: KillGroup(child.id()),
+            control: None,
             child: Some(child),
             _sandbox: sandbox,
             execution: Some(execution),
             started,
             deadline: timeout.map(|ms| Deadline::from_std(started) + Duration::from_millis(ms)),
+        }
+    }
+
+    pub(crate) fn supervised(
+        child: Child,
+        control: tokio::process::ChildStdin,
+        sandbox: Option<sandbox::Guard>,
+        execution: Guard,
+        timeout: Option<u64>,
+    ) -> Self {
+        let mut process = Self::new(child, sandbox, execution, timeout);
+        process.control = Some(control);
+        process
+    }
+
+    fn signal_stop(&self, pid: u32) {
+        if let Some(control) = &self.control {
+            // SAFETY: the private pipe is owned and open. It carries only a
+            // single cancellation byte after the gate has been consumed.
+            unsafe {
+                libc::write(control.as_raw_fd(), b"S".as_ptr().cast(), 1);
+            }
+        } else {
+            drop(KillGroup(Some(pid)));
         }
     }
 
@@ -67,7 +94,7 @@ impl Process {
     /// actually exited. Dropping this future still transfers it to a reaper.
     pub(crate) async fn terminate(&mut self) {
         if let Some(pid) = self.group.0 {
-            drop(KillGroup(Some(pid)));
+            self.signal_stop(pid);
             let _ = self.child().wait().await;
             self.group.0 = None;
         }
@@ -196,7 +223,7 @@ impl Drop for Process {
         // A hard stop drops the foreground future synchronously. Signal
         // now and let a reaper own the lease while the kernel exits it.
         if let Some(pid) = self.group.0.take() {
-            drop(KillGroup(Some(pid)));
+            self.signal_stop(pid);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let mut child = self.child.take().unwrap();
                 let guards = (self.execution.take(), self._sandbox.take());

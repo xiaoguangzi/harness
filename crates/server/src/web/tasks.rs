@@ -228,7 +228,7 @@ pub struct Task {
     pub history: Arc<crate::session::checkpoint::FileHistory>,
     /// The agent's subagents and inbox, reachable while a turn holds the agent.
     pub subagents: Arc<Subagents>,
-    shells: Arc<Shells>,
+    pub(super) shells: Arc<Shells>,
     pub(super) runtime: Arc<Runtime>,
     inbox: Arc<Inbox>,
     /// Serialize queue display events with transcript delivery.
@@ -478,6 +478,13 @@ fn history_events(
                     );
                     events.push(tool_call_event(Some(id), name, &block["input"]));
                     if let Some(result) = results.get_mut(id).and_then(VecDeque::pop_front) {
+                        // A model-protocol placeholder leaves the observed call
+                        // unfinished. It is not a failed execution result.
+                        if result["is_error"] == true
+                            && result["content"] == crate::agent::MISSING_RESULT
+                        {
+                            continue;
+                        }
                         let text = crate::tools::result_text(&result["content"]);
                         while let Some(index) =
                             pending.iter().position(|item| text.contains(&item.id))
@@ -1854,6 +1861,14 @@ impl Task {
             // On later restarts the interruption flag will be gone. Keep
             // the boundary so old pending calls cannot claim new results.
             self.push(json!({"type":"resumed"}));
+            let recoveries: Vec<_> = self.runtime.manager().snapshot().tasks.into_iter()
+                .filter(|task| task.recovery.is_some() && task.recovery.as_deref() != Some("acknowledged"))
+                .rev().take(16).map(|task| json!({
+                    "id":task.id(), "tool":task.descriptor.tool, "handle":task.handle, "state":task.state, "recovery":task.recovery
+                })).collect();
+            if !recoveries.is_empty() {
+                self.inbox.push(format!("<runtime-recovery>Check these results before acting. A local adoptable process is still active. The user can attach it from the runtime menu. Remote work may still be running. Avoid repeating side effects. {}</runtime-recovery>", json!(recoveries)), false);
+            }
         }
         meta.interrupted = false;
         self.mark_in_progress(true);

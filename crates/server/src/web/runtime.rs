@@ -12,7 +12,9 @@ pub(super) async fn snapshot(
     State(state): State<Shared>,
     Path(id): Path<u64>,
 ) -> ApiResult<Json<Value>> {
-    let snapshot = manager(&state, id)?.snapshot();
+    let manager = manager(&state, id)?;
+    let snapshot = manager.snapshot();
+    manager.flush().await.map_err(bad_request)?;
     let mut result = json!(&snapshot);
     result["processes"] = json!(
         snapshot
@@ -37,14 +39,52 @@ fn missing() -> (StatusCode, Json<Value>) {
     api_error(StatusCode::NOT_FOUND, "unknown runtime task")
 }
 
+pub(super) async fn output(
+    State(state): State<Shared>,
+    Path((id, task)): Path<(u64, String)>,
+) -> ApiResult<Json<Value>> {
+    let output = manager(&state, id)?
+        .process_output(&task)
+        .map_err(|_| missing())?;
+    Ok(Json(
+        json!({"v": VERSION, "task_id": task, "output": output}),
+    ))
+}
+
 pub(super) async fn cancel(
     State(state): State<Shared>,
     Path((id, task)): Path<(u64, String)>,
 ) -> ApiResult<Json<TaskView>> {
     // The client may request cancellation, never override the tool policy.
-    Ok(Json(
-        manager(&state, id)?.cancel(&task).ok_or_else(missing)?,
-    ))
+    let manager = manager(&state, id)?;
+    let view = manager.cancel(&task).ok_or_else(missing)?;
+    manager.flush().await.map_err(bad_request)?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Recover {
+    task_id: String,
+    action: String,
+}
+
+pub(super) async fn recover(
+    State(state): State<Shared>,
+    Path(id): Path<u64>,
+    Json(request): Json<Recover>,
+) -> ApiResult<Json<TaskView>> {
+    let manager = manager(&state, id)?;
+    let view = match request.action.as_str() {
+        "adopt" => find_task(&state, id)?
+            .runtime
+            .adopt(&request.task_id)
+            .map_err(bad_request)?,
+        "acknowledge" => manager.acknowledge(&request.task_id).map_err(bad_request)?,
+        _ => return Err(bad_request("unknown runtime recovery action")),
+    };
+    manager.flush().await.map_err(bad_request)?;
+    Ok(Json(view))
 }
 
 #[derive(Deserialize)]
@@ -68,12 +108,13 @@ pub(super) async fn wait(
         return Err(bad_request("expected 1 to 64 different task_ids"));
     }
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(30_000).min(600_000));
-    Ok(Json(
-        manager(&state, id)?
-            .wait(ids, request.mode, timeout)
-            .await
-            .ok_or_else(missing)?,
-    ))
+    let manager = manager(&state, id)?;
+    let result = manager
+        .wait(ids, request.mode, timeout)
+        .await
+        .ok_or_else(missing)?;
+    manager.flush().await.map_err(bad_request)?;
+    Ok(Json(result))
 }
 
 pub(super) async fn events(

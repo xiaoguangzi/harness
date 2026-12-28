@@ -24,8 +24,8 @@ use tokio::sync::{Notify, OwnedSemaphorePermit};
 use super::bash::spawn;
 use super::{Tool, ToolOutput, parse_input};
 use crate::agent::Inbox;
-use crate::runtime::Runtime;
 use crate::runtime::process::{PIPE_GRACE, Process, WaitResult};
+use crate::runtime::{Runtime, supervisor::Exit};
 
 /// Output kept per command; older output is dropped first.
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
@@ -65,6 +65,27 @@ impl TaskExecutor for Shell {
     }
     fn running(&self) -> bool {
         self.running()
+    }
+}
+
+pub(crate) struct Adopted {
+    shell: Arc<Shell>,
+    inbox: Arc<Inbox>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl Adopted {
+    pub(crate) fn id(&self) -> &str {
+        &self.shell.id
+    }
+    pub(crate) fn shell(&self) -> Arc<Shell> {
+        self.shell.clone()
+    }
+    pub(crate) fn push(&self, bytes: &[u8]) {
+        self.shell.state.lock().unwrap().push(bytes);
+    }
+    pub(crate) fn finish(self, exit: Exit) {
+        self.shell.complete(exit, &self.inbox, self.permit);
     }
 }
 
@@ -158,38 +179,34 @@ impl Shells {
     }
 
     /// Starts `command` in the background; returns its id.
-    pub fn start(
+    pub async fn start(
         &self,
         command: &str,
         kind: Kind,
         execution: super::scheduling::Guard,
     ) -> Result<String, String> {
         let permit = self.executors.try_process()?;
-        let (child, sandboxed) = spawn(command)?;
-        Ok(self.adopt(
-            command,
-            kind,
-            Process::new(child, sandboxed, execution, None),
-            permit,
-        ))
+        let process = spawn(command, execution, None, kind == Kind::Service).await?;
+        Ok(self.adopt(command, kind, process, permit))
     }
 
     pub(crate) async fn reserve(&self) -> OwnedSemaphorePermit {
         self.executors.reserve_process().await
     }
 
-    pub(crate) fn adopt(
+    fn handle(
         &self,
+        id: String,
         command: &str,
         kind: Kind,
-        mut process: Process,
-        permit: OwnedSemaphorePermit,
-    ) -> String {
-        let shell = Arc::new(Shell {
-            id: self.executors.processes.next_id("shell"),
-            ticket: crate::runtime::ticket(),
+        started: Instant,
+        ticket: Option<Ticket>,
+    ) -> Arc<Shell> {
+        Arc::new(Shell {
+            id,
+            ticket,
             command: command.to_string(),
-            started: process.started,
+            started,
             state: Mutex::new(ShellState {
                 output: Vec::new(),
                 dropped: 0,
@@ -202,7 +219,45 @@ impl Shells {
             kind,
             changed: Notify::new(),
             runtime: self.runtime.get().cloned().unwrap_or_default(),
-        });
+        })
+    }
+
+    pub(crate) fn resume(
+        &self,
+        ticket: Ticket,
+        handle: Option<String>,
+        service: bool,
+        elapsed: u64,
+        permit: OwnedSemaphorePermit,
+    ) -> Adopted {
+        let id = handle.unwrap_or_else(|| self.executors.processes.next_id("shell"));
+        let kind = if service { Kind::Service } else { Kind::Task };
+        let now = Instant::now();
+        let started = now
+            .checked_sub(std::time::Duration::from_millis(elapsed))
+            .unwrap_or(now);
+        let shell = self.handle(id, "recovered local command", kind, started, Some(ticket));
+        Adopted {
+            shell,
+            inbox: self.inbox.clone(),
+            permit,
+        }
+    }
+
+    pub(crate) fn adopt(
+        &self,
+        command: &str,
+        kind: Kind,
+        mut process: Process,
+        permit: OwnedSemaphorePermit,
+    ) -> String {
+        let shell = self.handle(
+            self.executors.processes.next_id("shell"),
+            command,
+            kind,
+            process.started,
+            crate::runtime::ticket(),
+        );
         // Only a stable id crosses a conversation boundary, never command text.
         process.background(shell.id.clone());
         self.executors.processes.register(shell.clone());
@@ -265,6 +320,12 @@ impl Shells {
         let killed = shell.kill(Some(wake));
         shell.finished().await;
         Ok(killed)
+    }
+
+    pub async fn drain(&self) {
+        for shell in self.executors.processes.running() {
+            shell.finished().await;
+        }
     }
 
     pub fn stop_all(&self) -> usize {
@@ -432,7 +493,15 @@ impl Shell {
             let _ = tokio::time::timeout(PIPE_GRACE, reading).await;
         }
         drop(process);
+        let exit = match waited {
+            None => Exit::Cancelled,
+            Some(Err(_)) => Exit::TimedOut,
+            Some(Ok(result)) => Exit::Exited(result.ok().and_then(|s| s.code())),
+        };
+        self.complete(exit, inbox, permit);
+    }
 
+    fn complete(&self, exit: Exit, inbox: &Inbox, permit: OwnedSemaphorePermit) {
         let mut state = self.state.lock().unwrap();
         let user_stop = match state.status {
             Status::Stopping(wake) => {
@@ -440,10 +509,13 @@ impl Shell {
                 wake
             }
             _ => {
-                let (status, how) = match waited.expect("only a requested stop skips wait") {
-                    Err(_) => (Status::TimedOut, "timed out".to_string()),
-                    Ok(status) => {
-                        let code = status.ok().and_then(|s| s.code());
+                let (status, how) = match exit {
+                    Exit::TimedOut => (Status::TimedOut, "timed out".to_string()),
+                    Exit::Cancelled => (Status::Killed, "was cancelled".into()),
+                    Exit::Interrupted => {
+                        (Status::Exited(None), "lost its execution context".into())
+                    }
+                    Exit::Exited(code) => {
                         let how = match code {
                             Some(code) => format!("exited with code {code}"),
                             None => "was ended by a signal".to_string(),
@@ -462,12 +534,12 @@ impl Shell {
         };
         drop(permit);
         if let Some(ticket) = &self.ticket {
-            match state.status {
-                Status::Exited(Some(0)) => ticket.finish(TaskState::Completed, Some(0)),
-                Status::Exited(code) => ticket.finish(TaskState::Failed, code),
-                Status::Killed => ticket.finish(TaskState::Cancelled, None),
-                _ => ticket.finish(TaskState::Failed, None),
-            }
+            let (outcome, code) = if state.status == Status::Killed {
+                (TaskState::Cancelled, None)
+            } else {
+                exit.outcome()
+            };
+            ticket.finish(outcome, code);
         }
         drop(state);
         if let Some(wake) = user_stop {
@@ -494,7 +566,7 @@ impl Shell {
     /// Kills the command if it still runs; returns whether it did. The
     /// watcher task kills the process group and drains the pipes; it is
     /// woken here rather than aborted so no output or cleanup is lost.
-    fn kill(&self, report: Option<bool>) -> bool {
+    pub(crate) fn kill(&self, report: Option<bool>) -> bool {
         {
             let mut state = self.state.lock().unwrap();
             if state.status != Status::Running {

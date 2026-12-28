@@ -74,6 +74,7 @@
         "exit_code": { "type": "integer" },
         "result_ref": { "type": "string" },
         "error": { "type": "string" },
+        "durability": { "enum": ["ephemeral", "recoverable", "adoptable"] },
         "recovery": { "type": "string" },
         "timing": {
           "type": "object",
