@@ -45,7 +45,7 @@ export type RuntimeMetrics = {
   tool_queue_ms: RuntimeSample; tool_exec_ms: RuntimeSample; hook_ms: RuntimeSample
   permission_ms: RuntimeSample; resource_wait_ms: RuntimeSample; capacity_wait_ms: RuntimeSample
   dependency_wait_ms: RuntimeSample; message_response_ms: RuntimeSample; steer_boundary_ms: RuntimeSample
-  handoff_ms: RuntimeSample; worktree_setup_ms: RuntimeSample; resource_contention_count: number
+  handoff_ms: RuntimeSample; worktree_setup_ms: RuntimeSample; worktree_setup_failures: number; resource_contention_count: number
   conflict_refusal_count: number; capacity_refusal_count: number; background_slots_in_use: number
   subagent_slots_in_use: number; worktree_merge_conflicts: number; recovery_count: number
   recovered_interrupted: number; recovered_adopted: number; completed_by_kind: Record<string, number>

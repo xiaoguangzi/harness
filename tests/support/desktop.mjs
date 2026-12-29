@@ -1,19 +1,20 @@
-import { mkdtemp, realpath, rm } from "node:fs/promises"
+import { realpath } from "node:fs/promises"
 import { createServer } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { _electron } from "playwright"
+import { makeTempDir, removeTempDir, TEST_TEMP_ROOT } from "./temp.mjs"
 
 const executablePath = createRequire(import.meta.url)("../../apps/desktop/node_modules/electron")
 
 // Reuse the profile across restarts within a test. Canonical paths matter on macOS.
 export async function desktop(t, name, tempRoot = tmpdir()) {
-  const home = await realpath(await mkdtemp(join(tempRoot, "harness-" + name + "-")))
+  const root = tempRoot === tmpdir() ? TEST_TEMP_ROOT : tempRoot
+  const home = await realpath(await makeTempDir(t, name + "-", { root }))
   let app
   t.after(async () => {
-    try { await app?.close() }
-    finally { await rm(home, { recursive: true, force: true }) }
+    try { await app?.close() } finally { await removeTempDir(home).catch(() => {}) }
   })
   async function start(workspace, lang = "en_US.UTF-8", runtime = executablePath) {
     const env = { HOME: home, PATH: process.env.PATH, SHELL: "/bin/bash", LANG: lang }

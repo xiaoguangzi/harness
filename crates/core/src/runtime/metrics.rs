@@ -48,6 +48,7 @@ pub struct Metrics {
     pub background_slots_in_use: usize,
     pub subagent_slots_in_use: usize,
     pub worktree_setup_ms: Sample,
+    pub worktree_setup_failures: u64,
     pub worktree_merge_conflicts: u64,
     pub recovery_count: u64,
     pub recovered_interrupted: u64,

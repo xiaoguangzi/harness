@@ -613,6 +613,49 @@ impl TaskManager {
             store.metrics(&self.journal().session, state.metrics.clone());
         }
     }
+
+    /// Records one worktree creation attempt: setup time for every attempt
+    /// and a failure counter when creation or setup failed.
+    pub fn worktree_setup(&self, elapsed: Duration, failed: bool) {
+        let journal = self.journal();
+        let mut state = journal.state.lock().unwrap();
+        state
+            .metrics
+            .worktree_setup_ms
+            .record(elapsed.as_millis() as u64);
+        if failed {
+            state.metrics.worktree_setup_failures += 1;
+        }
+        if let Some(store) = &journal.store {
+            store.metrics(&journal.session, state.metrics.clone());
+        }
+    }
+
+    /// Records a merge conflict found while settling a worktree.
+    pub fn worktree_merge_conflict(&self) {
+        let journal = self.journal();
+        let mut state = journal.state.lock().unwrap();
+        state.metrics.worktree_merge_conflicts += 1;
+        if let Some(store) = &journal.store {
+            store.metrics(&journal.session, state.metrics.clone());
+        }
+    }
+
+    /// Persists or updates a worktree lease record.
+    pub fn save_worktree(&self, lease: &serde_json::Value) -> anyhow::Result<()> {
+        if let Some(store) = &self.journal().store {
+            store.save_worktree(lease)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets a worktree lease record after its checkout was removed.
+    pub fn remove_worktree(&self, id: &str) -> anyhow::Result<()> {
+        if let Some(store) = &self.journal().store {
+            store.remove_worktree(id)?;
+        }
+        Ok(())
+    }
 }
 
 /// Clones keep the executor's stable ID across the foreground/background

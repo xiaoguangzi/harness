@@ -265,9 +265,11 @@ export function append(state: Transcript, event: TaskEvent): Transcript {
     case "error": return finish(add({ type: "error", text: event.message ?? "" }))
     case "cancelled": return finish(add({ type: "note", text: "已停止" }))
     case "compact": {
-      const parts = [`上下文已压缩，${event.before.toLocaleString()} → ${event.after.toLocaleString()} tokens`]
+      const num = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : 0
+      const before = num(event.before), after = num(event.after)
+      const parts = [`上下文已压缩，${before.toLocaleString()} → ${after.toLocaleString()} tokens`]
       if (event.usage) {
-        const { input_tokens: input, cache_read_tokens: cached, output_tokens: output } = event.usage
+        const input = num(event.usage.input_tokens), cached = num(event.usage.cache_read_tokens), output = num(event.usage.output_tokens)
         parts.push(`摘要输入 ${input.toLocaleString()}，缓存命中 ${cached.toLocaleString()}` +
           (input > 0 ? `（${(100 * cached / input).toFixed(1)}%）` : "") + `，输出 ${output.toLocaleString()}`)
       }

@@ -90,7 +90,13 @@ function AgentDetail({ agent, index, task, cwd, onBack }: {
         <p>{current.agent_type} · {subagentStatusLabel(current.status)} · 用时 {clockText(current.seconds)} · {current.tool_calls} 次工具调用</p>
         {prompt && <p>{prompt}</p>}
       </div>}
-      {current.worktree && <p className="note">工作树 · {current.worktree.branch}{current.worktree.exists ? "" : "（已移除）"}</p>}
+      {current.worktree && <p className="note">
+        工作树 · {current.worktree.branch}{current.worktree.automatic ? "（自动）" : ""}{current.worktree.exists ? "" : "（已移除）"}
+        {current.worktree.report?.has_conflicts
+          ? ` · 潜在冲突：${(current.worktree.report.conflicts || []).join(", ")}`
+          : current.worktree.report?.main_advanced ? " · 主分支已前进，未自动合并" : ""}
+      </p>}
+      {current.worktree?.report?.message && <p className="hint">{current.worktree.report.message}</p>}
       {detail.error && <p className="error">{detail.error.message}</p>}
       {detail.isLoading && <p className="hint">读取中…</p>}
       {data && <Transcript index={index} entries={data.transcript} running={running} cwd={cwd} worktree={current.worktree?.dir}/>}

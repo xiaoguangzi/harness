@@ -12,6 +12,7 @@ import { progressLabel } from "./capabilities/TaskActivity"
 import { deliveries } from "./deliveries"
 import { useQuery } from "@tanstack/react-query"
 import Answer from "./Answer"
+import { CopyButton, MessageTime } from "./MessageActions"
 
 function OriginalCard({ ws, path }: { ws: Workspace; path: string }) {
   const stat = useQuery({ queryKey: ["delivery", ws.id, path], queryFn: () => ws.stat(path), retry: false, staleTime: 30000 })
@@ -196,6 +197,10 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
       case "tools": return <ToolActivity key={key} steps={row.steps} running={running} cwd={cwd} failuresOnly={failuresOnly} thought={thought} waitingFor={last?.type === "permission" ? last.tool : undefined}/>
       case "user": return <div className="user" key={key}>
         <Media items={row.images}/><p>{row.text}</p>
+        <div className="message-actions user-actions">
+          <MessageTime at={row.at}/>
+          <CopyButton text={row.text} label="复制消息"/>
+        </div>
       </div>
       case "permission": return <div key={key} className="decision">
         <strong><ShieldQuestion size={17}/>{approvalTitle(row.tool, row.input)}</strong>
@@ -203,7 +208,7 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
         <div className="decision-actions">
           {row.tool === "browser" && <button onClick={() => usePanel.setState({ tab: "browser" })}>查看浏览器</button>}
           <button className="primary" onClick={() => act(() => api.approve(id, row.id, "allow"))}>允许一次</button>
-          {row.suggestion && ["write", "edit"].includes(row.tool.toLowerCase()) &&
+          {row.suggestion && typeof row.tool === "string" && ["write", "edit"].includes(row.tool.toLowerCase()) &&
             <button title={row.suggestion} onClick={() => act(() => api.approve(id, row.id, "always"))}>
               {row.suggestion === "Write" ? "本次会话始终允许写入文件" : row.suggestion === "Edit" ? "本次会话始终允许编辑文件" : "本次会话允许 " + row.suggestion}
             </button>}
@@ -215,7 +220,7 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
         const answer = String(new FormData(e.currentTarget).get("reply"))
         void act(() => api.answer(id, row.id, answer))
       }}><strong>{row.request.question}</strong>
-        <div className="decision-actions">{row.request.options.map((o, index) => <button key={o.label} type="button" title={o.description} onClick={() => act(() => api.answer(id, row.id, index))}>{o.label}</button>)}</div>
+        <div className="decision-actions">{(row.request.options ?? []).map((o, index) => <button key={o.label} type="button" title={o.description} onClick={() => act(() => api.answer(id, row.id, index))}>{o.label}</button>)}</div>
         <div className="decision-actions"><input name="reply" placeholder="输入回答" required/><button className="primary">提交</button>
           <button type="button" onClick={() => act(() => api.answer(id, row.id, ""))}>跳过</button></div>
       </form>

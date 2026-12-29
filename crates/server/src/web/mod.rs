@@ -259,9 +259,11 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
     if let Some(recovery) = store.as_ref().and_then(|store| store.runtime()) {
         recovery.startup().await?;
     }
+    let _ = tokio::task::spawn_blocking(crate::subagent::worktree::sweep_abandoned).await;
     let home = Some(crate::util::harness_home().context("missing home directory")?);
     let workspace = {
         let ws = workspace::Workspace::open(home.as_deref().context("missing home directory")?)?;
+        setup.tools.set_documents(ws.documents.clone());
         setup.tools.register(artifacts::Publish(ws.archive.clone()));
         setup.tools.register(browser::Browser(ws.browser.clone()));
         Some(ws)
@@ -1431,6 +1433,7 @@ fn skill_unavailable(state: &AppState, skill: &Skill, mode: ToolMode) -> Option<
 async fn user_message(
     state: &Shared,
     line: &str,
+    submitted: u64,
     scope: &Arc<sessions::Scope>,
     files: &FileTracker,
     images: &[PastedImage],
@@ -1529,6 +1532,7 @@ async fn user_message(
                     expanded.warnings.clone(),
                     attached(&expanded),
                     None,
+                    Some(submitted),
                 );
                 return Ok((
                     Work::Skill(
@@ -1549,6 +1553,7 @@ async fn user_message(
         expanded.warnings.clone(),
         attached(&expanded),
         None,
+        Some(submitted),
     );
     let content = expanded.into_content(&prompt);
     let work = match turn_tools {
@@ -1582,6 +1587,7 @@ async fn start_scheduled_task(
             images: Vec::new(),
             title: Some(title),
             worktree: false,
+            isolation: None,
             tool_mode: None,
             browser_mode: None,
             orchestrator: false,
@@ -2246,14 +2252,62 @@ async fn restore_session(
         .transpose()
         .map_err(bad_request)?
         .unwrap_or_default();
+    let effort = meta
+        .effort
+        .as_deref()
+        .map(Effort::parse)
+        .transpose()
+        .map_err(bad_request)?;
     let forks = Forks::default();
     let resume_scope = sessions::Scope::new();
+    let mut notes = Vec::new();
+    let worktree = match meta.worktree.clone() {
+        Some(saved) => match Worktree::reopen(&saved) {
+            Ok(tree) if tree.dir.exists() => {
+                crate::subagent::worktree::protect(&tree.dir);
+                Some(tree)
+            }
+            Ok(tree) => {
+                notes.push(format!(
+                    "its worktree {} is missing; it was not recreated automatically",
+                    tree.dir.display()
+                ));
+                None
+            }
+            Err(e) => {
+                notes.push(format!("its worktree could not be reopened: {e:#}"));
+                None
+            }
+        },
+        None => None,
+    };
     let mut agent = {
         let live = state.live.read().unwrap();
         let client = live.client()?;
-        let client = client
-            .switch(&meta.model)
-            .unwrap_or_else(|_| client.clone());
+        let requested = meta.model.trim();
+        let mut client = if requested.is_empty() {
+            let fallback = client.clone();
+            notes.push(format!(
+                "its saved model is missing; continuing on {}",
+                fallback.spec()
+            ));
+            fallback
+        } else {
+            match client.switch(requested) {
+                Ok(client) => client,
+                Err(e) => {
+                    let fallback = client.clone();
+                    notes.push(format!(
+                        "its saved model `{requested}` is unavailable ({e:#}); continuing on {}",
+                        fallback.spec()
+                    ));
+                    fallback
+                }
+            }
+        };
+        if let Some(effort) = effort {
+            client.set_effort(Some(effort));
+        }
         let mut tools = task_tools_with_browser(
             state,
             &client,
@@ -2264,11 +2318,16 @@ async fn restore_session(
             Browsers::session(),
             &resume_scope,
         );
-        let system = if meta.orchestrator {
+        if let Some(saved) = &meta.tools {
+            tools.retain(|tool| saved.iter().any(|name| name == tool.name()));
+        }
+        if meta.orchestrator {
             coordinator_tools(&mut tools);
-            crate::prompt::orchestrator(&tools)
-        } else {
-            base_system_prompt(None, &tools, None, browser)
+        }
+        let system = match &meta.system {
+            Some(system) => system.clone(),
+            None if meta.orchestrator => crate::prompt::orchestrator(&tools),
+            None => base_system_prompt(None, &tools, worktree.as_ref(), browser),
         };
         Agent::new(client, tools, system)
     };
@@ -2280,7 +2339,6 @@ async fn restore_session(
             .map_err(|e| api_error(StatusCode::CONFLICT, format!("{e:#}")))?;
     }
     agent.restore(messages);
-    let mut notes = Vec::new();
     if let Some(dir) = crate::session::checkpoint::session_dir(&meta.id)
         && let Err(e) = agent.file_history().load(dir, agent.messages())
     {
@@ -2294,10 +2352,12 @@ async fn restore_session(
         forks,
         store,
         meta,
+        worktree,
         browser,
         state.workspace.as_ref().map(|ws| ws.archive.clone()),
         resume_scope,
     );
+    task.persist_worktree();
     if let Some(parent) = parent {
         task.set_parent(Arc::downgrade(&parent));
     }
@@ -2379,6 +2439,9 @@ mod restore_tests {
             cwd: cwd.into(),
             title: id.into(),
             model: "test/model".into(),
+            system: None,
+            tools: None,
+            effort: None,
             tool_mode: None,
             browser_mode: None,
             project_id: project.map(str::to_string),
@@ -2390,6 +2453,7 @@ mod restore_tests {
             updated: 0,
             messages: 1,
             elapsed: 0,
+            worktree: None,
         }
     }
 
@@ -2441,6 +2505,100 @@ mod restore_tests {
             .pending_inputs(&parent_id)
             .unwrap();
         assert_eq!(pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restore_reuses_persisted_setup_and_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::env::current_dir().unwrap().display().to_string();
+        let store = crate::storage::open(&dir.path().join("data.db"), cwd.clone()).unwrap();
+        let state = test_state(store.clone());
+        let message = crate::llm::Message::user(vec![json!({"type":"text","text":"hi"})]);
+
+        // An old session has no saved setup: rebuild from the current
+        // environment and keep that rebuilt prefix for later saves.
+        let old_id = session::new_id();
+        let old = meta(&old_id, &cwd, None, false);
+        store.save(&old, std::slice::from_ref(&message)).unwrap();
+        let _ = restore_session(&state, &old_id, Vec::new()).await.unwrap();
+        let (fallback_system, fallback_tools) = {
+            let tasks = state.tasks.lock().unwrap();
+            let task = tasks
+                .values()
+                .find(|t| t.session_id().as_deref() == Some(old_id.as_str()))
+                .unwrap();
+            let agent = task.agent.lock().await;
+            (
+                agent.system().to_string(),
+                agent.tools().names().map(str::to_owned).collect::<Vec<_>>(),
+            )
+        };
+        assert!(!fallback_system.is_empty());
+        assert!(!fallback_tools.is_empty());
+        let kept = fallback_tools[0].clone();
+
+        let id = session::new_id();
+        let mut saved = meta(&id, &cwd, None, false);
+        saved.system = Some("persisted system prefix".into());
+        saved.tools = Some(vec![kept.clone()]);
+        saved.effort = Some("high".into());
+        store.save(&saved, std::slice::from_ref(&message)).unwrap();
+        let restored = restore_session(&state, &id, Vec::new()).await.unwrap();
+        assert_eq!(restored["status"], "idle");
+        let tasks = state.tasks.lock().unwrap();
+        let task = tasks
+            .values()
+            .find(|t| t.session_id().as_deref() == Some(id.as_str()))
+            .unwrap();
+        let agent = task.agent.lock().await;
+        assert_eq!(agent.system(), "persisted system prefix");
+        assert_eq!(agent.tools().names().collect::<Vec<_>>(), vec![kept]);
+        assert_eq!(
+            agent.client().effort_override().map(|e| e.as_str()),
+            Some("high")
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_falls_back_when_saved_model_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::env::current_dir().unwrap().display().to_string();
+        let store = crate::storage::open(&dir.path().join("data.db"), cwd.clone()).unwrap();
+        let state = test_state(store.clone());
+        let id = session::new_id();
+        let mut saved = meta(&id, &cwd, None, false);
+        saved.model = "test/".into();
+        let message = crate::llm::Message::user(vec![json!({"type":"text","text":"hi"})]);
+        store.save(&saved, std::slice::from_ref(&message)).unwrap();
+        let restored = restore_session(&state, &id, Vec::new()).await;
+        assert!(restored.is_ok(), "{:?}", restored.err());
+        let tasks = state.tasks.lock().unwrap();
+        let task = tasks
+            .values()
+            .find(|t| t.session_id().as_deref() == Some(id.as_str()))
+            .unwrap();
+        let agent = task.agent.lock().await;
+        assert_eq!(agent.client().spec(), "test/model");
+        drop(agent);
+        drop(tasks);
+
+        // A session saved before model specs were recorded follows the
+        // configured default instead, with the same visible notice.
+        let missing_id = session::new_id();
+        let mut missing = meta(&missing_id, &cwd, None, false);
+        missing.model = String::new();
+        store
+            .save(&missing, std::slice::from_ref(&message))
+            .unwrap();
+        let restored = restore_session(&state, &missing_id, Vec::new()).await;
+        assert!(restored.is_ok(), "{:?}", restored.err());
+        let tasks = state.tasks.lock().unwrap();
+        let task = tasks
+            .values()
+            .find(|t| t.session_id().as_deref() == Some(missing_id.as_str()))
+            .unwrap();
+        let agent = task.agent.lock().await;
+        assert_eq!(agent.client().spec(), "test/model");
     }
 
     fn conversation() -> Vec<crate::llm::Message> {
@@ -2626,6 +2784,12 @@ async fn fork_task(
             cwd: String::new(),
             title: task.title(),
             model: agent.model().to_string(),
+            system: Some(agent.system().to_string()),
+            tools: Some(agent.tools().names().map(str::to_owned).collect()),
+            effort: agent
+                .client()
+                .effort_override()
+                .map(|e| e.as_str().to_string()),
             tool_mode: agent.tools().mode().map(|mode| mode.as_str().to_owned()),
             browser_mode: Some(task.browser_mode.lock().unwrap().as_str().to_owned()),
             project_id: task.project_id(),
@@ -2637,6 +2801,7 @@ async fn fork_task(
             updated: 0,
             messages: messages.len(),
             elapsed: 0,
+            worktree: None,
         };
         (meta, messages)
     };
@@ -2753,12 +2918,16 @@ async fn set_browser(
     })?;
     task.ensure_loaded(&mut agent);
     validate_preference(agent.tools(), req.mode)?;
-    let system = base_system_prompt(
-        task.def.as_ref(),
-        agent.tools(),
-        task.worktree.as_ref(),
-        req.mode,
-    );
+    let system = if task.orchestrator {
+        crate::prompt::orchestrator(agent.tools())
+    } else {
+        base_system_prompt(
+            task.def.as_ref(),
+            agent.tools(),
+            task.worktree.as_ref(),
+            req.mode,
+        )
+    };
     agent.set_system(system);
     task.set_browser_mode(req.mode);
     Ok(Json(task.summary()))
@@ -2816,6 +2985,10 @@ struct NewTask {
     /// Run the task in a git worktree of its own.
     #[serde(default)]
     worktree: bool,
+    /// Explicit checkout choice: `worktree` isolates, `current`/`none`
+    /// keeps the main checkout even under automatic isolation, absent
+    /// follows `worktree.auto_isolation`.
+    isolation: Option<String>,
     /// The project the new conversation belongs to, if any.
     project_id: Option<String>,
     /// A project coordinator: it dispatches work to other sessions instead of
@@ -2832,6 +3005,7 @@ async fn create_task(
     State(state): State<Shared>,
     Json(req): Json<NewTask>,
 ) -> ApiResult<Json<Value>> {
+    let submitted = crate::session::now();
     let mode = if req.orchestrator {
         ToolMode::Full
     } else {
@@ -2890,24 +3064,25 @@ async fn create_task(
     let scope = sessions::Scope::new();
     let files = FileTracker::default();
     let forks = Forks::default();
-    let worktree = if req.worktree {
-        let name = crate::session::new_id();
-        let cwd = std::env::current_dir()
-            .map_err(|e| bad_request(format!("finding the working directory: {e}")))?;
-        match tokio::task::spawn_blocking(move || {
-            crate::subagent::worktree::Worktree::create(&cwd, &name)
-        })
-        .await
-        {
-            Ok(Ok(tree)) => Some(tree),
-            Ok(Err(e)) => return Err(bad_request(format!("Could not make a git worktree: {e:#}"))),
-            Err(e) => return Err(bad_request(format!("Could not make a git worktree: {e}"))),
+    let explicit = match req
+        .isolation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("worktree") => Some(true),
+        Some("current" | "none") => Some(false),
+        Some(other) => {
+            return Err(bad_request(format!(
+                "unknown isolation `{other}`; use worktree or current"
+            )));
         }
-    } else {
-        None
+        None if req.worktree => Some(true),
+        None => None,
     };
     let browser = req.browser_mode.unwrap_or_default();
-    let agent = {
+    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+    let (mut client, tools) = {
         let live = state.live.read().unwrap();
         let client = live.client()?;
         // The chosen model, else what the `agent` tool would use.
@@ -2956,32 +3131,58 @@ async fn create_task(
             Browsers::session(),
             &scope,
         );
-        let system;
         if orchestrator {
             // The coordinator dispatches to project sessions instead of working
             // itself: it gets the session_* tools and nothing that changes the
             // workspace.
             coordinator_tools(&mut tools);
-            system = crate::prompt::orchestrator(&tools);
-        } else {
-            validate_preference(&tools, browser)?;
-            system = base_system_prompt(def.as_ref(), &tools, worktree.as_ref(), browser);
         }
-        if req.effort.as_deref().is_none_or(|s| s.trim().is_empty())
-            && let Some(effort) = def.as_ref().and_then(|d| d.effort)
-        {
-            client.set_effort(Some(effort));
-        }
-        let mut agent = Agent::new(client, tools, system);
-        if let Some(def) = &def {
-            agent.set_profile(def);
-        }
-        agent.set_git_status(true);
-        agent
+        (client, tools)
     };
+    let writer = !orchestrator && tools.writes_workspace();
+    let cwd = std::env::current_dir()
+        .map_err(|e| bad_request(format!("finding the working directory: {e}")))?;
+    let mut allocation = crate::subagent::worktree::WorktreeAllocator::lease(
+        explicit,
+        writer,
+        crate::tools::scheduling::Requester {
+            owner: format!("web task {id}"),
+            task: Some(id),
+            ..Default::default()
+        },
+        cwd,
+        None,
+    )
+    .await
+    .map_err(|e| bad_request(format!("Could not make a git worktree: {e:#}")))?;
+    let worktree = allocation.tree.take();
+    let notice = allocation.notice.take();
+    let intent = allocation.take_intent();
+    let mut system;
+    if orchestrator {
+        system = crate::prompt::orchestrator(&tools);
+    } else {
+        validate_preference(&tools, browser)?;
+        system = base_system_prompt(def.as_ref(), &tools, worktree.as_ref(), browser);
+    }
+    if let Some(notice) = &notice {
+        system.push_str("\n\n");
+        system.push_str(notice);
+    }
+    if req.effort.as_deref().is_none_or(|s| s.trim().is_empty())
+        && let Some(effort) = def.as_ref().and_then(|d| d.effort)
+    {
+        client.set_effort(Some(effort));
+    }
+    let mut agent = Agent::new(client, tools, system);
+    if let Some(def) = &def {
+        agent.set_profile(def);
+    }
+    agent.set_git_status(true);
     let (work, user) = user_message(
         &state,
         prompt,
+        submitted,
         &scope,
         &files,
         &req.images,
@@ -2990,7 +3191,6 @@ async fn create_task(
         mode,
     )
     .await?;
-    let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     let explicit_title = req
         .title
         .as_deref()
@@ -3009,6 +3209,7 @@ async fn create_task(
         agent,
         forks,
         worktree,
+        intent,
         state.store.clone(),
         browser,
         state.workspace.as_ref().map(|ws| ws.archive.clone()),
@@ -3022,6 +3223,16 @@ async fn create_task(
             .manager()
             .bind(&recovery, &session)
             .map_err(bad_request)?;
+    }
+    if allocation.attempted && !allocation.recorded {
+        task.runtime.manager().worktree_setup(
+            allocation.elapsed.unwrap_or_default(),
+            allocation.failed,
+        );
+    }
+    task.persist_worktree();
+    if let Some(notice) = notice {
+        task.push(json!({"type": "note", "text": notice}));
     }
     if project_id.is_some() {
         task.set_project_id(project_id);
@@ -3074,6 +3285,7 @@ async fn send_message(
     Path(id): Path<u64>,
     Json(req): Json<NewMessage>,
 ) -> ApiResult<Json<Value>> {
+    let submitted = crate::session::now();
     let task = find_task(&state, id)?;
     let prompt = req.prompt.trim();
     if prompt.is_empty() {
@@ -3089,7 +3301,14 @@ async fn send_message(
                 .map(String::from);
             (
                 Work::Compact(focus),
-                tasks::user_event(prompt, Vec::new(), Vec::new(), Vec::new(), None),
+                tasks::user_event(
+                    prompt,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some(submitted),
+                ),
             )
         }
         None => {
@@ -3097,6 +3316,7 @@ async fn send_message(
             user_message(
                 &state,
                 prompt,
+                submitted,
                 &task.session_scope,
                 &task.files,
                 &req.images,
@@ -3273,6 +3493,7 @@ async fn delete_task(
     // Open event streams may keep the task alive for a while; its subagents
     // stop now.
     task.subagents.reset();
+    let worktree_report = task.settle_worktree();
     let session = task.session_id();
     // Once the cancelled turn lets go of the agent — after its last autosave —
     // the conversation goes with the task.
@@ -3280,7 +3501,11 @@ async fn delete_task(
         task.agent.lock().await.end_session("other").await;
         drop_session(&state, session.as_deref());
     });
-    Ok(Json(json!({"deleted": id})))
+    let mut response = json!({"deleted": id});
+    if let Some(report) = worktree_report {
+        response["worktree"] = report;
+    }
+    Ok(Json(response))
 }
 
 /// Removes a saved session's file and its checkpoints.

@@ -8,6 +8,7 @@ import { createInterface } from "node:readline"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { serve } from "./support/desktop.mjs"
+import { makeTempDir } from "./support/temp.mjs"
 
 const reply = text => ({ type: "message", role: "assistant", content: [{ type: "output_text", text }] })
 const script = (id, code) => ({ type: "function_call", name: "code", call_id: id, arguments: JSON.stringify({ code }) })
@@ -16,7 +17,7 @@ const results = request => request.input.filter(item => item.type === "function_
 
 // Exercise the actual desktop registry and provider wire format with a local model fixture.
 async function harness(t, answer) {
-  const home = await mkdtemp(join(tmpdir(), "harness-code-"))
+  const home = await makeTempDir(t, "code-")
   const cwd = join(home, "repo")
   await mkdir(cwd)
   await mkdir(join(home, ".harness"))

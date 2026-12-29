@@ -176,8 +176,8 @@ export function kindOf(event: TrajectoryRaw): TrajectoryKind {
   return "other"
 }
 
-const isToolResult = (event: TrajectoryRaw) => ["tool_result", "tool.result"].includes(event.type.toLowerCase())
-const isToolCall = (event: TrajectoryRaw) => ["tool_call", "tool.call", "tool_use"].includes(event.type.toLowerCase())
+const isToolResult = (event: TrajectoryRaw) => typeof event.type === "string" && ["tool_result", "tool.result"].includes(event.type.toLowerCase())
+const isToolCall = (event: TrajectoryRaw) => typeof event.type === "string" && ["tool_call", "tool.call", "tool_use"].includes(event.type.toLowerCase())
 
 function toolName(event: TrajectoryRaw): string {
   const name = firstString(event, ["name", "tool", "tool_name", "toolName"])
@@ -493,6 +493,7 @@ export function readingRows(events: TrajectoryRaw[]): TrajectoryItem[] {
   let request: TrajectoryRaw | undefined
   const noise = new Set(["request_progress", "queue", "status", "context", "waiting_tasks", "turn_changes", "done"])
   for (const event of events) {
+    if (!event || typeof event !== "object" || typeof event.type !== "string") continue
     if (noise.has(event.type)) continue
     if (event.type === "user" || event.type === "wake") {
       turn++

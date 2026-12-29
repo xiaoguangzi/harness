@@ -47,6 +47,34 @@ test("Messages without a number never shift the fork position", () => {
   ]), [["回复一", 0], ["回复二", null]])
 })
 
+test("User actions show local submission time and copy just the original message", async t => {
+  const page = await chat(t, "user-actions")
+  const text = "检查以下内容\n  **保留格式** 和 `代码`"
+  await page.locator(".composer textarea").fill(text)
+  const start = Math.floor(Date.now() / 1000) * 1000
+  await page.getByLabel("发送", { exact: true }).click()
+  await page.locator(".answer").getByText("完成", { exact: true }).waitFor()
+  const row = page.locator(".log .user")
+  await row.locator("p").hover()
+  await page.waitForFunction(() => getComputedStyle(document.querySelector(".user-actions")).opacity === "1")
+  const time = row.locator("time")
+  const sent = Date.parse(await time.getAttribute("datetime"))
+  assert.ok(sent >= start && sent <= Date.now())
+  assert.match(await time.innerText(), /^\d\d:\d\d$/)
+  // Keep the desktop's real clipboard intact.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async text => { window.copied = text } },
+    })
+  })
+  await row.getByRole("button", { name: "复制消息" }).click()
+  await row.getByRole("button", { name: "已复制" }).waitFor()
+  assert.equal(await page.evaluate(() => window.copied), text)
+  await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw Error("denied") } })
+  await row.locator(".copy").click()
+  await row.getByRole("button", { name: "复制失败" }).waitFor()
+})
+
 test("Forking after a reply keeps that reply and drops later turns", { timeout: 60000 }, async t => {
   const page = await chat(t, "fork-turn")
   const box = page.locator(".composer textarea")
@@ -66,7 +94,7 @@ test("Forking after a reply keeps that reply and drops later turns", { timeout: 
   await send("第三轮")
 
   // The action belongs to replies, never to user messages.
-  assert.equal(await page.locator(".log .user button").count(), 0)
+  assert.equal(await page.locator(".log .user .fork").count(), 0)
   assert.equal(await forkButtons.count(), 3)
   const source = (await sessions()).find(session => session.title === "第一轮")
   assert.equal(source.messages, 6)
@@ -75,6 +103,7 @@ test("Forking after a reply keeps that reply and drops later turns", { timeout: 
   await answers.nth(1).getByRole("button", { name: "从此回复后分叉" }).click()
   await page.waitForFunction(() => document.querySelectorAll(".log .user").length === 2)
   assert.deepEqual(await prompts.allInnerTexts(), ["第一轮", "第二轮"])
+  assert.equal(await page.locator(".log .user time").count(), 2)
   assert.equal(await answers.count(), 2)
   const forked = (await sessions()).find(session => session.title === "第一轮 (fork)")
   assert.equal(forked.messages, 4)

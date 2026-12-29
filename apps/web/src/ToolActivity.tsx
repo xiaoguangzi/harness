@@ -69,7 +69,7 @@ function describe({ name, input }: Step): Action {
     case "memory_save": return { icon: BookOpen, verb: "记住", unit: "条记忆", detail: field(input, "name") }
     case "memory_read": return { icon: BookOpen, verb: "查阅", unit: "条记忆", detail: field(input, "name") }
     case "memory_delete": return { icon: BookOpen, verb: "删除", unit: "条记忆", detail: field(input, "name") }
-    case "browser": return { icon: Globe, verb: browserLabel(input), unit: "", detail: field(input, "url") }
+    case "browser": return { icon: Globe, verb: browserLabel(input), unit: "", detail: path || field(input, "url") }
     default: return { icon: Wrench, verb: "调用", unit: "次工具", detail: [name, desc].filter(Boolean).join(" · ") }
   }
 }

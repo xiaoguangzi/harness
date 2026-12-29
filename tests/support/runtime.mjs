@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { access, mkdir, rm, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { setTimeout as delay } from "node:timers/promises"
 import { respond, serve } from "./desktop.mjs"
+import { makeTempDir } from "./temp.mjs"
 
 export function begin(res) {
   res.writeHead(200, { "content-type": "text/event-stream" })
@@ -32,7 +32,7 @@ export function batch(res, calls) {
 
 // The desktop's server with a scripted model: `steps[n]` answers the n-th request of the conversation.
 export async function server(t, steps, init = async () => ({})) {
-  const home = await mkdtemp(join(tmpdir(), "harness-steering-"))
+  const home = await makeTempDir(t, "steering-")
   const cwd = join(home, "repo")
   await mkdir(cwd)
   await mkdir(join(home, ".harness"))

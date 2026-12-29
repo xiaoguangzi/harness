@@ -387,7 +387,13 @@ pub fn reattach(path: &Path, max_bytes: usize, files: &FileTracker) -> Option<Va
     let mut body = number_lines(&text, 1, MAX_TEXT_LINES).ok()?;
     let mut shown = body.lines().count();
     if body.len() > max_bytes {
-        let cut = body[..max_bytes].rfind('\n').map_or(0, |i| i + 1);
+        // `max_bytes` comes from a token budget, so it can land inside a
+        // multibyte character. Clamp to a char boundary before slicing.
+        let mut end = max_bytes;
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = body[..end].rfind('\n').map_or(0, |i| i + 1);
         body.truncate(cut);
         shown = body.lines().count();
     }
@@ -487,6 +493,21 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(files.check_writable_whole(&path), Ok(()));
+    }
+
+    #[test]
+    fn truncated_reattach_handles_multibyte_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cn.md");
+        std::fs::write(&path, "中文内容测试\n".repeat(100)).unwrap();
+        let files = FileTracker::default();
+        // Any byte cap, including those landing inside a 3-byte character,
+        // must cut on a char boundary instead of panicking.
+        for cap in 8..80 {
+            let block = reattach(&path, cap, &files).expect("reattached block");
+            let rendered = block["text"].as_str().unwrap();
+            assert!(rendered.starts_with("<file"), "cap {cap}: {rendered}");
+        }
     }
 
     #[test]

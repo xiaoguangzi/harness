@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 
-use crate::agent::{Agent, Inbox, Observer};
+use crate::agent::{Agent, Inbox, Observer, UsageLog};
 use crate::extensions::hooks::{Event, Hooks};
 use crate::extensions::skills::Skill;
 use crate::llm::{Client, Effort};
@@ -52,6 +52,27 @@ fn context_json(used: u64, window: u64) -> Value {
 
 fn context_event(used: u64, window: u64) -> Value {
     protocol::context(used, window)
+}
+
+/// Token counts across every model this task and its subagents used, as
+/// the UI's usage popover shows them.
+fn usage_json(log: &UsageLog) -> Value {
+    let mut totals = crate::llm::Usage::default();
+    let mut requests = 0u64;
+    for (_, entry) in log.models() {
+        requests += entry.requests;
+        totals.input_tokens += entry.usage.input_tokens;
+        totals.cache_read_tokens += entry.usage.cache_read_tokens;
+        totals.cache_write_tokens += entry.usage.cache_write_tokens;
+        totals.output_tokens += entry.usage.output_tokens;
+    }
+    json!({
+        "requests": requests,
+        "input_tokens": totals.input_tokens,
+        "cache_read_tokens": totals.cache_read_tokens,
+        "cache_write_tokens": totals.cache_write_tokens,
+        "output_tokens": totals.output_tokens,
+    })
 }
 
 /// Drops every elapsed time from a snapshot, including nested subagent
@@ -190,6 +211,8 @@ impl Work {
 struct Meta {
     status: Status,
     interrupted: bool,
+    /// Whether the running turn is summarizing the conversation right now.
+    compacting: bool,
     model: String,
     /// The session effort override the UI set, as `/effort` does; `None`
     /// follows the configuration.
@@ -225,6 +248,9 @@ pub struct Task {
     pub files: FileTracker,
     created: u64,
     pub agent: tokio::sync::Mutex<Agent>,
+    /// Shared with the agent, so usage totals can be read while a turn holds
+    /// the agent lock.
+    usage: Arc<UsageLog>,
     pub history: Arc<crate::session::checkpoint::FileHistory>,
     /// The agent's subagents and inbox, reachable while a turn holds the agent.
     pub subagents: Arc<Subagents>,
@@ -259,6 +285,9 @@ pub struct Task {
     archive: Option<Arc<super::artifacts::Archive>>,
     /// The git worktree a task started with `worktree: true` works in.
     pub(super) worktree: Option<Worktree>,
+    /// Prospective-writer signal held while the task writes in the main
+    /// checkout; released when the task ends or enters a worktree.
+    _intent: Option<crate::tools::scheduling::WriteIntent>,
     /// Where the session_* tools find the task that owns them.
     pub session_scope: Arc<super::sessions::Scope>,
     /// A project coordinator: it dispatches sessions rather than doing work.
@@ -342,11 +371,29 @@ pub(super) fn user_event(
     warnings: Vec<String>,
     images: Vec<Value>,
     turn: Option<usize>,
+    at: Option<u64>,
 ) -> Value {
-    serde_json::to_value(
-        protocol::UserMessage::new(text, attachments, warnings, images).with_turn(turn),
-    )
-    .expect("user message serializes")
+    let mut event = protocol::UserMessage::new(text, attachments, warnings, images).with_turn(turn);
+    event.at = at;
+    serde_json::to_value(event).expect("user message serializes")
+}
+
+// Older sessions and forks can have only the agent's local timestamp block.
+// Its explicit offset matters if the session was written in another time zone.
+fn prompt_time(message: &crate::llm::Message) -> Option<u64> {
+    if let Some(at) = message.at {
+        return Some(at);
+    }
+    let stamp = message
+        .content
+        .iter()
+        .find(|b| crate::agent::is_timestamp(b))?;
+    let local = stamp["text"]
+        .as_str()?
+        .strip_prefix(crate::agent::TIMESTAMP_START)?
+        .strip_suffix("</timestamp>")?;
+    let date = chrono::DateTime::parse_from_str(local, "%Y-%m-%d %H:%M:%S %:z").ok()?;
+    date.timestamp().try_into().ok()
 }
 
 /// The text shown as the user prompt for `message`, if it is a real
@@ -417,7 +464,14 @@ fn history_events(
             if message.content.iter().any(|b| b["type"] == "tool_result") {
                 // Part of the running prompt, so without a number.
                 for text in crate::agent::sent_while_working(message) {
-                    events.push(user_event(text, Vec::new(), Vec::new(), Vec::new(), None));
+                    events.push(user_event(
+                        text,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                    ));
                 }
                 continue;
             }
@@ -429,6 +483,7 @@ fn history_events(
                     Vec::new(),
                     images,
                     Some(turn),
+                    prompt_time(message),
                 ));
                 turn += 1;
             }
@@ -620,6 +675,7 @@ impl Task {
         agent: Agent,
         forks: Forks,
         worktree: Option<Worktree>,
+        intent: Option<crate::tools::scheduling::WriteIntent>,
         store: Option<Store>,
         browser_mode: BrowserMode,
         archive: Option<Arc<super::artifacts::Archive>>,
@@ -642,6 +698,7 @@ impl Task {
             forks,
             recorder,
             worktree,
+            intent,
             browser_mode,
             archive,
             orchestrator,
@@ -658,6 +715,7 @@ impl Task {
         forks: Forks,
         store: Store,
         meta: session::Meta,
+        worktree: Option<Worktree>,
         browser_mode: BrowserMode,
         archive: Option<Arc<super::artifacts::Archive>>,
         session_scope: Arc<super::sessions::Scope>,
@@ -683,6 +741,7 @@ impl Task {
             agent,
             forks,
             Some(recorder),
+            worktree,
             None,
             browser_mode,
             archive,
@@ -713,6 +772,7 @@ impl Task {
         forks: Forks,
         recorder: Option<Recorder>,
         worktree: Option<Worktree>,
+        intent: Option<crate::tools::scheduling::WriteIntent>,
         browser_mode: BrowserMode,
         archive: Option<Arc<super::artifacts::Archive>>,
         orchestrator: bool,
@@ -722,6 +782,18 @@ impl Task {
         if let Some(rec) = &recorder {
             rec.set_tool_mode(Some(tool_mode.as_str().to_owned()));
             rec.set_browser_mode(Some(browser_mode.as_str().to_owned()));
+            // Persist the first request prefix; later saves never replace it.
+            rec.seed_setup(
+                agent.system(),
+                agent.tools().names().map(str::to_owned).collect(),
+                agent
+                    .client()
+                    .effort_override()
+                    .map(|e| e.as_str().to_string()),
+            );
+            if worktree.is_some() {
+                rec.set_worktree(worktree.as_ref().map(Worktree::checkout));
+            }
             // Titled from the start, for the saves made while a turn runs.
             if rec.meta().title.is_empty() {
                 rec.set_title(&title);
@@ -748,6 +820,7 @@ impl Task {
         let meta = Meta {
             status: Status::Idle,
             interrupted: false,
+            compacting: false,
             model: agent.model().to_string(),
             effort: agent
                 .client()
@@ -802,6 +875,7 @@ impl Task {
                 def,
                 files,
                 created,
+                usage: agent.usage().clone(),
                 subagents: agent.subagents().clone(),
                 shells: agent.shells().clone(),
                 runtime: agent.runtime().clone(),
@@ -824,6 +898,7 @@ impl Task {
                 recorder: Mutex::new(recorder),
                 archive,
                 worktree,
+                _intent: intent,
                 session_scope,
                 orchestrator,
                 parent: Mutex::new(None),
@@ -1221,6 +1296,64 @@ impl Task {
         let _ = self.flush_trajectory(rec);
     }
 
+    /// Persists this task's worktree checkout and lease so a restart can
+    /// find, verify and report it, and saves the checkout with the session.
+    pub(super) fn persist_worktree(&self) -> Option<Value> {
+        let tree = self.worktree.as_ref()?;
+        let session = self.session_id().unwrap_or_default();
+        let mut lease = tree.lease(
+            &session,
+            Some(&self.id.to_string()),
+            &format!("web task {}", self.id),
+            "active",
+            None,
+        );
+        if session.is_empty() {
+            return Some(lease);
+        }
+        if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+            rec.set_worktree(Some(tree.checkout()));
+        }
+        lease["session_id"] = json!(session);
+        let _ = self.runtime.manager().save_worktree(&lease);
+        Some(lease)
+    }
+
+    /// Settles the task's worktree when the task is deleted: removes it if
+    /// nothing changed and no background process still runs there, otherwise
+    /// keeps it. Returns the structured report (including any merge
+    /// conflicts and the readable message); nothing is merged automatically.
+    pub(super) fn settle_worktree(&self) -> Option<Value> {
+        let tree = self.worktree.as_ref()?;
+        let busy = self.shells.list().iter().any(|(_, _, running)| *running)
+            || self
+                .subagents
+                .list()
+                .iter()
+                .any(|subagent| subagent["status"] == "running");
+        let message = tree.settle(busy);
+        let mut report = tree.report().unwrap_or_else(|| json!({}));
+        report["message"] = json!(message);
+        if tree.has_conflicts() {
+            self.runtime.manager().worktree_merge_conflict();
+        }
+        let removed = report["removed"].as_bool().unwrap_or(false);
+        let session = self.session_id().unwrap_or_default();
+        let lease = tree.lease(
+            &session,
+            Some(&self.id.to_string()),
+            &format!("web task {}", self.id),
+            if removed { "removed" } else { "kept" },
+            None,
+        );
+        let _ = self.runtime.manager().save_worktree(&lease);
+        if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+            rec.set_worktree(Some(tree.checkout()));
+        }
+        self.push(json!({"type": "note", "text": message}));
+        Some(report)
+    }
+
     pub(super) fn review_root(&self) -> std::io::Result<std::path::PathBuf> {
         match &self.worktree {
             Some(tree) => Ok(tree.workdir.clone()),
@@ -1550,8 +1683,10 @@ impl Task {
             "project_id": self.project_id(),
             "orchestrator": self.orchestrator,
             "interrupted": meta.interrupted,
+            "compacting": meta.compacting,
             "worktree": self.worktree.as_ref().map(Worktree::summary),
             "context": context_json(meta.context_used, meta.context_window),
+            "usage": usage_json(&self.usage),
         })
     }
 
@@ -1605,6 +1740,9 @@ impl Task {
         let resolved = client.effort().as_str().to_string();
         agent.set_client(client);
         self.meta.lock().unwrap().effort = shown.clone();
+        if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+            rec.set_effort(shown.clone());
+        }
         self.push(json!({"type": "effort", "effort": shown, "resolved": resolved}));
     }
 
@@ -1857,6 +1995,7 @@ impl Task {
             return Err("the task is still running; wait for it or cancel it");
         }
         meta.status = Status::Running;
+        meta.compacting = false;
         if meta.interrupted {
             // On later restarts the interruption flag will be gone. Keep
             // the boundary so old pending calls cannot claim new results.
@@ -1936,6 +2075,9 @@ impl Task {
                         turn.await
                     }
                 };
+                // A panic must still finish the task with a terminal error
+                // event instead of leaving its status running forever.
+                let run = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run));
                 tokio::pin!(run);
                 // A slow provider or an approval can keep the current round
                 // open indefinitely. Save streamed text and in-flight calls
@@ -1945,7 +2087,17 @@ impl Task {
                 tick.tick().await;
                 loop {
                     tokio::select! {
-                        result = &mut run => break result,
+                        result = &mut run => break match result {
+                            Ok(result) => result,
+                            Err(payload) => {
+                                let message = payload
+                                    .downcast_ref::<&str>()
+                                    .map(|s| (*s).to_owned())
+                                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "unknown panic".to_owned());
+                                Err(anyhow::anyhow!("the turn stopped unexpectedly: {message}"))
+                            }
+                        },
                         _ = tick.tick() => {
                             task.flush_incremental();
                             task.push_runtime();
@@ -1962,6 +2114,11 @@ impl Task {
         };
         // Holding `meta` until the handle is stored keeps `finish` (which
         // takes the same lock) from running first.
+        let actor = harness_core::tools::documents::ActorContext {
+            task: Some(self.id),
+            turn: Some(format!("turn-{}", meta.turns)),
+        };
+        let run = harness_core::tools::documents::actor_scope(actor, run);
         let run = super::browser::LEASE.scope(Default::default(), run);
         let run =
             super::artifacts::RUN.scope((Arc::downgrade(self), crate::util::random_token()), run);
@@ -1994,6 +2151,7 @@ impl Task {
             return;
         }
         meta.handle = None;
+        meta.compacting = false;
         if self.hooks.has(Event::Notification) {
             let (task, turns) = (Arc::downgrade(self), meta.turns);
             tokio::spawn(async move {
@@ -2164,6 +2322,7 @@ impl Task {
             .started
             .map(|started| unix_now().saturating_sub(started));
         meta.status = Status::Cancelled;
+        meta.compacting = false;
         self.mark_in_progress(shutdown);
         meta.started = None;
         if let Some(seconds) = elapsed {
@@ -2262,6 +2421,9 @@ impl Observer for WebObserver<'_> {
 
     fn on_metrics(&mut self, event: Value) {
         self.round = event["round"].as_u64().unwrap_or(self.round);
+        if event["type"] == "compact_skipped" {
+            self.task.meta.lock().unwrap().compacting = false;
+        }
         let flush = event["type"] != "round_start";
         self.measure(event, flush);
     }
@@ -2416,6 +2578,7 @@ impl Observer for WebObserver<'_> {
     }
 
     fn on_compact_start_at(&mut self, at: u64) {
+        self.task.meta.lock().unwrap().compacting = true;
         self.task.push(json!({"type": "compact_start", "at": at}));
     }
 
@@ -2425,6 +2588,7 @@ impl Observer for WebObserver<'_> {
     }
 
     fn on_compaction(&mut self, report: &crate::agent::Compaction) {
+        self.task.meta.lock().unwrap().compacting = false;
         // Persist the summary request and report before waiting for the
         // first response with the shorter history.
         self.measure(report.event(), true);
@@ -2514,6 +2678,7 @@ mod tests {
             Forks::default(),
             None,
             None,
+            None,
             BrowserMode::Auto,
             None,
             false,
@@ -2525,6 +2690,27 @@ mod tests {
         json!({"type": "text", "text": format!("event {n}")})
     }
 
+    #[test]
+    fn user_time_survives_replay_and_uses_saved_offset_for_legacy_prompts() {
+        let messages = [
+            crate::llm::Message::user(vec![
+                json!({"type":"text","text":"<timestamp>1970-01-02 08:00:00 +08:00</timestamp>"}),
+                json!({"type":"text","text":"first"}),
+            ]),
+            crate::llm::Message::user(vec![json!({"type":"text","text":"second"})]),
+        ];
+        let history = history_events(&messages, &BTreeMap::new(), &[]);
+        assert_eq!(history[0]["at"], 86400);
+        assert!(history[1].get("at").is_none());
+        for at in [None, Some(86399)] {
+            let mut observed = replay::Transcript::default();
+            observed.push(user_event("first", vec![], vec![], vec![], Some(0), at));
+            let merged = observed.merge(history.clone(), false);
+            assert_eq!(merged[0]["at"], at.unwrap_or(86400));
+            assert!(merged[1].get("at").is_none());
+        }
+    }
+
     async fn read(task: &Arc<Task>, from: usize, count: usize) -> Vec<Sequenced> {
         use futures::{StreamExt, TryStreamExt};
         tokio::time::timeout(
@@ -2534,6 +2720,30 @@ mod tests {
         .await
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn compacting_status_follows_compaction_events() {
+        let task = test_task();
+        let mut observer = WebObserver::new(&task);
+        observer.on_compact_start_at(1);
+        assert_eq!(task.summary()["compacting"], true);
+
+        let report = crate::agent::Compaction {
+            before: 100,
+            after: 10,
+            trigger: "auto".into(),
+            duration_ms: 1,
+            overflow_retries: 0,
+            usage: None,
+            at: None,
+        };
+        observer.on_compaction(&report);
+        assert_eq!(task.summary()["compacting"], false);
+
+        observer.on_compact_start_at(2);
+        observer.on_metrics(json!({"type": "compact_skipped", "round": 1}));
+        assert_eq!(task.summary()["compacting"], false);
     }
 
     #[tokio::test]
@@ -2702,6 +2912,7 @@ mod tests {
             agent,
             Forks::default(),
             None,
+            None,
             Some(store.clone()),
             BrowserMode::Auto,
             None,
@@ -2715,6 +2926,9 @@ mod tests {
             cwd: std::env::current_dir().unwrap().display().to_string(),
             title: "child".into(),
             model: "test/model".into(),
+            system: None,
+            tools: None,
+            effort: None,
             tool_mode: None,
             browser_mode: None,
             project_id: None,
@@ -2726,6 +2940,7 @@ mod tests {
             updated: 0,
             messages: 1,
             elapsed: 0,
+            worktree: None,
         };
         store
             .save(
@@ -2757,6 +2972,9 @@ mod tests {
             cwd: cwd.clone(),
             title: "parent".into(),
             model: "test/model".into(),
+            system: None,
+            tools: None,
+            effort: None,
             tool_mode: None,
             browser_mode: None,
             project_id: None,
@@ -2768,6 +2986,7 @@ mod tests {
             updated: 0,
             messages: 1,
             elapsed: 0,
+            worktree: None,
         };
         store
             .save(

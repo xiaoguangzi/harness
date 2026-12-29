@@ -1,8 +1,8 @@
 import { useEffect, useRef, type ReactNode } from "react"
 
 // A native disclosure keeps its trigger keyboard accessible, including inside the composer.
-export default function Menu({ className, label, title, trigger, children }: {
-  className: string; label: string; title?: string; trigger: ReactNode; children: ReactNode
+export default function Menu({ className, label, title, trigger, children, onToggle }: {
+  className: string; label: string; title?: string; trigger: ReactNode; children: ReactNode; onToggle?: (open: boolean) => void
 }) {
   const ref = useRef<HTMLDetailsElement>(null)
   useEffect(() => {
@@ -26,7 +26,7 @@ export default function Menu({ className, label, title, trigger, children }: {
       document.removeEventListener("keydown", escape)
     }
   }, [])
-  return <details ref={ref} className={"menu " + className}>
+  return <details ref={ref} onToggle={e => onToggle?.(e.currentTarget.open)} className={"menu " + className}>
     <summary role="button" aria-label={label} title={title || label}>{trigger}</summary>
     <div className="popover" onClick={e => {
       if ((e.target as Element).closest("button:not([disabled])")) ref.current!.open = false

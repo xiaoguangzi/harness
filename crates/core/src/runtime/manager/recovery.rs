@@ -50,6 +50,22 @@ impl RecoveryManager {
 
     pub async fn startup(&self) -> Result<()> {
         supervisor::sweep();
+        let unfinished: std::collections::HashSet<String> =
+            self.store.unfinished()?.into_iter().collect();
+        // Restore and verify persisted worktree leases conservatively. A
+        // checkout with changes is kept and protected from the abandoned
+        // sweep; nothing is merged, recreated or deleted here.
+        if let Ok(leases) = self.store.worktrees() {
+            for lease in leases {
+                let session = lease["session_id"].as_str().unwrap_or_default();
+                if let Some(updated) = crate::subagent::worktree::Worktree::recover_lease(
+                    &lease,
+                    unfinished.contains(session),
+                ) {
+                    let _ = self.store.save_worktree(&updated);
+                }
+            }
+        }
         for id in self.store.unfinished()? {
             if let Some(_session) = self.open(&id)? {
                 self.store.flush().await?;

@@ -162,7 +162,7 @@ export default function Trajectory({ taskId, session, running, online, onClose }
     </button>}
     <div className="trajectory-body">
       {metrics && duration && <details className="traj-runtime">
-        <summary>任务耗时 · {metrics.tool_exec_ms.count} 次执行 · {metrics.resource_contention_count} 次资源竞争</summary>
+        <summary>任务耗时 · {metrics.tool_exec_ms?.count ?? 0} 次执行 · {metrics.resource_contention_count ?? 0} 次资源竞争</summary>
         <table><thead><tr><th>阶段</th><th>次数</th><th>最近</th><th>最长</th></tr></thead>
           <tbody>{Object.entries({
             工具排队: metrics.tool_queue_ms, 权限确认: metrics.permission_ms, 资源等待: metrics.resource_wait_ms,
@@ -173,7 +173,7 @@ export default function Trajectory({ taskId, session, running, online, onClose }
             <td>{label}</td><td>{sample.count}</td><td>{time(sample.last)}</td><td>{time(sample.max)}</td>
           </tr> : null)}</tbody>
         </table>
-        <span>后台命令 {metrics.background_slots_in_use} · 子代理 {metrics.subagent_slots_in_use} · 冲突拒绝 {metrics.conflict_refusal_count}</span>
+        <span>后台命令 {metrics.background_slots_in_use ?? 0} · 子代理 {metrics.subagent_slots_in_use ?? 0} · 冲突拒绝 {metrics.conflict_refusal_count ?? 0} · 工作树失败 {metrics.worktree_setup_failures ?? 0} · 合并冲突 {metrics.worktree_merge_conflicts ?? 0}</span>
       </details>}
       {error && <p role="alert">读取轨迹失败，点击上方刷新重试。{error}</p>}
       {!error && !visible.length && <p>{!events ? "正在加载轨迹…" : query ? "没有匹配的内容" : "暂无可显示的轨迹"}</p>}

@@ -99,6 +99,11 @@ export default function Browser() {
   function navigate() {
     const raw = (draft ?? current?.url ?? "").trim()
     if (!raw) return
+    const host = /^[^/\s]+\.[a-z]{2,}(?::\d+)?\//i.test(raw)
+    if (/^file:/i.test(raw) || (!host && !/^[a-z][a-z\d+.-]*:/i.test(raw) && /\.html?$/i.test(raw))) {
+      void command("open", { url: raw })
+      return
+    }
     const url = /^[a-z][a-z\d+.-]*:/i.test(raw) && !/^localhost:\d/i.test(raw) ? raw : `https://${raw}`
     void command(active ? "navigate" : "open", { url, profile })
   }
@@ -108,7 +113,7 @@ export default function Browser() {
       <button title="前进" disabled={!current?.forward} onClick={() => command("forward")}><ArrowRight/></button>
       <button title="重新加载" disabled={!active} onClick={() => command("reload")}><RefreshCw/></button>
       <form onSubmit={e => { e.preventDefault(); navigate() }}><Globe/><input aria-label="网址" value={draft ?? current?.url ?? ""}
-        placeholder="输入网址" onFocus={e => e.target.select()} onChange={e => edit(e.target.value)} onKeyDown={e => { if (e.key === "Escape") edit(undefined) }}/></form>
+        placeholder="网址或工作区 HTML 路径" onFocus={e => e.target.select()} onChange={e => edit(e.target.value)} onKeyDown={e => { if (e.key === "Escape") edit(undefined) }}/></form>
       <button title="新建标签" onClick={() => command("open", { profile })}><Plus/></button>
       <button title="下载管理" aria-pressed={list} onClick={() => show(!list)}><Download/>{downloads.length || null}</button>
     </div>
@@ -137,7 +142,7 @@ export default function Browser() {
     </div>}
     {(error || current?.error || status.error) && <p className="browser-error" role="alert">{error || current?.error || status.error?.message}</p>}
     {!current?.url && <div className="browser-empty"><Globe/><strong>内置浏览器</strong>
-      <span>在上方输入网址，按回车访问</span>
+      <span>输入网址或工作区路径，如 outputs/index.html</span>
       <span>临时标签关闭后清除登录状态</span></div>}
     <div className="browser-viewport" hidden={!current?.url} ref={viewport} aria-label="隔离的网页视图"/>
   </div>

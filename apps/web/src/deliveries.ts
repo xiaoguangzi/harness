@@ -1,6 +1,6 @@
 import type { Row } from "./transcript"
 
-const documentPath = /\.(?:docx?|xlsx?|pptx?|pdf|od[tsp]|rtf|csv|tsv|pages|numbers|key)$/i
+const documentPath = /\.(?:html?|docx?|xlsx?|pptx?|pdf|od[tsp]|rtf|csv|tsv|pages|numbers|key)$/i
 
 // Only infer workspace originals. A publication always wins over a path
 // mentioned by the same turn, even if the file has since been replaced.

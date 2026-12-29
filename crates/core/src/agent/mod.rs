@@ -987,6 +987,11 @@ impl Agent {
         }
     }
 
+    /// The system prompt requests from this conversation carry.
+    pub fn system(&self) -> &str {
+        &self.system
+    }
+
     /// Replaces the system prompt, for a new conversation.
     pub fn set_system(&mut self, system: String) {
         self.system = system.into();
@@ -1103,6 +1108,13 @@ impl Agent {
         let Some(autosave) = &self.autosave else {
             return Ok(());
         };
+        autosave.seed_setup(
+            &self.system,
+            self.tools.names().map(str::to_owned).collect(),
+            self.client
+                .effort_override()
+                .map(|e| e.as_str().to_string()),
+        );
         autosave.received(self.inbox.take_receipts());
         if autosave.supports_incremental() && self.saved_prefix > 0 {
             let active_from = self.saved_prefix.saturating_sub(1).min(self.messages.len());

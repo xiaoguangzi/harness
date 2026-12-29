@@ -36,6 +36,16 @@ pub struct Meta {
     pub title: String,
     /// The `provider/model` in use when it was last saved.
     pub model: String,
+    /// The system prompt the conversation was created with, kept so a
+    /// restored session sends the same prompt-cache prefix. Older sessions
+    /// leave it unset and rebuild it.
+    pub system: Option<String>,
+    /// The tools the conversation was created with, by name, so a restore
+    /// keeps the same set where it is still available. Older sessions leave
+    /// it unset and rebuild from the current extensions.
+    pub tools: Option<Vec<String>>,
+    /// The session's reasoning effort override, if one was chosen.
+    pub effort: Option<String>,
     /// The tool exposure selected for this conversation. Older sessions
     /// leave this unset and retain the caller's compatibility default.
     pub tool_mode: Option<String>,
@@ -56,6 +66,10 @@ pub struct Meta {
     pub messages: usize,
     /// How long the conversation's last finished run took, in seconds.
     pub elapsed: u64,
+    /// The git worktree checkout this conversation worked in, as saved by
+    /// [`crate::subagent::worktree::Worktree::checkout`]. Older sessions have
+    /// none. Reopening verifies it without recreating or merging.
+    pub worktree: Option<Value>,
 }
 
 /// Where sessions are saved.
@@ -64,9 +78,7 @@ pub struct Store(Arc<dyn Backend>);
 
 /// The runtime saves whole snapshots at turn and tool boundaries.
 pub trait Backend: Send + Sync {
-    fn runtime(&self) -> Option<Arc<crate::runtime::RecoveryManager>> {
-        None
-    }
+    fn runtime(&self) -> Option<Arc<crate::runtime::RecoveryManager>> { None }
     fn save(&self, meta: &Meta, messages: &[Message]) -> Result<()>;
     fn supports_incremental(&self) -> bool {
         false
@@ -396,6 +408,9 @@ impl Backend for Files {
             "cwd": meta.cwd,
             "title": meta.title,
             "model": meta.model,
+            "system": meta.system,
+            "tools": meta.tools,
+            "effort": meta.effort,
             "tool_mode": meta.tool_mode,
             "browser_mode": meta.browser_mode,
             "project_id": meta.project_id,
@@ -406,6 +421,7 @@ impl Backend for Files {
             "updated": meta.updated,
             "messages": messages.len(),
             "elapsed": meta.elapsed,
+            "worktree": meta.worktree,
         });
         let mut out = String::new();
         for line in std::iter::once(header).chain(messages.iter().map(message_json)) {
@@ -643,6 +659,27 @@ impl Autosave {
             self.meta.lock().unwrap().received.extend(receipts);
         }
     }
+
+    /// Records the conversation's request prefix the first time it is
+    /// known, so later saves never overwrite it as autosaves run.
+    pub fn seed_setup(&self, system: &str, tools: Vec<String>, effort: Option<String>) {
+        let mut meta = self.meta.lock().unwrap();
+        if meta.system.is_none() {
+            meta.system = Some(system.to_owned());
+        }
+        if meta.tools.is_none() {
+            meta.tools = Some(tools);
+        }
+        if meta.effort.is_none() {
+            meta.effort = effort;
+        }
+    }
+
+    /// Sets the session effort override recorded on the next save; `None`
+    /// restores the configured effort.
+    pub fn set_effort(&self, effort: Option<String>) {
+        self.meta.lock().unwrap().effort = effort;
+    }
 }
 
 impl Recorder {
@@ -653,6 +690,9 @@ impl Recorder {
             cwd,
             title: String::new(),
             model: String::new(),
+            system: None,
+            tools: None,
+            effort: None,
             tool_mode: None,
             browser_mode: None,
             project_id: None,
@@ -664,6 +704,7 @@ impl Recorder {
             updated: 0,
             messages: 0,
             elapsed: 0,
+            worktree: None,
         };
         let recorder = Self {
             saver: Autosave {
@@ -704,6 +745,8 @@ impl Recorder {
             archived: false,
             created: now(),
             title: String::new(),
+            system: None,
+            tools: None,
             elapsed: 0,
             parent_session_id: None,
             interrupted: false,
@@ -742,6 +785,18 @@ impl Recorder {
         self.saver.meta.lock().unwrap().elapsed = seconds;
     }
 
+    /// Records the conversation's request prefix the first time it is
+    /// known, so later saves never overwrite it as autosaves run.
+    pub fn seed_setup(&self, system: &str, tools: Vec<String>, effort: Option<String>) {
+        self.saver.seed_setup(system, tools, effort);
+    }
+
+    /// Sets the session effort override recorded on the next save; `None`
+    /// restores the configured effort.
+    pub fn set_effort(&self, effort: Option<String>) {
+        self.saver.set_effort(effort);
+    }
+
     /// Sets the tool exposure the next autosave records. It survives a
     /// restart and is copied when the session is forked.
     pub fn set_tool_mode(&self, mode: Option<String>) {
@@ -766,6 +821,11 @@ impl Recorder {
 
     pub fn set_orchestrator(&self, enabled: bool) {
         self.saver.meta.lock().unwrap().orchestrator = enabled;
+    }
+
+    /// Saves or clears the conversation's worktree checkout for recovery.
+    pub fn set_worktree(&self, worktree: Option<Value>) {
+        self.saver.meta.lock().unwrap().worktree = worktree;
     }
 
     /// Saves the conversation as it is now; see [`Autosave::save`].
@@ -851,12 +911,37 @@ fn parse_header(line: &str) -> Result<Meta> {
         Some(Value::String(id)) => Some(id.clone()),
         Some(_) => bail!("session project_id must be a string or null"),
     };
+    let optional_text = |k: &str| match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => bail!("session {k} must be a string or null"),
+    };
+    let system = optional_text("system")?;
+    let effort = optional_text("effort")?;
+    let tools = match v.get("tools") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut names = Vec::with_capacity(items.len());
+            for item in items {
+                names.push(
+                    item.as_str()
+                        .ok_or_else(|| anyhow::anyhow!("session tools must be strings"))?
+                        .to_owned(),
+                );
+            }
+            Some(names)
+        }
+        Some(_) => bail!("session tools must be an array or null"),
+    };
     Ok(Meta {
         id,
         archived: false,
         cwd: text("cwd"),
         title: text("title"),
         model: text("model"),
+        system,
+        tools,
+        effort,
         tool_mode,
         browser_mode,
         project_id,
@@ -868,6 +953,7 @@ fn parse_header(line: &str) -> Result<Meta> {
         updated: v["updated"].as_u64().unwrap_or(0),
         messages: v["messages"].as_u64().unwrap_or(0) as usize,
         elapsed: v["elapsed"].as_u64().unwrap_or(0),
+        worktree: v.get("worktree").filter(|w| w.is_object()).cloned(),
     })
 }
 
@@ -918,6 +1004,9 @@ pub fn fork_meta(source: &Meta, cwd: String, messages: usize) -> Meta {
         cwd,
         title: fork_title(&source.title),
         model: source.model.clone(),
+        system: source.system.clone(),
+        tools: source.tools.clone(),
+        effort: source.effort.clone(),
         tool_mode: source.tool_mode.clone(),
         browser_mode: source.browser_mode.clone(),
         project_id: source.project_id.clone(),
@@ -929,6 +1018,7 @@ pub fn fork_meta(source: &Meta, cwd: String, messages: usize) -> Meta {
         updated: now,
         messages,
         elapsed: 0,
+        worktree: None,
     }
 }
 
@@ -1029,3 +1119,94 @@ pub fn parse_args(args: Vec<String>) -> Result<(Option<Resume>, Vec<String>)> {
 
 #[cfg(test)]
 mod trajectory_tests;
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn meta() -> Meta {
+        Meta {
+            id: "setup".into(),
+            archived: false,
+            cwd: "/w".into(),
+            title: "t".into(),
+            model: "test/model".into(),
+            system: Some("cached system".into()),
+            tools: Some(vec!["read".into(), "bash".into()]),
+            effort: Some("high".into()),
+            tool_mode: None,
+            browser_mode: None,
+            project_id: None,
+            orchestrator: false,
+            parent_session_id: None,
+            interrupted: false,
+            received: Vec::new(),
+            created: 1,
+            updated: 2,
+            messages: 0,
+            elapsed: 0,
+            worktree: None,
+        }
+    }
+
+    #[test]
+    fn header_round_trips_prompt_setup_and_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let meta = meta();
+        let message = Message::user(vec![json!({"type": "text", "text": "hi"})]);
+        store.save(&meta, std::slice::from_ref(&message)).unwrap();
+        let (loaded, messages) = store.load(&meta.id).unwrap();
+        assert_eq!(loaded.system, meta.system);
+        assert_eq!(loaded.tools, meta.tools);
+        assert_eq!(loaded.effort, meta.effort);
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn legacy_header_without_setup_still_loads() {
+        let old = json!({
+            "version": VERSION,
+            "id": "old",
+            "cwd": "/w",
+            "title": "t",
+            "model": "m",
+            "created": 1,
+            "updated": 2,
+            "messages": 0,
+            "elapsed": 0
+        });
+        let meta = parse_header(&old.to_string()).unwrap();
+        assert_eq!(meta.id, "old");
+        assert!(meta.system.is_none());
+        assert!(meta.tools.is_none());
+        assert!(meta.effort.is_none());
+    }
+
+    #[test]
+    fn fork_copies_the_prompt_setup_and_effort() {
+        let fork = fork_meta(&meta(), "/other".into(), 3);
+        assert_eq!(fork.system.as_deref(), Some("cached system"));
+        assert_eq!(
+            fork.tools,
+            Some(vec!["read".to_string(), "bash".to_string()])
+        );
+        assert_eq!(fork.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn recorder_seeds_setup_once_and_tracks_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Recorder::new(Store::new(dir.path()), "/w".into());
+        rec.seed_setup("first system", vec!["read".into()], Some("high".into()));
+        rec.seed_setup("second system", vec!["bash".into()], Some("low".into()));
+        rec.set_effort(Some("max".into()));
+        let meta = rec.meta();
+        assert_eq!(meta.system.as_deref(), Some("first system"));
+        assert_eq!(meta.tools, Some(vec!["read".to_string()]));
+        assert_eq!(meta.effort.as_deref(), Some("max"));
+        rec.set_effort(None);
+        assert!(rec.meta().effort.is_none());
+    }
+}

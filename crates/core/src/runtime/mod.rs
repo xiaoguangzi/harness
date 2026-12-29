@@ -688,7 +688,7 @@ pub(crate) fn phase(phase: Phase) {
     });
 }
 
-fn requester() -> scheduling::Requester {
+pub(crate) fn requester() -> scheduling::Requester {
     CALL.try_with(|call| {
         let owner = format!("{} #{}", call.tool, call.id);
         let identity = call.runtime.identity();

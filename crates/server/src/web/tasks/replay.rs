@@ -223,6 +223,9 @@ impl Transcript {
                 // gets its number once the input has been saved.
                 if observed.event["type"] == "user" {
                     observed.event["turn"] = saved.event["turn"].clone();
+                    if observed.event["at"].is_null() && saved.event["at"].is_u64() {
+                        observed.event["at"] = saved.event["at"].clone();
+                    }
                     if observed.event["images"]
                         .as_array()
                         .is_none_or(Vec::is_empty)

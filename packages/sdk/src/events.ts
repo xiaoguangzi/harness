@@ -6,6 +6,12 @@ import type { Artifact, TurnFile } from "./workspace"
 import type { RuntimeSnapshot, RuntimeWait } from "./client"
 
 export type ContextUsage = { used_tokens: number; context_window_size: number; used_percentage: number }
+/** Token totals across every model a task and its subagents used. */
+export type TokenUsage = {
+  requests: number
+  input_tokens: number; output_tokens: number
+  cache_read_tokens: number; cache_write_tokens: number
+}
 export type Question = { question: string; options: { label: string; description: string }[] }
 export type MediaBlock = {
   type: "image" | "document"; title?: string
@@ -16,7 +22,7 @@ export type TaskEvent =
   | { type: "reset" }
   | { type: "rewind"; turn: number; prompt: string }
   | { type: "resumed" }
-  | { type: "user"; text: string; attachments?: string[]; warnings?: string[]; images?: MediaBlock[]; turn?: number }
+  | { type: "user"; text: string; attachments?: string[]; warnings?: string[]; images?: MediaBlock[]; turn?: number; at?: number }
   | { type: "queue"; waiting: number }
   | { type: "text"; text: string }
   | { type: "text_end"; at?: number }

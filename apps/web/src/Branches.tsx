@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Check, ChevronDown, GitBranch } from "lucide-react"
 import { desktop, type Branch, type BranchState } from "@harness/sdk"
+import { outsideProject } from "./workspace/location"
 
 // The workspace's checkout. The agent can switch branches or commit while a
 // turn runs, so it follows the task poll then.
 export function useBranch(cwd: string, running = false) {
   return useQuery({
-    queryKey: ["branch", cwd], queryFn: desktop.branch,
+    queryKey: ["branch", cwd], queryFn: desktop.branch, enabled: !outsideProject,
     refetchInterval: running ? 3000 : false, refetchIntervalInBackground: false,
   })
 }

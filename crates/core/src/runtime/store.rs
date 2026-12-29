@@ -43,5 +43,16 @@ pub trait TaskStore: Send + Sync {
     ) -> Result<()>;
     fn append(&self, record: Transition);
     fn metrics(&self, session: &str, metrics: Metrics);
+    /// Persisted worktree leases. Backends without durable leases keep the
+    /// ownership files and session checkouts as before.
+    fn worktrees(&self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn save_worktree(&self, _lease: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+    fn remove_worktree(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
     async fn flush(&self) -> Result<()>;
 }

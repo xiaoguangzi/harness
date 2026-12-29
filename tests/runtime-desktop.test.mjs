@@ -135,7 +135,7 @@ describe("desktop runtime labels", () => {
   })
 })
 
-test("Desktop runtime: queue, withdraw, steer, runtime menu process stop and hard stop", { timeout: 90000 }, async t => {
+test("Desktop runtime: queue, withdraw, steer, background panel process stop and hard stop", { timeout: 90000 }, async t => {
   const { home, start } = await desktop(t, "runtime-ui")
   const project = join(home, "project")
   await mkdir(project)
@@ -191,15 +191,15 @@ test("Desktop runtime: queue, withdraw, steer, runtime menu process stop and har
     await page.locator(".answer").getByText("已收到追加指令", { exact: true }).waitFor()
     await page.locator(".user").getByText("追加消息", { exact: true }).waitFor()
 
-    // The run status names the live background process; the runtime menu stops it.
+    // The run status names the live background process; the sidebar background panel stops it.
     await page.locator(".run-status").getByText("后台运行中 · shell_1", { exact: true }).waitFor()
-    await page.getByLabel("查看运行任务", { exact: true }).click()
-    const item = page.locator(".runtime-menu .runtime-item").filter({ hasText: "shell_1" })
+    const item = page.locator(".summary-background .runtime-item").filter({ hasText: "shell_1" })
     await item.getByText(/后台命令/).waitFor()
     await item.getByText(/release-second/).waitFor()
     await item.getByLabel("停止 shell_1", { exact: true }).click()
     await until(async () => (await state()).runtime.processes.length === 0, "stopped background process")
-    await page.getByLabel("查看运行任务", { exact: true }).waitFor({ state: "detached" })
+    await page.locator(".summary-background").waitFor({ state: "detached" })
+    assert.equal(await page.getByLabel("后台命令", { exact: true }).count(), 0)
     await writeFile(join(project, "release-second"), "")
     await delay(250)
     assert.equal(await exists(join(project, "finished")), false, "a stopped background command must not continue")
@@ -240,7 +240,7 @@ test("Desktop runtime: queue, withdraw, steer, runtime menu process stop and har
   }
 })
 
-test("Desktop runtime: wait reason and runtime menu show resource conflicts", { timeout: 60000 }, async t => {
+test("Desktop runtime: wait reason names resource conflicts without adding a background tab", { timeout: 60000 }, async t => {
   const { home, start } = await desktop(t, "runtime-wait")
   const project = join(home, "project")
   await mkdir(project)
@@ -261,19 +261,15 @@ test("Desktop runtime: wait reason and runtime menu show resource conflicts", { 
     await until(() => exists(join(project, "first")) || exists(join(project, "second")), "first workspace writer")
     await page.locator(".run-status").getByText(/等待工作区/).waitFor()
     assert.match(await page.locator(".run-status strong").innerText(), /^等待工作区 · bash #\d+(?: · shell_\d+)? (?:占用中|排队中)$/)
-    await page.getByLabel("查看运行任务", { exact: true }).click()
-    await page.locator(".runtime-menu .runtime-item").nth(1).waitFor()
-    const menu = page.locator(".runtime-menu .popover")
-    await menu.getByText(/等待工作区/).waitFor()
-    await menu.getByText(/bash #\d+/).first().waitFor()
-    assert.equal(await page.locator(".runtime-menu .runtime-item").count(), 2)
+    assert.equal(await page.locator(".summary-background").count(), 0)
+    assert.equal(await page.getByLabel("后台命令", { exact: true }).count(), 0)
     await writeFile(join(project, "release"), "")
     await until(() => requests.length >= 2, "both commands")
     const answers = requests[1].messages.at(-1).content.filter(block => block.type === "tool_result")
     assert.equal(answers.length, 2)
     assert.ok(answers.every(block => !block.is_error))
     await page.locator(".answer").getByText("两个命令都完成了", { exact: true }).waitFor()
-    await page.getByLabel("查看运行任务", { exact: true }).waitFor({ state: "detached" })
+    assert.equal(await page.getByLabel("后台命令", { exact: true }).count(), 0)
   } catch (error) {
     await report(page)
     throw error
@@ -378,8 +374,12 @@ test("Desktop runtime: cancel one foreground call from the journal, keep its sib
   await page.locator(".composer textarea").fill("停止单个工具")
   await page.getByLabel("发送", { exact: true }).click()
   await until(() => exists(join(project, "ready")), "running command")
-  await page.getByLabel("查看运行任务", { exact: true }).click()
-  await page.getByLabel("取消 bash writer", { exact: true }).click()
+  const [cancelledTask] = (await api(page, "tasks")).body
+  const journal = (await api(page, "tasks/" + cancelledTask.id + "/runtime")).body
+  const writer = journal.tasks.find(item => item.call_id === "writer")
+  assert.ok(writer, "running foreground call is in the runtime journal")
+  const cancelled = await api(page, "tasks/" + cancelledTask.id + "/runtime/" + encodeURIComponent(writer.id) + "/cancel", "POST", {})
+  assert.equal(cancelled.status, 200)
   await page.locator(".answer").getByText("仅取消了第一项", { exact: true }).waitFor()
   const pairs = requests[1].messages.at(-1).content.filter(b => b.type === "tool_result")
   assert.deepEqual(pairs.map(r => r.tool_use_id), ["writer", "after"])
@@ -426,8 +426,7 @@ test("Electron can inspect and adopt a live process after a backend crash withou
     await restored.locator(".session-list .session").first().click({timeout:2500}).catch(async () => {
       await restored.locator(".session-list").getByText(/恢复后台编译|运行时测试/).first().click()
     })
-    await restored.getByLabel("查看运行任务", {exact:true}).click()
-    const item = restored.locator(".runtime-menu .runtime-item").filter({hasText:"shell_1"})
+    const item = restored.locator(".summary-background .runtime-item").filter({hasText:"shell_1"})
     await item.getByText(/已核验本机进程/).waitFor()
     await item.getByText("查看输出",{exact:true}).click()
     await item.locator("pre").getByText("before-crash").waitFor()

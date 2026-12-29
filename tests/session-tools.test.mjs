@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { desktop, serve, respond, api as request } from "./support/desktop.mjs"
+import { makeTempDir } from "./support/temp.mjs"
 
 function toolUse(res, index, name, input) {
   res.writeHead(200, { "content-type": "text/event-stream" })
@@ -26,8 +27,7 @@ function resultsIn(message) {
 }
 
 test("A Full-mode task with subagents manages another session through session_create and session_list", { timeout: 90000 }, async t => {
-  const homeRoot = await mkdtemp(join(tmpdir(), "harness-session-tools-config-"))
-  t.after(() => rm(homeRoot, { recursive: true, force: true }))
+  const homeRoot = await makeTempDir(t, "session-tools-config-")
   const gatewayUrl = await serve(t, async (req, res) => {
     let raw = ""
     for await (const chunk of req) raw += chunk

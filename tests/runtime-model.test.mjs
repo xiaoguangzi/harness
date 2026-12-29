@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { backend } from "./support/runtime.mjs"
+import { makeTempDir } from "./support/temp.mjs"
 
 test("live model: a steer pairs the original Bash call exactly once", {
   skip: process.env.HARNESS_TEST_LIVE_MODEL !== "1", timeout: 110000,
@@ -14,7 +15,7 @@ test("live model: a steer pairs the original Bash call exactly once", {
   const provider = model.split("/")[0]
   const selected = config.providers[provider]
   assert.ok(selected?.api_key && selected.base_url.startsWith("https://"), "requires a configured HTTPS provider")
-  const home = await mkdtemp(join(tmpdir(), "harness-live-runtime-"))
+  const home = await makeTempDir(t, "live-runtime-")
   const cwd = join(home, "empty")
   await mkdir(cwd)
   await mkdir(join(home, ".harness"))

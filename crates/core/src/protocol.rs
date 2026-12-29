@@ -171,6 +171,9 @@ pub struct UserMessage<'a> {
     pub attachments: Vec<String>,
     pub warnings: Vec<String>,
     pub images: Vec<Value>,
+    /// Submission time in Unix seconds, before any queue wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
     /// Zero-based index of this prompt among the conversation's user prompts.
     /// Absent for local-only, compact, or steering notices that are not a
     /// completed user-message boundary.
@@ -191,6 +194,7 @@ impl<'a> UserMessage<'a> {
             attachments,
             warnings,
             images,
+            at: None,
             turn: None,
         }
     }
