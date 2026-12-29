@@ -918,26 +918,44 @@ impl Tool for AgentTool {
             };
             Some(def)
         };
-        let isolation = input.isolation.or_else(|| def.and_then(|d| d.isolation));
-        let worktree = match isolation {
-            Some(Isolation::Worktree) => {
-                let name = crate::session::new_id();
-                // Read here: the blocking thread has no working directory of the task's.
-                let dir = crate::tools::workdir::get();
-                match tokio::task::spawn_blocking(move || worktree::Worktree::create(&dir, &name))
-                    .await
-                {
-                    Ok(Ok(worktree)) => Some(worktree),
-                    Ok(Err(e)) => {
-                        return ToolOutput::error(format!("Could not make a git worktree: {e:#}"));
-                    }
-                    Err(e) => {
-                        return ToolOutput::error(format!("Could not make a git worktree: {e}"));
-                    }
-                }
-            }
+        let isolation = input
+            .isolation
+            .or_else(|| def.as_ref().and_then(|d| d.isolation));
+        let explicit = match isolation {
+            Some(Isolation::Worktree) => Some(true),
             None => None,
         };
+        // Build the tools now so the policy sees whether this subagent can
+        // derive workspace writes (direct tools, MCP, or code scripts).
+        let prebuilt = if input.agent_type == FORK {
+            None
+        } else {
+            let def = def.as_ref().expect("a non-fork agent was found above");
+            Some(self.registry_for(def))
+        };
+        let writer = match &prebuilt {
+            Some(tools) => tools.writes_workspace(),
+            None => self.base.writes_workspace(),
+        };
+        // A prospective subagent is a requester of its own even before it has
+        // an id; two siblings starting together must see each other.
+        let mut requester = crate::runtime::requester();
+        requester.agent = Some(format!("pending-{}", crate::session::new_id()));
+        let mut allocation = match worktree::WorktreeAllocator::lease(
+            explicit,
+            writer,
+            requester,
+            crate::tools::workdir::get(),
+            None,
+        )
+        .await
+        {
+            Ok(allocation) => allocation,
+            Err(e) => return ToolOutput::error(format!("Could not make a git worktree: {e:#}")),
+        };
+        let worktree = allocation.tree.take();
+        let notice = allocation.notice.take();
+        let intent = allocation.take_intent();
         let model = input
             .model
             .as_deref()
@@ -957,6 +975,8 @@ impl Tool for AgentTool {
                     input.run_in_background,
                     effort,
                     worktree,
+                    notice,
+                    intent,
                 )
                 .await;
         }
@@ -966,7 +986,7 @@ impl Tool for AgentTool {
             effort: effort.or(def.effort),
             ..def.clone()
         };
-        let tools = self.registry_for(&def);
+        let tools = prebuilt.expect("the non-fork tool registry was built above");
         let background = input.run_in_background || def.profile.background;
         self.launch(
             &def,
@@ -975,6 +995,8 @@ impl Tool for AgentTool {
             input.prompt,
             background,
             worktree,
+            notice,
+            intent,
         )
         .await
     }
@@ -991,6 +1013,8 @@ impl AgentTool {
         prompt: String,
         background: bool,
         worktree: Option<worktree::Worktree>,
+        notice: Option<String>,
+        intent: Option<crate::tools::scheduling::WriteIntent>,
     ) -> ToolOutput {
         // Outside a conversation (the desktop app's tool page) a subagent can
         // only be waited for, on the tool's own model.
@@ -1029,10 +1053,14 @@ impl AgentTool {
             client.set_effort(def.effort);
         }
         // Its environment says where it works.
-        let system =
+        let mut system =
             crate::tools::workdir::sync(worktree.as_ref().map(|w| w.workdir.clone()), || {
                 crate::prompt::subagent(def, &tools)
             });
+        if let Some(notice) = notice {
+            system.push_str("\n\n");
+            system.push_str(&notice);
+        }
         let mut agent = Agent::new(client, tools, system);
         agent.set_profile(def);
         self.start(
@@ -1043,6 +1071,7 @@ impl AgentTool {
             prompt,
             background,
             worktree,
+            intent,
         )
         .await
     }
@@ -1060,6 +1089,7 @@ impl AgentTool {
         prompt: String,
         background: bool,
         worktree: Option<worktree::Worktree>,
+        intent: Option<crate::tools::scheduling::WriteIntent>,
     ) -> ToolOutput {
         match subagents.spawn(
             agent,
@@ -1067,6 +1097,7 @@ impl AgentTool {
             description,
             prompt,
             worktree,
+            intent,
             &self.reporter,
         ) {
             Ok(run) if background => ToolOutput::ok(format!(
@@ -1139,6 +1170,8 @@ impl AgentTool {
         background: bool,
         effort: Option<Effort>,
         worktree: Option<worktree::Worktree>,
+        notice: Option<String>,
+        intent: Option<crate::tools::scheduling::WriteIntent>,
     ) -> ToolOutput {
         let (Some((subagents, mut client)), Some(id)) =
             (runtime::current(), crate::runtime::call_id())
@@ -1173,7 +1206,12 @@ impl AgentTool {
         let mut tools = base.tools;
         // Its reads are its own, as any subagent's.
         tools.track_files(&FileTracker::default());
-        let mut agent = Agent::new(client, tools, base.system);
+        let mut system = base.system;
+        if let Some(notice) = notice {
+            system.push_str("\n\n");
+            system.push_str(&notice);
+        }
+        let mut agent = Agent::new(client, tools, system);
         agent.fork_from(base.messages, results);
         // Its system prompt is the parent's, which names the parent's
         // working directory.
@@ -1193,6 +1231,7 @@ impl AgentTool {
             prompt,
             background,
             worktree,
+            intent,
         )
         .await
     }
@@ -1220,7 +1259,7 @@ impl AgentTool {
             };
             tools.retain(|t| allowed.allows(t.name()));
         }
-        self.launch(&def, tools, &format!("/{skill}"), prompt, false, None)
+        self.launch(&def, tools, &format!("/{skill}"), prompt, false, None, None, None)
             .await
     }
 }

@@ -193,6 +193,31 @@ struct Live {
     /// The git worktree it works in, with `isolation: "worktree"`. Kept
     /// last so the agent's background commands stop before it is removed.
     worktree: Option<Worktree>,
+    /// Prospective-writer signal held while the subagent is live.
+    _intent: Option<crate::tools::scheduling::WriteIntent>,
+}
+
+/// Persists the subagent's worktree lease with its session/task identity so
+/// a restart can verify and report it.
+fn record_worktree(
+    runtime: &crate::runtime::Runtime,
+    id: &str,
+    tree: &Worktree,
+    status: &str,
+) {
+    let identity = runtime.identity();
+    let Some(session) = identity.session.as_deref().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let task = identity.task.map(|task| task.to_string());
+    let lease = tree.lease(
+        session,
+        task.as_deref(),
+        &format!("subagent {id}"),
+        status,
+        None,
+    );
+    let _ = runtime.manager().save_worktree(&lease);
 }
 
 /// How much of a subagent is saved as it is now.
@@ -379,6 +404,7 @@ impl Subagents {
         description: &str,
         prompt: String,
         worktree: Option<Worktree>,
+        intent: Option<crate::tools::scheduling::WriteIntent>,
         fallback: &Reporter,
     ) -> Result<Run> {
         self.shared
@@ -411,7 +437,7 @@ impl Subagents {
                 handle: None,
                 execution: None,
                 output: None,
-                live: Some(self.adopt(agent, &id, agent_type, worktree)),
+                live: Some(self.adopt(agent, &id, agent_type, worktree, intent)),
                 worktree: None,
             }),
             id,
@@ -436,6 +462,7 @@ impl Subagents {
         id: &str,
         agent_type: &str,
         worktree: Option<Worktree>,
+        intent: Option<crate::tools::scheduling::WriteIntent>,
     ) -> Arc<Live> {
         agent.set_usage(self.usage.clone());
         agent.set_file_history(self.history.clone());
@@ -468,12 +495,16 @@ impl Subagents {
                 }
             });
         }
+        if let Some(tree) = &worktree {
+            record_worktree(&runtime, id, tree, "active");
+        }
         Arc::new(Live {
             inbox: agent.inbox().clone(),
             runtime,
             isolation: super::worktree::current_isolation(),
             workdir: crate::tools::workdir::current(),
             worktree,
+            _intent: intent,
             agent: tokio::sync::Mutex::new(agent),
         })
     }
@@ -552,7 +583,7 @@ impl Subagents {
         if let Some((agent, worktree)) = loaded {
             let mut state = child.state.lock().unwrap();
             if state.live.is_none() {
-                state.live = Some(self.adopt(agent, id, &child.agent_type, worktree));
+                state.live = Some(self.adopt(agent, id, &child.agent_type, worktree, None));
             } else if let Some(tree) = worktree {
                 tree.leave();
             }
@@ -1065,9 +1096,19 @@ impl Child {
                     .list()
                     .iter()
                     .any(|(_, _, running)| *running);
+                let message = tree.settle(busy);
+                if tree.has_conflicts() {
+                    live.runtime.manager().worktree_merge_conflict();
+                }
+                let status = if tree.report().and_then(|r| r["removed"].as_bool()) == Some(true) {
+                    "removed"
+                } else {
+                    "kept"
+                };
+                record_worktree(&live.runtime, &self.id, tree, status);
                 output
                     .content
-                    .push_str(&format!("\n\n({})", tree.settle(busy)));
+                    .push_str(&format!("\n\n({message})"));
             }
             {
                 let mut state = self.state.lock().unwrap();

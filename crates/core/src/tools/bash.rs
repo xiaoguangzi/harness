@@ -446,11 +446,16 @@ pub(super) async fn spawn(
     service: bool,
 ) -> Result<Process, String> {
     let (mut cmd, guard) = prepare(command)?;
+    // Keep the worktree's ownership pin until the process has started, so a
+    // concurrent settle or sweep cannot remove the checkout underneath it.
+    let pin = crate::subagent::worktree::pin_current()?;
     if runtime::current().is_some_and(|rt| rt.manager().persistent()) && runtime::ticket().is_some()
     {
-        return runtime::supervisor::spawn(cmd, guard, execution, timeout, service)
+        let spawned = runtime::supervisor::spawn(cmd, guard, execution, timeout, service)
             .await
             .map_err(|e| format!("Failed to start supervised Bash: {e:#}"));
+        drop(pin);
+        return spawned;
     }
     let child = cmd
         .stdin(Stdio::null())
@@ -459,6 +464,7 @@ pub(super) async fn spawn(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Failed to spawn bash: {e}"))?;
+    drop(pin);
     Ok(Process::new(child, guard, execution, timeout))
 }
 
