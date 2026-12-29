@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { chromium } from 'playwright'
@@ -88,7 +89,8 @@ test('Opening a page reveals the actual tab and leaves the result with the user'
   const { page, app } = await launch(t)
   await page.getByTitle('新建标签').click()
   await page.locator('.browser-tab').waitFor()
-  assert.equal(await page.getByLabel('跟随 Agent').isChecked(), false)
+  assert.equal(await page.getByLabel('跟随 Agent').isChecked(), true)
+  await page.getByLabel('跟随 Agent').uncheck()
   await page.getByTitle('关闭面板').click()
   await configure(page, gateway)
   await page.locator('.composer textarea').fill('使用内置浏览器打开搜索首页，搜索圣诞节')
@@ -123,6 +125,9 @@ test('Opening a page reveals the actual tab and leaves the result with the user'
   await page.locator('.browser-tab').getByText('搜索首页').waitFor({ state: 'detached' })
   await selected.getByTitle('关闭标签').click()
   await selected.getByText('新标签页').waitFor()
+  await page.reload()
+  await page.getByLabel('工作空间').click()
+  assert.equal(await page.getByLabel('跟随 Agent').isChecked(), false)
 })
 
 test('Browser RPC → isolated tabs → CDP forms, handoff, download and Excel comparison', { timeout: 75000 }, async t => {
@@ -188,7 +193,7 @@ test('Browser RPC → isolated tabs → CDP forms, handoff, download and Excel c
       } else {
         const decision = page.locator('.decision')
         const input = await decision.locator('pre').innerText()
-        if (input.includes('snapshot')) assert.equal(await page.locator('.browser-ui').isVisible(), false)
+        if (input.includes('snapshot')) await page.locator('.browser-ui').waitFor()
         await approve.click()
         await page.waitForFunction(old => document.querySelector('.decision pre')?.innerText !== old, input)
       }
@@ -364,7 +369,7 @@ async function chromeFixture(t, home) {
 }
 
 test('A single turn uses both browsers, with one-turn slash overrides', { timeout: 45000 }, async t => {
-  const { home, start } = await desktop(t, 'br', '/tmp')
+  const { home, start } = await desktop(t, 'br')
   const calls = await chromeFixture(t, home)
   await writeFile(join(home, '.harness/settings.json'), JSON.stringify({ chrome: true }))
   const requests = []
@@ -422,7 +427,7 @@ test('A single turn uses both browsers, with one-turn slash overrides', { timeou
 })
 
 test('Explicit Chrome access ends on cancellation and respects Minimal mode', { timeout: 35000 }, async t => {
-  const { home, start } = await desktop(t, 'br', '/tmp')
+  const { home, start } = await desktop(t, 'br')
   const calls = await chromeFixture(t, home)
   await writeFile(join(home, '.harness/settings.json'), JSON.stringify({ chrome: true, desktop: { chrome: false } }))
   const tools = []
@@ -464,7 +469,7 @@ test('Explicit Chrome access ends on cancellation and respects Minimal mode', { 
 test('Chrome extension → native host → Electron, alternating page reads', {
   timeout: 60000, skip: process.platform !== 'darwin' || !process.env.HARNESS_TEST_CHROME,
 }, async t => {
-  const { home, start } = await desktop(t, 'br', '/tmp')
+  const { home, start } = await desktop(t, 'br')
   const env = { HOME: home, CFFIXED_USER_HOME: home, PATH: process.env.PATH, LANG: 'en_US.UTF-8' }
   const support = join(home, 'Library/Application Support')
   const profile = join(support, 'Google/Chrome')
@@ -531,4 +536,79 @@ test('Chrome extension → native host → Electron, alternating page reads', {
   } finally {
     await context.close()
   }
+})
+
+test('Workspace HTML opens through the browser tool and file URL, renders local assets and stays isolated', { timeout: 45000 }, async t => {
+  const { page, project } = await launch(t)
+  const path = '输出/demo page.html'
+  await mkdir(join(project, '输出/assets'), { recursive: true })
+  await writeFile(join(project, path), `<!doctype html><title>未加载</title>
+    <link rel="stylesheet" href="assets/style.css"><button>测试</button>
+    <script type="module" src="assets/main.js"></script>`)
+  await writeFile(join(project, '输出/assets/style.css'), 'button { color: rgb(32, 51, 78) }')
+  await writeFile(join(project, '输出/assets/main.js'), `
+    const button = document.querySelector('button')
+    button.onclick = () => button.textContent = '点击成功'
+    const blocked = await Promise.all(['../private.js', 'assets/link.js', '.hidden.js', 'secret.txt'].map(async path => {
+      try { return !(await fetch(path)).ok } catch { return true }
+    }))
+    document.title = [location.protocol, getComputedStyle(button).color, typeof require, blocked.every(Boolean)].join(' ')
+  `)
+  await writeFile(join(project, 'private.js'), 'private')
+  await writeFile(join(project, '输出/.hidden.js'), 'private')
+  await writeFile(join(project, '输出/secret.txt'), 'private')
+  await symlink(join(project, 'private.js'), join(project, '输出/assets/link.js'))
+  const title = 'harness-preview: rgb(32, 51, 78) undefined true'
+  const actions = [{ action: 'open', path }, { action: 'snapshot' }, { action: 'click', ref: 1 }, { action: 'snapshot' },
+    { action: 'navigate', url: pathToFileURL(join(project, path)).href + '?demo=1#top' }, { action: 'snapshot' }]
+  const requests = []
+  const gateway = await serve(t, async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const message = JSON.parse(body)
+    if (respondToTitle(res, message)) return
+    const action = actions[requests.length]
+    requests.push(message)
+    reply(res, requests.length, action ? 'browser' : null, action, '本地页面检查完成 [查看页面](输出/demo%20page.html)')
+  })
+  await configure(page, gateway)
+  await page.getByTitle('关闭面板').click()
+  await page.locator('.composer textarea').fill('打开输出目录中的 HTML，验证按钮')
+  await page.getByLabel('发送').click()
+  for (const [index, action] of actions.entries()) {
+    const decision = page.locator('.decision').filter({ hasText: action.action })
+    await decision.waitFor()
+    if (!index) {
+      assert.match(JSON.stringify(requests[0].system), /outputs\/index.html/)
+      const tool = requests[0].tools.find(tool => tool.name === 'browser')
+      assert.equal(tool.input_schema.properties.path.type, 'string')
+    } else {
+      const result = requests[index].messages.at(-1).content[0]
+      assert(!result.is_error, String(result.content))
+      if (index === 1) await page.locator('.browser-tab.selected').getByText(title).waitFor()
+      if (index === 4) assert.equal(JSON.parse(result.content).text, '点击成功')
+    }
+    await decision.getByText('允许一次').click()
+  }
+  await page.locator('.answer').getByText(/本地页面检查完成/).waitFor()
+  await page.getByText('当前 · 临时').waitFor()
+  const snapshot = JSON.parse(requests.at(-1).messages.at(-1).content[0].content)
+  assert.equal(snapshot.title, title)
+  assert.match(snapshot.url, /\?demo=1#top$/)
+  assert(!snapshot.url.includes(project))
+  await page.locator('.ws-tabs').getByText('文件').click()
+  await page.locator('.tree').getByText('输出', { exact: true }).first().click()
+  await page.locator('.tree').getByText('demo page.html').first().click()
+  await page.getByText('在内置浏览器打开', { exact: true }).click()
+  await page.locator('.browser-tab.selected').getByText(title).waitFor()
+  assert.equal(await page.locator('.browser-tab').count(), 2)
+  const address = page.getByLabel('网址')
+  for (const [bad, reason] of [['file:///etc/test.html', /只能预览/], ['输出/missing.html', /无法预览/], ['../test.html', /只能预览/]]) {
+    await address.fill(bad)
+    await address.press('Enter')
+    await page.locator('.browser-error').getByText(reason).waitFor()
+    assert.equal(await page.locator('.browser-tab').count(), 2)
+  }
+  await page.locator('.log .delivery').getByText('浏览器打开', { exact: true }).click()
+  await page.locator('.browser-tab').nth(2).getByText(title).waitFor()
 })

@@ -41,7 +41,7 @@ export function firstLine(text: string, max = 160): string {
 }
 
 export function projectLabel(cwd: string, managed: string): string {
-  if (cwd === managed || cwd.startsWith(managed + sep)) return "临时工作区"
+  if (cwd === managed || cwd.startsWith(managed + sep)) return "无项目"
   return basename(cwd) || "工作区"
 }
 

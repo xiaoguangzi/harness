@@ -35,7 +35,7 @@ test("Notification titles include the session and project", () => {
   assert.equal(notificationTitle(payload, ""), "修复登录")
   assert.equal(notificationTitle(parseNotificationPayload({ kind: "error", session_id: "s", title: "", body: "x" }), "harness"), "harness")
   assert.equal(projectLabel("/home/me/project", "/home/me/.harness/workspaces"), "project")
-  assert.equal(projectLabel("/home/me/.harness/workspaces/ws-1", "/home/me/.harness/workspaces"), "临时工作区")
+  assert.equal(projectLabel("/home/me/.harness/workspaces/ws-1", "/home/me/.harness/workspaces"), "无项目")
 })
 
 test("Notification bodies summarize each kind in one short line", () => {

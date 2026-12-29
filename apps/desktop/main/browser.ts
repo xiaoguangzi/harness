@@ -2,12 +2,13 @@ import { BrowserWindow, session, WebContentsView, type Rectangle, type Session, 
 import { randomUUID } from 'node:crypto'
 import WebSocket = require('ws')
 import { pageAction, type Input } from './page'
+import { htmlTarget, previewHandler, previewScheme } from './htmlPreview'
 
 type Profile = 'temporary' | 'workspace' | 'persistent'
 type Tab = { id: string; view: WebContentsView; profile: Profile; run?: string; task?: number;
-  error?: string; used: number; throttled?: boolean;
+  error?: string; used: number; throttled?: boolean; previewFolder?: string;
   pause?: { returned: Promise<boolean>; resolve: (ok: boolean) => void; requested: boolean } }
-type Command = Input & { bounds?: Rectangle; profile?: Profile; id?: string }
+type Command = Input & { bounds?: Rectangle; profile?: Profile; id?: string; path?: string }
 type Download = { id: string; url: string; tab: string; status: string; path?: string; controller?: AbortController }
 type Connection = { url: string; token: string; workspace_id: string }
 // A personal profile can be shared across windows. Its request filter must
@@ -37,7 +38,7 @@ export class BrowserManager {
   private readonly base: string
   private readonly localPort: string
   private readonly resetLayout = () => { this.bounds = undefined; this.layout() }
-  constructor(private window: BrowserWindow, private server: Connection, private contents: WebContents = window.webContents) {
+  constructor(private window: BrowserWindow, private server: Connection, private root: string, private contents: WebContents = window.webContents) {
     this.base = server.url + '/api/workspaces/' + server.workspace_id + '/'
     this.localPort = new URL(server.url).port
     localPorts.add(this.localPort)
@@ -74,7 +75,7 @@ export class BrowserManager {
       if (!this.closed) setTimeout(() => this.connect(), 750)
     })
     socket.on('message', async raw => {
-      const { id, method, run, task, params, keep } = JSON.parse(raw.toString())
+      const { id, method, run, task, params, keep, cwd } = JSON.parse(raw.toString())
       if (method === 'end') {
         this.runFocus.delete(run)
         for (const tab of this.tabs.values()) {
@@ -96,7 +97,7 @@ export class BrowserManager {
         return
       }
       const reply = (data: object) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, ...data })) }
-      try { reply({ result: await this.command(params, run, task) }) }
+      try { reply({ result: await this.command(params, run, task, cwd) }) }
       catch (e) { reply({ error: String(e).slice(0, 512) }) }
     })
   }
@@ -111,6 +112,10 @@ export class BrowserManager {
     ses.setDisplayMediaRequestHandler((_req, reply) => reply({}))
     ses.webRequest.onBeforeRequest((req, done) => {
       const url = new URL(req.url)
+      if (url.protocol === previewScheme + ':') {
+        const source = req.initiatorOrigin
+        return done({ cancel: !key.startsWith('temp-') || (source !== undefined && source !== previewScheme + '://local') })
+      }
       done({ cancel: !['https:', 'http:', 'blob:', 'data:', 'ws:', 'wss:', 'about:'].includes(url.protocol)
         || localPorts.has(url.port) && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) })
     })
@@ -208,6 +213,7 @@ export class BrowserManager {
     if (tab.profile === 'temporary') {
       const key = 'temp-' + tab.id
       const ses = this.profiles.get(key)
+      if (tab.previewFolder !== undefined) ses?.protocol.unhandle(previewScheme)
       ses?.removeListener('will-download', this.requestDownload)
       if (ses) { ses.webRequest.onBeforeRequest(null); void ses.clearData().catch(() => {}) }
       this.profiles.delete(key)
@@ -234,7 +240,10 @@ export class BrowserManager {
     wc.once('destroyed', () => { if (this.tabs.has(tab.id)) this.close(tab) })
     wc.setWindowOpenHandler(() => ({ action: 'deny' }))
     wc.on('will-attach-webview', e => e.preventDefault())
-    wc.on('will-frame-navigate', e => { try { address(e.url) } catch { e.preventDefault() } })
+    wc.on('will-frame-navigate', e => {
+      if (tab.previewFolder !== undefined && e.url.startsWith(previewScheme + '://local/')) return
+      try { address(e.url) } catch { e.preventDefault() }
+    })
     wc.on('will-redirect', e => { try { address(e.url) } catch { e.preventDefault() } })
     wc.on('did-fail-load', (_e, code, message, _url, main) => { if (main && code !== -3) tab.error = message })
     wc.on('did-start-navigation', e => { if (e.isMainFrame) delete tab.error })
@@ -264,7 +273,7 @@ export class BrowserManager {
     return { active, tabs, downloads: this.downloads.map(({ id, url, status, path }) => ({ id, url, status, path })) }
   }
 
-  async command(input: Command, run?: string, task?: number): Promise<unknown> {
+  async command(input: Command, run?: string, task?: number, cwd?: string): Promise<unknown> {
     const { action } = input
     if (!run && action === 'layout') {
       const rect = input.bounds
@@ -298,11 +307,17 @@ export class BrowserManager {
       }
     }
     if (action === 'tabs') return this.state(run)
+    const preview = action === 'open' || action === 'navigate' ? htmlTarget(input, this.root, cwd) : undefined
     if (action === 'open') {
-      const url = run || input.url ? address(input.url) : undefined
+      const url = preview?.url ?? (run || input.url ? address(input.url) : undefined)
       if (input.profile && !['temporary', 'workspace', 'persistent'].includes(input.profile)) throw Error('未知浏览配置')
-      const tab = this.open(run ? 'temporary' : input.profile || 'temporary', run, task)
-      if (url) await this.navigate(tab, url)
+      const tab = this.open(run || preview ? 'temporary' : input.profile || 'temporary', run, task)
+      try {
+        if (url) await this.navigate(tab, url, preview?.folder)
+      } catch (error) {
+        if (preview && this.tabs.has(tab.id)) this.close(tab)
+        throw error
+      }
       return this.state(run)
     }
     const tab = this.tabs.get(input.tab || this.state(run).active || '')
@@ -339,7 +354,7 @@ export class BrowserManager {
         if (!await promise) throw Error('标签已关闭')
         return { resumed: true }
       }
-      case 'navigate': await this.navigate(tab, address(input.url)); break
+      case 'navigate': await this.navigate(tab, preview?.url ?? address(input.url), preview?.folder); break
       case 'back': if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack(); break
       case 'forward': if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward(); break
       case 'reload': wc.reload(); break
@@ -358,10 +373,23 @@ export class BrowserManager {
     return this.state(run)
   }
 
-  private async navigate(tab: Tab, url: string) {
+  private async navigate(tab: Tab, url: string, folder?: string) {
     const wc = tab.view.webContents
+    if (folder !== undefined) {
+      if (tab.profile !== 'temporary' || (tab.previewFolder !== undefined && tab.previewFolder !== folder)) {
+        throw Error('请用 open 在新的临时标签中打开该 HTML 文件')
+      }
+      if (tab.previewFolder === undefined) {
+        wc.session.protocol.handle(previewScheme, previewHandler(folder, this.base, this.server.token))
+        tab.previewFolder = folder
+      }
+    }
     const timer = setTimeout(() => { if (!wc.isDestroyed()) wc.stop() }, 30000)
-    try { await wc.loadURL(url) } catch (e) { if (!wc.isDestroyed()) tab.error = String(e).slice(0, 240); throw e }
+    try { await wc.loadURL(url) } catch (e) {
+      const error = folder === undefined ? e : Error('无法预览 HTML，请检查工作区路径、文件大小和符号链接')
+      if (!wc.isDestroyed()) tab.error = String(error).slice(0, 240)
+      throw error
+    }
     finally { clearTimeout(timer) }
   }
 }
