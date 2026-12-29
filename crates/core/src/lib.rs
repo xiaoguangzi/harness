@@ -12,5 +12,6 @@ pub mod session;
 pub mod settings;
 pub mod setup;
 pub mod subagent;
+pub mod temp_gc;
 pub mod tools;
 pub mod util;

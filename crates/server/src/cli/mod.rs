@@ -75,6 +75,7 @@ pub async fn run(
     prompt: Option<Vec<String>>,
     env: &mut Env,
     out: Output,
+    worktree: Option<serde_json::Value>,
 ) -> Result<ExitCode> {
     let (resume, args) = session::parse_args(args)?;
     let (format, args) = json::parse_flag(args)?;
@@ -109,6 +110,9 @@ pub async fn run(
     let mut recorder = Store::default_location().map(|store| Recorder::new(store, cwd));
     if let Some(rec) = &recorder {
         rec.set_tool_mode(Some(crate::tools::ToolMode::Full.as_str().into()));
+        if worktree.is_some() {
+            rec.set_worktree(worktree);
+        }
         sessions::attach(agent, rec);
     }
     let one_shot = !args.is_empty();

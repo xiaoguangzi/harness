@@ -737,14 +737,33 @@ fn task_items(view: &View, running_only: bool) -> Vec<(String, Item)> {
         if let Some(worktree) = s["worktree"].as_object() {
             let branch = worktree["branch"].as_str().unwrap_or("");
             let dir = worktree["dir"].as_str().unwrap_or("");
+            let kind = if worktree["automatic"] == true {
+                "automatic, "
+            } else {
+                ""
+            };
             item = item.field(
                 "Worktree",
                 if worktree["exists"] == false {
                     format!("{branch} (removed)")
                 } else {
-                    format!("{branch} ({dir})")
+                    format!("{kind}{branch} ({dir})")
                 },
             );
+            if let Some(report) = worktree["report"].as_object() {
+                if let Some(conflicts) = report["conflicts"].as_array().filter(|c| !c.is_empty()) {
+                    let files: Vec<&str> = conflicts.iter().filter_map(|v| v.as_str()).collect();
+                    item = item.field("Merge", format!("potential conflicts: {}", files.join(", ")));
+                } else if report["main_advanced"] == true {
+                    item = item.field(
+                        "Merge",
+                        format!(
+                            "main moved {} commit(s); not merged",
+                            report["main_commits"].as_u64().unwrap_or(0)
+                        ),
+                    );
+                }
+            }
         }
         items.push((id, item));
     }

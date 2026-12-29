@@ -156,6 +156,168 @@ struct Queue {
 struct State {
     next: u64,
     entries: Vec<Entry>,
+    /// Prospective writers per workspace, by requester identity. Multiple
+    /// calls of the same agent count once, so an agent never conflicts with
+    /// its own intent.
+    writers: std::collections::HashMap<PathBuf, std::collections::HashMap<String, usize>>,
+    conflicts: std::collections::VecDeque<Conflict>,
+}
+
+#[derive(Clone, Debug)]
+struct Conflict {
+    at: Instant,
+    dir: PathBuf,
+    /// The file the stale read or refused write named; background waits have
+    /// none and are never "same-file repeated conflicts".
+    file: Option<PathBuf>,
+    /// Requester identity: session/agent when known, else the owner.
+    actor: String,
+}
+
+fn actor(requester: &Requester) -> String {
+    match (&requester.session, &requester.agent) {
+        (Some(session), Some(agent)) => format!("{session}/{agent}"),
+        (Some(session), None) => session.clone(),
+        (None, Some(agent)) => agent.clone(),
+        (None, None) => requester.owner.clone(),
+    }
+}
+
+/// A prospective writer is visible even before the model has emitted its
+/// first tool. This signal never grants access or blocks the actual queue.
+pub struct WriteIntent {
+    queue: Arc<Queue>,
+    dir: PathBuf,
+    actor: String,
+    pub conflict: Option<&'static str>,
+}
+
+impl Drop for WriteIntent {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock().unwrap();
+        if let Some(actors) = state.writers.get_mut(&self.dir) {
+            if let Some(count) = actors.get_mut(&self.actor) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    actors.remove(&self.actor);
+                }
+            }
+            if actors.is_empty() {
+                state.writers.remove(&self.dir);
+            }
+        }
+    }
+}
+
+fn canonical_dir() -> PathBuf {
+    let dir = super::workdir::get();
+    dir.canonicalize().unwrap_or(dir)
+}
+
+/// A short bounded history of failed acquisitions and stale edit checks.
+/// Prefer a new checkout after repeated conflicts between different
+/// requesters on the same file. One agent's own stale read does not count.
+pub fn record_conflict(file: Option<&Path>, requester: &Requester) {
+    let dir = canonical_dir();
+    scheduler().record_conflict(dir, file.map(Path::to_owned), actor(requester));
+}
+
+pub fn reserve_writer() -> WriteIntent {
+    reserve_writer_at(&canonical_dir(), Requester::new("workspace operation"))
+}
+
+/// Reserves a prospective-writer signal for an explicit checkout directory,
+/// for callers whose context has no task-local working directory (or that
+/// capture it before entering a worktree).
+pub fn reserve_writer_at(dir: &Path, requester: Requester) -> WriteIntent {
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    scheduler().reserve_writer(canonical, requester)
+}
+
+fn claims_write_in(claim: &Claim, dir: &Path) -> bool {
+    match claim {
+        Claim::Workspace(root, true) => root == dir,
+        Claim::Named(key) => key
+            .strip_prefix("file:")
+            .is_some_and(|p| Path::new(p).starts_with(dir)),
+        _ => false,
+    }
+}
+
+/// Whether the bounded history holds repeated conflicts on one file in
+/// `dir` from at least two different requesters within the window.
+fn repeated_file_conflict(
+    conflicts: &std::collections::VecDeque<Conflict>,
+    dir: &Path,
+) -> bool {
+    let mut by_file: std::collections::HashMap<&Path, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
+    for conflict in conflicts {
+        if conflict.dir != dir {
+            continue;
+        }
+        let Some(file) = &conflict.file else {
+            continue;
+        };
+        let actors = by_file.entry(file.as_path()).or_default();
+        actors.insert(conflict.actor.as_str());
+    }
+    by_file.values().any(|actors| actors.len() >= 2)
+}
+
+impl Scheduler {
+    fn record_conflict(&self, dir: PathBuf, file: Option<PathBuf>, actor: String) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.conflicts.len() == 128 {
+            state.conflicts.pop_front();
+        }
+        state.conflicts.push_back(Conflict {
+            at: Instant::now(),
+            dir,
+            file,
+            actor,
+        });
+    }
+
+    fn reserve_writer(&self, dir: PathBuf, requester: Requester) -> WriteIntent {
+        let me = actor(&requester);
+        let mut state = self.0.state.lock().unwrap();
+        state
+            .conflicts
+            .retain(|conflict| conflict.at.elapsed() < Duration::from_secs(30));
+        let parallel = state
+            .writers
+            .get(&dir)
+            .is_some_and(|actors| actors.keys().any(|actor| actor != &me));
+        let active = state.entries.iter().any(|entry| {
+            actor(&entry.requester) != me
+                && entry
+                    .claims
+                    .iter()
+                    .any(|claim| claims_write_in(claim, &dir))
+        });
+        let conflict = if parallel {
+            Some("parallel_writer")
+        } else if active {
+            Some("active_write")
+        } else if repeated_file_conflict(&state.conflicts, &dir) {
+            Some("repeated_conflict")
+        } else {
+            None
+        };
+        *state
+            .writers
+            .entry(dir.clone())
+            .or_default()
+            .entry(me.clone())
+            .or_default() += 1;
+        WriteIntent {
+            queue: self.0.clone(),
+            dir,
+            actor: me,
+            conflict,
+        }
+    }
 }
 
 struct Entry {
@@ -348,6 +510,18 @@ impl Scheduler {
             .unwrap()
     }
 
+    /// The requester that holds this ticket, for recording a conflict
+    /// without keeping an owned actor string across the wait.
+    fn actor_of(&self, guard: &Guard) -> Option<String> {
+        let (queue, id) = guard.0.as_ref()?;
+        let state = queue.state.lock().unwrap();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.id == *id)
+            .map(|entry| actor(&entry.requester))
+    }
+
     pub async fn acquire_within(
         &self,
         access: Access,
@@ -392,6 +566,9 @@ impl Scheduler {
             if let (Some(background), Some(patience)) = (&blocker.background, patience) {
                 let end = *deadline.get_or_insert_with(|| Instant::now() + patience);
                 if Instant::now() >= end {
+                    if let Some(requester) = self.actor_of(&guard) {
+                        self.record_conflict(canonical_dir(), None, requester);
+                    }
                     if background.starts_with("mcp_") {
                         return Err(format!(
                             "Not run: {} is held by background MCP task {background} ({}). Wait for a confirmed remote result before retrying. A cancellation request alone does not release the resource.",
@@ -535,6 +712,51 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("condition not reached");
+    }
+
+    #[test]
+    fn writer_intents_are_atomic_scoped_and_do_not_grant_access() {
+        let scheduler = sched();
+        let root = test_dir("intents");
+        let other = test_dir("isolated");
+        let a = || Requester::new("agent-a");
+        let b = || Requester::new("agent-b");
+        let first = scheduler.reserve_writer(root.clone(), a());
+        assert!(first.conflict.is_none());
+        assert_eq!(
+            scheduler.reserve_writer(root.clone(), a()).conflict,
+            None,
+            "concurrent intents of one agent do not conflict with themselves"
+        );
+        assert_eq!(
+            scheduler.reserve_writer(root.clone(), b()).conflict,
+            Some("parallel_writer")
+        );
+        assert!(scheduler.reserve_writer(other, b()).conflict.is_none());
+        assert_eq!(queued_len(&scheduler), 0);
+        drop(first);
+        let guard = submit_at(&scheduler, Some(&root), Access::Workspace, "compiler");
+        assert_eq!(
+            scheduler.reserve_writer(root.clone(), a()).conflict,
+            Some("active_write")
+        );
+        drop(guard);
+        // Same agent's own repeated stale edit on one file is not contention.
+        scheduler.record_conflict(root.clone(), Some(root.join("a")), actor(&a()));
+        scheduler.record_conflict(root.clone(), Some(root.join("a")), actor(&a()));
+        assert!(scheduler.reserve_writer(root.clone(), a()).conflict.is_none());
+        // Background waits carry no file and never count as repeated file conflict.
+        scheduler.record_conflict(root.clone(), None, actor(&a()));
+        scheduler.record_conflict(root.clone(), None, actor(&b()));
+        assert!(scheduler.reserve_writer(root.clone(), a()).conflict.is_none());
+        // Conflicts from two different requesters on the same file do.
+        scheduler.record_conflict(root.clone(), Some(root.join("b")), actor(&a()));
+        assert!(scheduler.reserve_writer(root.clone(), b()).conflict.is_none());
+        scheduler.record_conflict(root.clone(), Some(root.join("b")), actor(&b()));
+        assert_eq!(
+            scheduler.reserve_writer(root, b()).conflict,
+            Some("repeated_conflict")
+        );
     }
 
     #[test]

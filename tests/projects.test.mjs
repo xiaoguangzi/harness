@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, readFile, readdir, rename, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { test } from "node:test"
 import { desktop, serve, respond, request, configure, respondToTitle } from "./support/desktop.mjs"
@@ -195,4 +195,146 @@ test("Projects stay in one window with isolated drafts, live tasks, editors and 
     }
     throw error
   }
+})
+
+test("Work outside a project keeps drafts, files and resumable history separate", { timeout: 90000 }, async t => {
+  const { home, start } = await desktop(t, "outside")
+  const project = join(home, "MyRepo")
+  const managed = join(home, ".harness", "workspaces")
+  await mkdir(project)
+  await writeFile(join(project, "AGENTS.md"), "PROJECT_ONLY_INSTRUCTION")
+  const messages = []
+  const gateway = await serve(t, async (req, res) => {
+    let data = ""
+    for await (const chunk of req) data += chunk
+    if (respondToTitle(res, JSON.parse(data))) return
+    messages.push(data)
+    respond(res, "项目外回答")
+  })
+  let { app, page } = await start(project)
+  const chat = page => page.locator(".composer textarea")
+  const button = (page, name) => page.getByRole("button", { name, exact: true })
+  async function outside(page) {
+    page.setDefaultTimeout(8000)
+    await page.locator(".current-project").getByText("无项目", { exact: true }).waitFor()
+    await page.waitForFunction(() => document.hasFocus())
+    assert.equal(await page.locator(".context-more").count(), 0)
+    const cwd = (await request(page, "/api/info")).body.cwd
+    assert.equal(cwd.startsWith(managed + "/"), true)
+    assert.deepEqual((await request(page, "/desktop/projects")).body, [{ path: project, name: "MyRepo" }])
+    return cwd
+  }
+  await configure(page, gateway)
+  await chat(page).fill("项目草稿")
+  await page.locator(".context-project summary").click()
+  await page.locator(".context-project input:focus").waitFor()
+  await page.locator(".context-project input").fill("不存在")
+  await page.getByText("没有匹配的项目").waitFor()
+  const created = app.waitForEvent("window", { timeout: 10000 })
+  await button(page, "不在项目中工作").click()
+  const first = await created
+  assert.equal(await outside(first), join(managed, ".draft"))
+  assert.deepEqual(await readdir(managed), [".draft"])
+  assert.equal(await chat(first).inputValue(), "")
+  await chat(first).fill("单独聊天")
+  await first.locator(".brand-menu summary").click()
+  const search = first.locator(".brand-menu input")
+  await search.fill("myrepo")
+  await search.press("Enter")
+  await page.waitForFunction(() => document.hasFocus())
+  assert.equal(await chat(page).inputValue(), "项目草稿")
+  await page.locator(".brand-menu summary").click()
+  await button(page, "不在项目中工作").click()
+  await first.waitForFunction(() => document.hasFocus())
+  assert.equal(await chat(first).inputValue(), "单独聊天")
+  await first.locator('input[type="file"]').setInputFiles({ name: "outside.txt", mimeType: "text/plain", buffer: Buffer.from("outside only") })
+  await first.getByLabel("发送", { exact: true }).click()
+  await first.locator(".answer").getByText("项目外回答").waitFor()
+  const cwd = await outside(first)
+  assert.match(cwd.slice(managed.length), /^\/chat-[0-9a-f-]{36}$/)
+  assert.equal(await readFile(join(cwd, "inputs", "outside.txt"), "utf8"), "outside only")
+  await assert.rejects(readFile(join(project, "inputs", "outside.txt")), { code: "ENOENT" })
+  assert.ok(messages.length)
+  assert.ok(messages.every(data => !data.includes("PROJECT_ONLY_INSTRUCTION") && !data.includes("项目草稿")))
+  const next = app.waitForEvent("window", { timeout: 10000 })
+  await button(first, "新建任务").click()
+  const second = await next
+  const nextDir = await outside(second)
+  assert.notEqual(nextDir, cwd)
+  await assert.rejects(readFile(join(nextDir, "inputs", "outside.txt")), { code: "ENOENT" })
+  await second.locator("nav .session").filter({ hasText: "单独聊天" }).waitFor()
+  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), 1)
+  await app.close()
+  ;({ app, page } = await start())
+  await outside(page)
+  const opening = app.waitForEvent("window", { timeout: 10000 })
+  await page.locator(".project-row .project").getByText("MyRepo").click()
+  const repo = await opening
+  await repo.locator(".current-project").getByText("MyRepo").waitFor()
+  const reopened = app.waitForEvent("window", { timeout: 10000 })
+  await repo.locator("nav .session").filter({ hasText: "单独聊天" }).click()
+  const restored = await reopened
+  assert.equal(await outside(restored), cwd)
+  await restored.locator(".answer").getByText("项目外回答").waitFor()
+  await restored.locator(".project-row.current .session-row").filter({ hasText: "单独聊天" }).hover()
+  await restored.locator(".project-row.current").getByTitle("归档会话", { exact: true }).click()
+  await page.waitForFunction(() => document.hasFocus())
+  assert.notEqual(await outside(page), cwd)
+  await button(page, "已归档会话").click()
+  const archived = page.locator("nav .session").filter({ hasText: "单独聊天" })
+  await archived.waitFor()
+  assert.equal(await readFile(join(cwd, "inputs", "outside.txt"), "utf8"), "outside only")
+  await symlink(project, join(cwd, "project-link"))
+  await archived.click()
+  await restored.waitForFunction(() => document.hasFocus())
+  await restored.locator(".answer").getByText("项目外回答").waitFor()
+  const id = (await request(restored, "/api/sessions")).body[0].id
+  const fork = await request(restored, "/api/sessions/" + id + "/fork", {})
+  assert.equal(fork.status, 200)
+  const removedFork = await request(restored, "/api/sessions/" + fork.body.session_id, undefined, "DELETE")
+  assert.equal(removedFork.status, 200)
+  assert.equal(await readFile(join(cwd, "inputs", "outside.txt"), "utf8"), "outside only")
+  const deleted = await request(restored, "/api/sessions/" + id, undefined, "DELETE")
+  assert.equal(deleted.status, 200)
+  await assert.rejects(stat(cwd), { code: "ENOENT" })
+  assert.equal(await readFile(join(project, "AGENTS.md"), "utf8"), "PROJECT_ONLY_INSTRUCTION")
+  await page.waitForFunction(() => document.hasFocus())
+})
+
+test("A clean launch needs no folder and repeated new chat reuses the empty draft", { timeout: 30000 }, async t => {
+  const { home, start } = await desktop(t, "empty")
+  const { page, app } = await start()
+  await page.locator(".context-project summary").getByText("无项目").waitFor()
+  assert.equal((await request(page, "/api/info")).body.cwd, join(home, ".harness", "workspaces", ".draft"))
+  assert.deepEqual((await request(page, "/desktop/projects")).body, [])
+  await page.locator(".context-project summary").click()
+  await page.locator('.context-project button[aria-current="true"]').filter({ hasText: "不在项目中工作" }).waitFor()
+  await page.keyboard.press("Escape")
+  await page.locator(".composer textarea").fill("保留草稿")
+  await Promise.all([request(page, "/desktop/new", {}), request(page, "/desktop/new", {})])
+  assert.equal(app.windows().length, 1)
+  assert.equal(await page.locator(".composer textarea").inputValue(), "保留草稿")
+  await app.close()
+  const restarted = await start()
+  await restarted.page.locator(".context-project summary").getByText("无项目").waitFor()
+  assert.deepEqual(await readdir(join(home, ".harness", "workspaces")), [".draft"])
+})
+
+test("Chat folder cleanup ignores legacy folders, replacement directories and links", async t => {
+  const { ChatFolders } = await import("../apps/desktop/main/chatFolders.ts")
+  const { home } = await desktop(t, "chat-ownership")
+  const folders = new ChatFolders(home, join(home, "ownership"))
+  const legacy = join(home, "default")
+  await mkdir(legacy)
+  await writeFile(join(legacy, "keep.txt"), "keep")
+  const draft = await folders.draft(() => false)
+  const owned = await folders.promote(draft)
+  await rename(owned, join(home, "moved"))
+  await symlink(legacy, owned)
+  assert.equal(await folders.remove(owned), false)
+  await unlink(owned)
+  await mkdir(owned)
+  assert.equal(await folders.remove(owned), false)
+  assert.equal(await folders.remove(legacy), false)
+  assert.equal(await readFile(join(legacy, "keep.txt"), "utf8"), "keep")
 })

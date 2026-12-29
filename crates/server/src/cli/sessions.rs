@@ -349,6 +349,14 @@ pub(super) fn attach(agent: &mut Agent, rec: &Recorder) {
 
 /// Saves the conversation and its checkpoints.
 pub(super) fn save(agent: &Agent, rec: &mut Recorder, out: &Output) {
+    rec.seed_setup(
+        agent.system(),
+        agent.tools().names().map(str::to_owned).collect(),
+        agent
+            .client()
+            .effort_override()
+            .map(|e| e.as_str().to_string()),
+    );
     if let Err(e) = rec
         .save(&agent.conversation(), agent.model())
         .and_then(|()| agent.file_history().save())

@@ -622,9 +622,22 @@ pub(super) fn tasks(
             .filter(|worktree| worktree["exists"] != false)
         {
             info.push(format!(
-                "worktree {}",
-                worktree["branch"].as_str().unwrap_or("")
+                "worktree {}{}",
+                worktree["branch"].as_str().unwrap_or(""),
+                if worktree["automatic"] == true {
+                    " (automatic)"
+                } else {
+                    ""
+                }
             ));
+            if let Some(conflicts) = worktree["report"]["conflicts"]
+                .as_array()
+                .filter(|c| !c.is_empty())
+            {
+                info.push(format!("{} merge conflict(s)", conflicts.len()));
+            } else if worktree["report"]["main_advanced"] == true {
+                info.push("main moved".into());
+            }
         }
         if let Some(last) = s["last_call"].as_str().filter(|_| status == "running") {
             info.push(format!("latest {}", text::printable(last)));

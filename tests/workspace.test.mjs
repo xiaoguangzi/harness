@@ -83,7 +83,7 @@ test("Workspace → CSV attachment → approved chart and report → snapshots, 
     assert.equal(calls.length, 4)
     assert.match(JSON.stringify(calls[0].messages), /East,32/)
     assert.match(await readFile(join(project, "outputs/report.md"), "utf8"), /合计 87/)
-    assert.equal(await preview.locator("table").count(), 1)
+    await page.locator(".path-bar").getByText(/report.md.*v1/).waitFor()
     await page.locator(".log .artifact-card").click()
     await preview.getByText("合计 87").waitFor()
     await page.waitForFunction(() => document.querySelector(".report img")?.naturalWidth === 374)

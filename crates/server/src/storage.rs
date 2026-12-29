@@ -114,6 +114,18 @@ pub fn open(path: &Path, cwd: String) -> Result<Store> {
             [],
         )?;
     }
+    if !columns.iter().any(|name| name == "system") {
+        tx.execute("ALTER TABLE sessions ADD COLUMN system TEXT", [])?;
+    }
+    if !columns.iter().any(|name| name == "tools") {
+        tx.execute("ALTER TABLE sessions ADD COLUMN tools TEXT", [])?;
+    }
+    if !columns.iter().any(|name| name == "effort") {
+        tx.execute("ALTER TABLE sessions ADD COLUMN effort TEXT", [])?;
+    }
+    if !columns.iter().any(|name| name == "worktree") {
+        tx.execute("ALTER TABLE sessions ADD COLUMN worktree TEXT", [])?;
+    }
     // Trajectories are stored separately from the conversation, so an older
     // session simply has none. Keep the snapshot transaction above as the
     // schema's commit point, and bring existing databases up in place here.
@@ -136,12 +148,16 @@ fn meta(row: &Row<'_>) -> rusqlite::Result<Meta> {
         let value: i64 = row.get(key)?;
         u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
     };
+    let tools: Option<String> = row.get("tools")?;
     Ok(Meta {
         id: row.get("id")?,
         archived: row.get("archived")?,
         cwd: row.get("cwd")?,
         title: row.get("title")?,
         model: row.get("model")?,
+        system: row.get("system")?,
+        tools: tools.and_then(|text| serde_json::from_str(&text).ok()),
+        effort: row.get("effort")?,
         tool_mode: row.get("tool_mode")?,
         browser_mode: row.get("browser_mode")?,
         project_id: row.get("project_id")?,
@@ -153,6 +169,9 @@ fn meta(row: &Row<'_>) -> rusqlite::Result<Meta> {
         updated: natural("updated")?,
         messages: natural("messages")? as usize,
         elapsed: natural("elapsed")?,
+        worktree: row
+            .get::<_, Option<String>>("worktree")?
+            .and_then(|text| serde_json::from_str(&text).ok()),
     })
 }
 
@@ -168,14 +187,16 @@ impl Sqlite {
         ensure!(m.cwd == self.cwd, "session belongs to another workspace");
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
+        let tools = m.tools.as_ref().map(serde_json::to_string).transpose()?;
         let changed = tx.execute(
-            "INSERT INTO sessions(id,cwd,title,model,created,updated,messages,elapsed,tool_mode,browser_mode,project_id,orchestrator,parent_session_id,interrupted)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            "INSERT INTO sessions(id,cwd,title,model,created,updated,messages,elapsed,tool_mode,browser_mode,project_id,orchestrator,parent_session_id,interrupted,system,tools,effort,worktree)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
             title=excluded.title, model=excluded.model, updated=excluded.updated,
             messages=excluded.messages, elapsed=excluded.elapsed, tool_mode=excluded.tool_mode,
             browser_mode=excluded.browser_mode, project_id=excluded.project_id,
             orchestrator=excluded.orchestrator, parent_session_id=excluded.parent_session_id,
-            interrupted=excluded.interrupted WHERE cwd=excluded.cwd",
+            interrupted=excluded.interrupted, system=excluded.system, tools=excluded.tools,
+            effort=excluded.effort, worktree=excluded.worktree WHERE cwd=excluded.cwd",
             params![
                 m.id,
                 m.cwd,
@@ -190,7 +211,11 @@ impl Sqlite {
                 m.project_id,
                 m.orchestrator,
                 m.parent_session_id,
-                m.interrupted
+                m.interrupted,
+                m.system,
+                tools,
+                m.effort,
+                m.worktree.as_ref().map(serde_json::to_string).transpose()?
             ],
         )?;
         ensure!(changed == 1, "session id conflict");
@@ -562,6 +587,9 @@ mod trajectory_tests {
             cwd: cwd.into(),
             title: "t".into(),
             model: "m".into(),
+            system: None,
+            tools: None,
+            effort: None,
             tool_mode: None,
             browser_mode: None,
             project_id: None,
@@ -573,6 +601,7 @@ mod trajectory_tests {
             updated: 1,
             messages: 0,
             elapsed: 0,
+            worktree: None,
         }
     }
 
@@ -592,6 +621,23 @@ mod trajectory_tests {
                 &[Message::user(vec![json!({"type": "text", "text": "hi"})])],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn session_setup_round_trips() {
+        let (_dir, path) = temp_db();
+        let store = open(&path, "/w".into()).unwrap();
+        let mut m = meta("setup", "/w");
+        m.system = Some("cached system".into());
+        m.tools = Some(vec!["read".into(), "bash".into()]);
+        m.effort = Some("high".into());
+        let message = Message::user(vec![json!({"type": "text", "text": "hi"})]);
+        store.save(&m, std::slice::from_ref(&message)).unwrap();
+        let (loaded, messages) = store.load("setup").unwrap();
+        assert_eq!(loaded.system, m.system);
+        assert_eq!(loaded.tools, m.tools);
+        assert_eq!(loaded.effort, m.effort);
+        assert_eq!(messages.len(), 1);
     }
 
     #[test]
@@ -719,6 +765,10 @@ mod trajectory_tests {
             assert_eq!(has, 0);
         }
         let store = open(&path, "/w".into()).unwrap();
+        let (old, _) = store.load("old").unwrap();
+        assert!(old.system.is_none());
+        assert!(old.tools.is_none());
+        assert!(old.effort.is_none());
         assert!(store.load_trajectory("old").unwrap().is_empty());
         store.save_trajectory("old", &events()).unwrap();
         assert_eq!(store.load_trajectory("old").unwrap(), events());
@@ -730,5 +780,70 @@ mod trajectory_tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn old_database_gets_worktree_column_and_runtime_worktrees_on_open() {
+        let (_dir, path) = temp_db();
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL,
+                    model TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+                    messages INTEGER NOT NULL, elapsed INTEGER NOT NULL
+                );
+                CREATE TABLE messages (
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL, body TEXT NOT NULL,
+                    PRIMARY KEY(session_id, position)
+                ) WITHOUT ROWID;
+                INSERT INTO sessions VALUES ('old','/w','t','m',1,1,0,0);
+                PRAGMA user_version=1;",
+            )
+            .unwrap();
+        }
+        let store = open(&path, "/w".into()).unwrap();
+        // Older sessions simply have no saved worktree.
+        let (old, _) = store.load("old").unwrap();
+        assert_eq!(old.worktree, None);
+        // Saving a worktree checkout round-trips through the migrated column.
+        let mut with_worktree = meta("work", "/w");
+        with_worktree.worktree = Some(json!({
+            "branch": "harness/auto-1",
+            "dir": "/tmp/worktrees/repo-auto-1",
+            "own_branch": "harness/auto-1",
+            "repo": "/w",
+            "base": "a".repeat(40),
+            "reason": "automatic",
+            "report": {"kept": true, "conflicts": []}
+        }));
+        store
+            .save(
+                &with_worktree,
+                &[Message::user(vec![json!({"type": "text", "text": "hi"})])],
+            )
+            .unwrap();
+        let (loaded, _) = store.load("work").unwrap();
+        assert_eq!(loaded.worktree.as_ref().unwrap()["reason"], "automatic");
+        assert!(loaded.worktree.as_ref().unwrap()["report"].is_object());
+        let db = Connection::open(&path).unwrap();
+        let has: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='runtime_worktrees'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 1);
+        let has_column: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='worktree'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_column, 1);
     }
 }

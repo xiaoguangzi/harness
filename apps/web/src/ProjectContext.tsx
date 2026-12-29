@@ -1,19 +1,18 @@
 import { useEffect, useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Check, ChevronRight, Folder, FolderOpen, FolderPlus, GitBranch, GitFork, Laptop, MoreHorizontal, Plus } from "lucide-react"
+import { Check, ChevronRight, GitBranch, GitFork, Laptop, MoreHorizontal } from "lucide-react"
 import { desktop, type Branch, type RecentProject } from "@harness/sdk"
 import { branchLabel, useBranch } from "./Branches"
-import Menu from "./Menu"
-import { basename } from "./workspace/state"
+import WorkspacePicker from "./WorkspacePicker"
+import { outsideProject } from "./workspace/location"
 
 // The selected project and its checkout, set like Codex's composer bar: the
 // host and the project are always visible above the input, and the overflow
 // menu holds a new worktree toggle and the branch picker.
-export default function ProjectContext({ cwd, projects, onProject, onNewChat, worktree, onWorktree, creating, running }: {
+export default function ProjectContext({ cwd, projects, onProject, worktree, onWorktree, creating, running }: {
   cwd: string
   projects?: RecentProject[]
-  onProject: (path?: string, newChat?: boolean) => Promise<unknown> | void
-  onNewChat: () => void
+  onProject: (path?: string | null, newChat?: boolean) => Promise<unknown> | void
   worktree: boolean
   onWorktree: (value: boolean) => void
   /** Only a new conversation can choose a worktree of its own. */
@@ -21,9 +20,6 @@ export default function ProjectContext({ cwd, projects, onProject, onNewChat, wo
   running: boolean
 }) {
   const client = useQueryClient()
-  const projectName = cwd.endsWith("/.harness/workspaces/default") ? "默认工作区" : basename(cwd) || "工作区"
-  const list = projects ?? []
-  const rows = projects && !list.length ? [{ path: cwd, name: projectName }] : list
   const head = useBranch(cwd, running)
   const state = head.data
   const isRepo = !!(state && (state.branch || state.sha))
@@ -69,7 +65,7 @@ export default function ProjectContext({ cwd, projects, onProject, onNewChat, wo
       document.removeEventListener("keydown", escape)
     }
   }, [more])
-  async function switchTo(path?: string, newChat = false) {
+  async function switchTo(path?: string | null, newChat = false) {
     if (switching) return
     closeMore()
     switchingTo(true)
@@ -90,16 +86,8 @@ export default function ProjectContext({ cwd, projects, onProject, onNewChat, wo
   }
   return <div className="composer-context" ref={root}>
     <span className="context-host"><Laptop size={15}/>此计算机</span>
-    <Menu className="context-project" label={`选择工作区：${projectName}`} title={cwd}
-      trigger={<><Folder size={15}/><span className="truncate">{projectName}</span></>}>
-      <span className="menu-label">{switching ? "正在打开…" : "工作区"}</span>
-      {rows.map(project => <button key={project.path} title={project.path} disabled={switching || project.path === cwd}
-        aria-current={project.path === cwd ? "true" : undefined} onClick={() => switchTo(project.path)}>
-        <Folder size={15}/><span className="truncate">{project.name}</span>{project.path === cwd && <Check size={14}/>}
-      </button>)}
-      <button disabled={switching} onClick={() => switchTo()}><FolderPlus size={15}/>打开其他工作区…</button>
-    </Menu>
-    <div className="context-more-wrap">
+    <WorkspacePicker cwd={cwd} projects={projects} switching={switching} onSelect={path => switchTo(path, creating)}/>
+    {!outsideProject && <div className="context-more-wrap">
       <button ref={trigger} type="button" className="context-more" aria-label="工作区选项" title="工作区选项" aria-expanded={more}
         onClick={() => more ? closeMore() : showMore(true)}><MoreHorizontal size={17}/></button>
       {more && <div className="context-panel" role="dialog" aria-label="工作区选项菜单">
@@ -129,7 +117,7 @@ export default function ProjectContext({ cwd, projects, onProject, onNewChat, wo
             </button>)}
         </div>}
       </div>}
-    </div>
+    </div>}
     {notice && <span role="status" className="context-notice">{notice}</span>}
   </div>
 }

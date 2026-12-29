@@ -120,6 +120,8 @@ async fn run_harness() -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    // Reclaim stale test scratch directories without delaying startup.
+    harness_core::temp_gc::spawn_background_sweep();
     let (plugin_dirs, args) = plugins::parse_flag(args)?;
     let (worktree_flag, args) = subagent::worktree::parse_flag(args)?;
     let mut settings = Settings::load()?;
@@ -195,6 +197,7 @@ async fn run_harness() -> Result<ExitCode> {
     let (primary, args) = subagent::parse_flag(args)?;
     let (sandbox_flag, args) = sandbox::parse_flag(args);
     subagent::worktree::configure(std::mem::take(&mut settings.worktree));
+    subagent::worktree::sweep_abandoned();
     sandbox::init(sandbox_flag, &settings.sandbox).await?;
     // MCP servers connect in the background: the REPL waits for them only
     // once the first prompt is in.
@@ -277,13 +280,26 @@ async fn run_harness() -> Result<ExitCode> {
     if env.mcp_connecting().is_none() {
         env.unknown_agent_tools(&client).iter().for_each(warn);
     }
-    let worktree = if let Some(name) = worktree_flag {
-        let cwd = std::env::current_dir().context("finding the working directory")?;
-        let name = name.unwrap_or_else(crate::session::new_id);
-        Some(subagent::worktree::Worktree::create(&cwd, &name)?)
-    } else {
-        None
-    };
+    let explicit = worktree_flag.as_ref().map(|_| true);
+    let requested_name = worktree_flag.as_ref().and_then(|name| name.clone());
+    let cwd = std::env::current_dir().context("finding the working directory")?;
+    // Judge writers by the final conversation tool registry (including the
+    // `agent` and other tools added after the base set), not just base tools.
+    let (probe, _) = env.conversation(&client);
+    let writer = probe.writes_workspace();
+    let mut allocation = subagent::worktree::WorktreeAllocator::lease(
+        explicit,
+        writer,
+        tools::scheduling::Requester::new("cli"),
+        cwd,
+        requested_name,
+    )
+    .await?;
+    let worktree = allocation.tree.take();
+    let _intent = allocation.take_intent();
+    if let Some(notice) = allocation.notice.take() {
+        eprintln!("{notice}");
+    }
     if let Some(tree) = &worktree {
         eprintln!(
             "Working in git worktree {} (branch `{}`).",
@@ -300,7 +316,8 @@ async fn run_harness() -> Result<ExitCode> {
     if let Some(def) = &env.primary {
         agent.set_profile(def);
     }
-    let run = Box::pin(cli::run(&mut agent, args, prompt, &mut env, out));
+    let worktree_checkout = worktree.as_ref().map(|tree| tree.checkout());
+    let run = Box::pin(cli::run(&mut agent, args, prompt, &mut env, out, worktree_checkout));
     let result = match &worktree {
         Some(tree) => subagent::worktree::scope(tree, run).await,
         None => run.await,
@@ -312,14 +329,30 @@ async fn run_harness() -> Result<ExitCode> {
                 .list()
                 .iter()
                 .any(|subagent| subagent["status"] == "running");
-        let _ = tree.settle(keep);
+        let message = tree.settle(keep);
+        if let Some(report) = tree.report() {
+            if let Some(conflicts) = report["conflicts"].as_array().filter(|c| !c.is_empty()) {
+                let files: Vec<&str> = conflicts.iter().filter_map(Value::as_str).collect();
+                eprintln!(
+                    "Potential merge conflicts with {}{}: {}",
+                    report["main_branch"].as_str().unwrap_or("the main checkout"),
+                    report["main_commits"]
+                        .as_u64()
+                        .filter(|_| report["main_advanced"] == true)
+                        .map(|n| format!(" (advanced {n} commit(s))"))
+                        .unwrap_or_default(),
+                    files.join(", ")
+                );
+            }
+        }
         if tree.dir.exists() {
             eprintln!(
                 "Worktree kept at {} (branch `{}`).",
                 tree.dir.display(),
                 tree.branch
             );
-            eprintln!("Its changes are not in your current checkout; review or merge them there.");
+            eprintln!("{message}");
+            eprintln!("Its changes are not in your current checkout; review or merge them there. Nothing was merged automatically.");
         } else {
             eprintln!("Worktree removed (no changes).");
         }

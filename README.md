@@ -146,6 +146,22 @@ The server starts even without a usable provider, so the first model can be conf
 
 ## Desktop app
 
+### Build a standalone macOS app
+
+Install the Xcode Command Line Tools, Rust, Node.js 24 and pnpm 10. Run these commands at the repository root. The first build downloads dependencies and Electron.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm install:app
+open /Applications/Harness.app
+```
+
+For subsequent updates, quit Harness with `⌘Q` and run `pnpm install:app`. It rebuilds the app, verifies the signature and installs it at `/Applications/Harness.app`. If verification after replacement fails, the installer restores the original. Each successful upgrade keeps only the previous version in `target/backups/<timestamp>/Harness.app`. Reinstalling the same build preserves that backup. Running `cargo clean` removes it.
+
+To build only, run `pnpm build:app`. The output at `target/Harness.app` includes the release Rust server, Electron main process, web UI and production dependencies for the host architecture. It uses the Cargo workspace version and an ad hoc signature without Apple notarization.
+
+`pnpm test:app` rebuilds the app, copies it outside the checkout and launches it with a temporary home directory to check that the UI can reach the bundled Rust server. It also tests installation, backup rotation and rollback in temporary directories. Tests make no model calls and leave the installed app untouched.
+
 ### Electron development build
 
 Use Node.js 24, pnpm 10 and Rust from the repository root. The first launch downloads Electron.
@@ -161,7 +177,9 @@ Under **设置 → 后台运行**, you can disable background operation on windo
 
 On macOS, set `HARNESS_TEST_CHROME` to the executable inside a Chrome for Testing app bundle and run `pnpm test:desktop` to include the live extension test. It uses a temporary browser profile and local test pages. A scripted model gateway alternates reads between Chrome and Electron. The `test:desktop` list also includes `tests/steering.test.mjs`, `tests/runtime.test.mjs`, `tests/runtime-desktop.test.mjs`, `tests/archived-sessions.test.mjs` and the other desktop tests in `package.json`. The protocol, cancellation and replay checks live in `tests/runtime-protocol.test.mjs`. Live model testing requires a separate `HARNESS_TEST_LIVE_MODEL=1` run and consumes provider credits.
 
-The app opens the last workspace used, falling back to the most recently added workspace. A first launch without a workspace starts in the scratch folder `~/.harness/workspaces/default`, which is omitted from the other workspaces list. Run `HARNESS_WORKSPACE="$PWD" pnpm desktop` to work in the current directory. The app reads existing model settings. Adding a provider updates the user configuration and default model; each configured provider has a switch in the model settings that disables it and collapses its model list without deleting its settings. Desktop sessions live in `~/.harness/data.db`. CLI and legacy Web sessions remain in JSONL. See the [migration notes](docs/refactor.md).
+Choose **不在项目中工作** (Work outside a project) from the workspace picker above the composer or in the sidebar. All standalone chats use one root, `~/.harness/workspaces/`. Blank chats reuse a hidden draft area. Starting work creates a session subfolder. Closing or archiving preserves files. Deleting the last conversation using a dedicated subfolder permanently removes its attachments and generated files, so save anything you want to keep first. Reopen a chat under **无项目** (No project) to return to its original folder. Drafts and attachments stay in their original workspace when you switch.
+
+The app remembers your last workspace or No project mode. First launch defaults to No project if no workspace is available. Run `HARNESS_WORKSPACE="$PWD" pnpm desktop` to work in the current directory. The app reads existing model settings. Adding a provider updates the user configuration and default model; each configured provider has a switch in the model settings that disables it and collapses its model list without deleting its settings. Desktop sessions live in `~/.harness/data.db`. CLI and legacy Web sessions remain in JSONL. See the [migration notes](docs/refactor.md).
 
 Switch local workspaces at the top of the sidebar or open a conversation under **其他工作区**. Drafts, running tasks and open files stay with their workspace. Switching workspaces never cancels another workspace's running tasks: busy, retained or recently used workspaces (5-second grace period) are kept, and before releasing an idle workspace the app asks its backend whether it still owns running work (active tasks, calls, processes or MCP tasks). Use `⌘N` for a new chat, `⌘K` to search the current workspace and `⌘B` to toggle the sidebar. Use Ctrl on other platforms. In a Git checkout, the regular chat composer's workspace options let you inspect and switch branches.
 
@@ -173,9 +191,11 @@ Each turn groups thinking, tool calls and progress updates under **执行过程*
 
 When a turn changes files, the reply lists the paths, new files and line counts. Click a filename for its diff or **查看变更** to open the changes tab focused on that turn; the tab also has a turn picker for the whole task's review, including editor saves. Repeated edits count once, from the first version to the last write of that turn. Reviews track workspace writes by file tools such as `write` and `edit`. They exclude Bash, external editors and MCP changes. Older sessions with only pre-edit snapshots show filenames only. Binary files and files over 2 MiB have no text preview.
 
-Open **资料空间** to preview reports, inspect edits or publish versioned local artifacts. Close an open file with the × in the preview header or on its tab; unsaved edits ask for confirmation first. Files dropped into chat are copied and referenced when you send the message. Click a pending file to upload and preview it sooner. Temporary workspaces under `~/.harness/workspaces/` remain on disk after closing. The interactive terminal runs your commands directly on the host. Agent Bash calls require approval unless you turn on full access.
+Open **资料空间** to preview reports, inspect edits or publish versioned local artifacts. Close an open file with the × in the preview header or on its tab; unsaved edits ask for confirmation first. Files dropped into chat are copied and referenced when you send the message. Click a pending file to upload and preview it sooner. The interactive terminal runs your commands directly on the host. Agent Bash calls require approval unless you turn on full access.
 
 Open **浏览器** in the workspace panel to browse HTTP(S) sites. New tabs default to temporary storage. Select **此项目保留** or **跨项目保留** before opening a tab to retain sign-ins for this project or across projects. Review direct file downloads in **下载管理**.
+
+To preview local HTML, choose **在内置浏览器打开** in the file preview, type `outputs/index.html` in the address bar, or ask the agent to open it and check the controls. Workspace HTML paths and matching `file://` URLs open in isolated temporary tabs. Pages can run JavaScript and load static assets such as stylesheets, scripts and images from their directory and its subdirectories. Hidden files, symlinks and files outside the workspace are blocked. For an app with a backend, use its HTTP(S) development server URL.
 
 In **Standard** and **Full**, describe the task directly. The agent prefers the built-in browser for local testing and public pages. It can use the [Chrome extension](#chrome) for existing sign-ins and shared tabs. Both browsers can work in one turn, for example “Compare my shared Chrome tab with localhost:3000.”
 
@@ -184,7 +204,7 @@ Enable **允许自动使用本机 Chrome** in **设置 → 能力**, save and re
 - Send `/chrome Read my shared tab` or `/browser Test my local app` even as the first message. Only the selected browser's tools are available for that turn. The next turn returns to automatic selection.
 - Use `/browser` alone to show the built-in browser and `/chrome` to check connections. In an existing conversation use `/chrome select <instance>` to choose a profile or `/chrome reconnect` to reconnect.
 
-When you ask the agent to open a page in the built-in browser, the current conversation shows it automatically. Enable **跟随 Agent** to watch background browsing too. The agent can only control temporary tabs it created during this turn. After a successful turn, the last page presented to you stays open under your control. Use **接管** to pause browser commands and **交还控制** to resume. Review the page before returning control, since later snapshots or screenshots may be sent to the model.
+When you ask the agent to open a page in the built-in browser, the current conversation shows it automatically. **跟随 Agent** is on by default and shows background tabs and newly published artifacts. Turning it off still allows pages the agent explicitly presents to open. The agent can only control temporary tabs it created during this turn. After a successful turn, the last page presented to you stays open under your control. Use **接管** to pause browser commands and **交还控制** to resume. Review the page before returning control, since later snapshots or screenshots may be sent to the model.
 
 Open **插件** in the sidebar or type `/plugins` to manage skills, MCP connectors and plugin packages together. Use `/skills` or `/mcp` to jump to a filter. All three sources start disabled. Changes apply in the current workspace immediately, with busy tasks switching tools after their current turn. Use **重新加载扩展** or `/reload-plugins` in other open workspaces.
 

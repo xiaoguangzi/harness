@@ -36,6 +36,22 @@ CREATE TABLE IF NOT EXISTS runtime_processes (
     task_id TEXT PRIMARY KEY REFERENCES runtime_tasks(id) ON DELETE CASCADE,
     body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS runtime_worktrees (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    task_id TEXT,
+    repo_root TEXT NOT NULL,
+    dir TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL,
+    owner_pid INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS runtime_worktree_session ON runtime_worktrees(session_id);
 CREATE TABLE IF NOT EXISTS pending_tool_results (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     scope INTEGER NOT NULL,

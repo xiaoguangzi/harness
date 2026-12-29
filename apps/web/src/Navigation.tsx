@@ -2,13 +2,15 @@ import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import {
   Share as CopyIcon, Archive, ArchiveRestore, BookOpen, Bot, CalendarClock, Check, ChevronDown, ChevronLeft, ChevronRight,
-  Layers, CircleAlert, CirclePause, FileDiff, Folder, FolderInput, FolderOpen, FolderPlus, GitFork, GitPullRequest, Globe, LayoutGrid,
+  Layers, CircleAlert, CirclePause, FileDiff, Folder, FolderInput, FolderOpen, FolderPlus, GitFork, GitPullRequest, Globe, LayoutGrid, MessageSquare,
   ListFilter, LoaderCircle, PanelLeft, PanelRight, Pencil, Search, Settings, Sparkles, SquarePen, SquareTerminal, Trash2, X,
 } from "lucide-react"
 import type { Info, RecentProject, Task } from "@harness/sdk"
 import { groupProjects, type Project, type ProjectView } from "./Projects"
-import { api } from "./sessions"
-import { basename, usePanel, type Tab } from "./workspace/state"
+import { api, byCreation } from "./sessions"
+import WorkspacePicker from "./WorkspacePicker"
+import { deletionWarning, outsideProject } from "./workspace/location"
+import { usePanel, type Tab } from "./workspace/state"
 import type { SettingsSection } from "./SettingsDialog"
 import Menu from "./Menu"
 import { clampSidebarWidth, loadSidebarWidth, saveSidebarWidth } from "./sidebar"
@@ -112,14 +114,14 @@ export type SessionAction = "archive" | "restore" | "delete"
 export type BatchResult = { done: number; skipped: number; failed: string[] }
 type Projects = {
   cwd: string
-  /** The default workspace first, then the added projects; undefined until they are read. */
+  /** Only explicitly added folders, in sidebar order. */
   projects: RecentProject[] | undefined
-  switchProject: (path?: string, newWindow?: boolean, session?: string, newChat?: boolean) => void
+  switchProject: (path?: string | null, newWindow?: boolean, session?: string, newChat?: boolean) => void
 }
 
 type Props = Projects & {
   groups: Project[]; project?: ProjectView; creatingProject: boolean
-  entries: Entry[]; conversations: Record<string, Entry[]>; current?: Task; hasWorkspace: boolean; unavailable: boolean
+  entries: Entry[]; outsideChats: Entry[]; conversations: Record<string, Entry[]>; current?: Task; hasWorkspace: boolean; unavailable: boolean
   forkCurrent: () => void; forkEntry?: (entry: Entry) => void; forking?: boolean
   newTask: () => void; newProject: () => void; resume: (entry: Entry) => void; settings: (section?: SettingsSection) => void
   navigate: (delta: number) => void; back: boolean; forward: boolean
@@ -130,9 +132,9 @@ type Props = Projects & {
   onSessionRenamed?: (id: string, title: string) => void
 }
 
-export function Navigation({ groups, project, creatingProject, entries, conversations, current, newTask, newProject, resume, settings, hasWorkspace, unavailable, navigate, back, forward, changeSession, changing, batchSessions, moveSession, forkCurrent, forkEntry, forking, info, onSessionRenamed, ...projects }: Props) {
+export function Navigation({ groups, project, creatingProject, entries, outsideChats, conversations, current, newTask, newProject, resume, settings, hasWorkspace, unavailable, navigate, back, forward, changeSession, changing, batchSessions, moveSession, forkCurrent, forkEntry, forking, info, onSessionRenamed, ...projects }: Props) {
   const { cwd, projects: known, switchProject } = projects
-  const list = known ?? []
+  const rows = known ?? []
   const client = useQueryClient()
   const active = info?.config.active as TitleActive | null | undefined
   const [editing, setEditing] = useState<{ key: string; value: string; error: string; saving: boolean } | null>(null)
@@ -167,11 +169,12 @@ export function Navigation({ groups, project, creatingProject, entries, conversa
   const toggle = () => overlay ? setDrawer(!drawer) : collapse(!collapsed)
   const selectedEntry = entries.find(entry => entry.key === current?.session_id)
   const filtering = searching || runningOnly || archivedOnly
-  const matches = entries.filter(entry => filtering || !entry.project_id).filter(entry => runningOnly ? busy(entry.task) : !!entry.archived === archivedOnly)
-    .filter(entry => entry.title.toLowerCase().includes(filter.trim().toLowerCase()))
+  const recent = outsideProject ? byCreation([...entries, ...outsideChats]) : entries
+  const matches = recent.filter(entry => filtering || !entry.project_id).filter(entry => runningOnly ? busy(entry.task) : !!entry.archived === archivedOnly)
+    .filter(entry => (entry.title ?? "").toLowerCase().includes(filter.trim().toLowerCase()))
   function create() { search(""); find(false); showArchived(false); limit(false); setDrawer(false); newTask() }
   function createProject() { search(""); find(false); showArchived(false); limit(false); showProjectGroups(true); setDrawer(false); newProject() }
-  function openProject(path?: string, newWindow?: boolean, newChat?: boolean) { setDrawer(false); switchProject(path, newWindow, undefined, newChat) }
+  function openProject(path?: string | null, newWindow?: boolean, newChat?: boolean) { setDrawer(false); switchProject(path, newWindow, undefined, newChat) }
   function focusSearch() {
     find(true)
     if (overlay) setDrawer(true)
@@ -206,10 +209,6 @@ export function Navigation({ groups, project, creatingProject, entries, conversa
   })
   const sideToggle = <button className="icon-button sidebar-toggle" aria-label="切换侧栏" title={`切换侧栏 (${mod}B)`} aria-expanded={visible} onClick={toggle}><PanelLeft size={17}/></button>
 
-  const projectName = cwd.endsWith("/.harness/workspaces/default") ? "默认工作区" : basename(cwd) || "工作区"
-  // Only the added projects are listed, in the order they were added, so a switch moves
-  // nothing. The window's own scratch workspace shows only while there is no project at all.
-  const rows = known && !list.length && cwd ? [{ path: cwd, name: projectName }] : list
   // Up to five conversations, or all of them once expanded; a selected one
   // past the fifth takes the last place.
   const shown = (path: string, items: Entry[], all: boolean) => {
@@ -308,7 +307,7 @@ export function Navigation({ groups, project, creatingProject, entries, conversa
   }
   function sessions(path: string, items: Entry[], all = false) {
     return <div className="session-list">
-      {shown(path, items, all).map(entry => sessionRow(entry, path === cwd))}
+      {shown(path, items, all).map(entry => sessionRow(entry, path === cwd && (!entry.cwd || entry.cwd === cwd)))}
       {items.length > 5 && !all && <button className="expand-list" onClick={() => expand(map => ({ ...map, [path]: !map[path] }))}>{expanded[path] ? "收起显示" : "展开显示"}</button>}
       {!items.length && <small>{path === cwd && (filter || runningOnly) ? "没有匹配的会话" : archivedOnly ? "暂无已归档会话" : "暂无会话"}</small>}
     </div>
@@ -353,7 +352,7 @@ export function Navigation({ groups, project, creatingProject, entries, conversa
   async function runGroupAction({ id: projectId, name, entries: items }: Project, action: "archive" | "delete") {
     if (!batchSessions || groupBusy[projectId]) return
     if (action === "delete") {
-      const ok = window.confirm(`删除项目「${name}」的全部 ${items.length} 个会话？\n对话记录、草稿和检查点将永久删除，无法恢复。`)
+      const ok = window.confirm(`删除项目「${name}」的全部 ${items.length} 个会话？\n${deletionWarning}`)
       if (!ok) return
     }
     setGroupBusy(map => ({ ...map, [projectId]: action }))
@@ -412,7 +411,7 @@ export function Navigation({ groups, project, creatingProject, entries, conversa
         }}><Search size={16}/></button>
       </div>
       {searching && <div className="search">
-        <Search size={15}/><input ref={input} aria-label="搜索历史" placeholder="搜索当前工作区的会话" value={filter} onChange={e => search(e.target.value)}
+        <Search size={15}/><input ref={input} aria-label="搜索历史" placeholder={outsideProject ? "搜索无项目聊天" : "搜索当前工作区的会话"} value={filter} onChange={e => search(e.target.value)}
           onKeyDown={e => {
             if (e.key === "Enter" && !e.nativeEvent.isComposing && matches[0]) { setDrawer(false); resume(matches[0]) }
           }}/>
@@ -420,11 +419,7 @@ export function Navigation({ groups, project, creatingProject, entries, conversa
       </div>}
       <div className="sidebar-scroll">
         {!filtering && <div className="workspace-switch">
-          <Menu className="brand-menu" label="选择工作区" title={cwd} trigger={<span className="current-project"><FolderOpen/><span className="truncate">{projectName}</span><ChevronDown/></span>}>
-            <span className="menu-label">工作区</span>
-            {rows.map(row => <button key={row.path} title={row.path} onClick={() => openProject(row.path)}><Folder size={15}/><span className="truncate">{row.name}</span>{row.path === cwd && <Check size={14}/>}</button>)}
-            <button onClick={() => openProject()}><FolderPlus size={15}/>打开其他工作区…</button>
-          </Menu>
+          <WorkspacePicker sidebar cwd={cwd} projects={rows} onSelect={openProject}/>
           <button className="icon-button" title="添加工作区" aria-label="添加工作区" onClick={() => openProject()}><FolderPlus size={16}/></button>
         </div>}
         {!searching && <div className="shortcuts">
@@ -455,6 +450,16 @@ export function Navigation({ groups, project, creatingProject, entries, conversa
           <div className="project-row current" key={cwd}>
             {sessions(cwd, matches, filtering)}
           </div>
+          {!filtering && outsideProject && projectRows(groupProjects(outsideChats), false)}
+          {!filtering && !outsideProject && outsideChats.some(item => !item.archived) && <div className="project-row">
+            <button className="project" onClick={() => openProject(null)}><MessageSquare/>无项目</button>
+            {foldButton("outside", "无项目")}
+            <button className="icon-button project-new-chat" title="新聊天" aria-label="新建无项目聊天" onClick={() => openProject(null)}><SquarePen/></button>
+            {!folded.outside && <>
+              {projectRows(groupProjects(outsideChats), false)}
+              {sessions("outside", outsideChats.filter(item => !item.archived && !item.project_id))}
+            </>}
+          </div>}
           {!filtering && rows.some(row => row.path !== cwd) && <div className="section-heading"><h3>其他工作区</h3></div>}
           {!filtering && rows.filter(row => row.path !== cwd).map(row => {
             const items = (conversations[row.path] || []).filter(item => !item.archived)

@@ -186,6 +186,74 @@ impl TaskStore for JournalDb {
         }))
     }
 
+    fn worktrees(&self) -> Result<Vec<serde_json::Value>> {
+        let db = self.db.lock().unwrap();
+        let mut query = db.prepare("SELECT body FROM runtime_worktrees ORDER BY created_at, id")?;
+        Ok(query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|body| Ok(serde_json::from_str(&body?)?))
+            .collect::<Result<_>>()?)
+    }
+
+    fn save_worktree(&self, lease: &serde_json::Value) -> Result<()> {
+        let id = lease["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("worktree lease without an id")?;
+        let text = |key: &str| lease[key].as_str().unwrap_or_default().to_owned();
+        let session = text("session_id");
+        let repo = text("repo");
+        let dir = text("dir");
+        let branch = text("branch");
+        let base = text("base");
+        let reason = text("reason");
+        let status = lease["status"].as_str().unwrap_or("active").to_owned();
+        ensure!(
+            !session.is_empty()
+                && !repo.is_empty()
+                && !dir.is_empty()
+                && !branch.is_empty()
+                && !base.is_empty(),
+            "incomplete worktree lease"
+        );
+        let now = harness_core::session::now();
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO runtime_worktrees
+                (id,session_id,task_id,repo_root,dir,branch,base_commit,reason,status,owner_pid,created_at,updated_at,body)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET
+                session_id=excluded.session_id, task_id=excluded.task_id,
+                repo_root=excluded.repo_root, dir=excluded.dir,
+                branch=excluded.branch, base_commit=excluded.base_commit,
+                reason=excluded.reason, status=excluded.status,
+                owner_pid=excluded.owner_pid, updated_at=excluded.updated_at,
+                body=excluded.body",
+            params![
+                id,
+                session,
+                lease["task_id"].as_str(),
+                repo,
+                dir,
+                branch,
+                base,
+                reason,
+                status,
+                lease["owner_pid"].as_i64().unwrap_or_default(),
+                lease["created_at"].as_i64().unwrap_or(now as i64),
+                now as i64,
+                serde_json::to_string(lease)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn remove_worktree(&self, id: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM runtime_worktrees WHERE id=?", [id])?;
+        Ok(())
+    }
+
     fn record_result(
         &self,
         session: &str,
@@ -369,4 +437,60 @@ fn append(tx: &Transaction<'_>, event: &TaskEvent) -> Result<()> {
         serde_json::to_string(event)?
     ])?;
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_leases_round_trip_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(include_str!("runtime.sql"))
+            .unwrap();
+        let (writer, _queue) = mpsc::sync_channel(1);
+        let store = JournalDb {
+            db: Arc::new(Mutex::new(connection)),
+            leases: dir.path().join("locks"),
+            cwd: "/w".into(),
+            writer,
+        };
+        let lease = serde_json::json!({
+            "id": "k1",
+            "session_id": "s1",
+            "task_id": "7",
+            "owned_by": "web task 7",
+            "owner_pid": 123,
+            "status": "active",
+            "repo": "/repo",
+            "dir": "/trees/repo-auto-1",
+            "workdir": "/trees/repo-auto-1",
+            "branch": "harness/auto-1",
+            "base": "a".repeat(40),
+            "reason": "automatic",
+            "automatic": true,
+            "report": {"kept": true, "conflicts": ["f.txt"]},
+            "created_at": 100,
+            "updated_at": 100,
+        });
+        assert!(store.worktrees().unwrap().is_empty());
+        store.save_worktree(&lease).unwrap();
+        let saved = store.worktrees().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["session_id"], "s1");
+        assert_eq!(saved[0]["report"]["conflicts"][0], "f.txt");
+        // Updating by the same id replaces the body rather than duplicating.
+        let mut updated = lease.clone();
+        updated["status"] = serde_json::json!("kept");
+        store.save_worktree(&updated).unwrap();
+        let saved = store.worktrees().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["status"], "kept");
+        store.remove_worktree("k1").unwrap();
+        assert!(store.worktrees().unwrap().is_empty());
+    }
 }

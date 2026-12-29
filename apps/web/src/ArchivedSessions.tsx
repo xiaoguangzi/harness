@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { api } from "@harness/sdk"
+import { deletionWarning } from "./workspace/location"
 import type { Session } from "@harness/sdk"
 
 const titleOf = (session: Session) => session.title || "未命名会话"
@@ -71,10 +72,10 @@ export default function ArchivedSessions({ onDeleted }: { onDeleted?: (ids: stri
   async function remove(items: Session[]) {
     if (pending || !items.length) return
     if (items.length === 1) {
-      if (!window.confirm(`删除会话「${titleOf(items[0])}」？\n对话记录、草稿和检查点将永久删除，无法恢复。`)) return
+      if (!window.confirm(`删除会话「${titleOf(items[0])}」？\n${deletionWarning}`)) return
     } else {
       const names = items.slice(0, 5).map(session => `「${titleOf(session)}」`).join("、")
-      if (!window.confirm(`删除选中的 ${items.length} 个已归档会话？\n将删除：${names}${items.length > 5 ? " 等" : ""}。\n对话记录、草稿和检查点将永久删除，无法恢复。`)) return
+      if (!window.confirm(`删除选中的 ${items.length} 个已归档会话？\n将删除：${names}${items.length > 5 ? " 等" : ""}。\n${deletionWarning}`)) return
     }
     setPending(true); setError(""); setNotice("")
     const deleted: string[] = []
@@ -101,7 +102,7 @@ export default function ArchivedSessions({ onDeleted }: { onDeleted?: (ids: stri
     <div className="settings-intro"><h2 id="settings-title">已归档会话</h2><p>当前项目中已归档的会话不再显示在侧栏列表里。可以在这里取消归档，或永久删除不再需要的会话。</p></div>
     <section className="settings-group">
       <div className="settings-section-heading">
-        <div><h3>已归档会话 <span className="settings-count">{archived.length}</span></h3><p>删除会同时移除对话记录、草稿和检查点，无法恢复。</p></div>
+        <div><h3>已归档会话 <span className="settings-count">{archived.length}</span></h3><p>{deletionWarning}</p></div>
         {archived.length > 0 && <div className="settings-actions">
           {selectedItems.length > 0 && <span className="note">已选择 {selectedItems.length} 个</span>}
           <button type="button" disabled={pending || !selectable.length} onClick={toggleAll}>{allSelected ? "取消全选" : "全选"}</button>

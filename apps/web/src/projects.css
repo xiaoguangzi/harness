@@ -132,3 +132,19 @@ dialog.project-history {
 .project-history input { width: 100%; padding: 9px; border: 1px solid var(--line); border-radius: 8px; color: inherit; background: var(--canvas); font: inherit; min-width: 0; }
 .project-history button { flex: none; padding: 6px 10px; border-radius: 7px; }
 .project-history footer { margin-top: 10px; }
+
+.workspace-picker.context-project { min-width: 0; max-width: 60%; }
+.workspace-picker.context-project .popover { top: auto; bottom: calc(100% + 5px); width: 258px; }
+.workspace-picker .popover {
+  display: flex; flex-direction: column; gap: 1px; padding: 6px; border-radius: 16px;
+}
+.workspace-picker .popover button { flex: none; min-height: 32px; border-radius: 10px; }
+.workspace-picker .popover button[aria-current] { background: var(--surface-active); color: var(--text); }
+.workspace-picker .popover .lucide-check { margin-left: auto; }
+.workspace-search {
+  display: flex; align-items: center; gap: 7px; padding: 6px 6px 10px;
+  margin: 0 4px 3px; color: var(--muted); border-bottom: 1px solid var(--line);
+}
+.workspace-search input { min-width: 0; width: 100%; padding: 0; background: transparent; border: none; box-shadow: none; outline: none; color: var(--text); }
+.workspace-search:focus-within { color: var(--text-soft); }
+.workspace-options { overflow-y: auto; min-height: 33px; padding-bottom: 4px; margin-bottom: 3px; border-bottom: 1px solid var(--line); }

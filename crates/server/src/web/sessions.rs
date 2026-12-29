@@ -141,6 +141,7 @@ impl SessionCreate {
             images: Vec::new(),
             title: input["title"].as_str().map(str::to_string),
             worktree: false,
+            isolation: None,
             tool_mode: None,
             browser_mode: None,
             project_id,
@@ -263,6 +264,7 @@ impl crate::tools::Tool for SessionSend {
         let message = super::user_message(
             &self.0,
             prompt,
+            crate::session::now(),
             &task.session_scope,
             &task.files,
             &[],
@@ -356,6 +358,87 @@ impl crate::tools::Tool for SessionWait {
     }
 }
 
+/// Bytes of text one `session_read(full)` result may carry in all. A
+/// session's raw history can include screenshots, documents and nested tool
+/// logs megabytes large; the reader gets the shape of the work, not the payload.
+const SESSION_READ_LIMIT: usize = 24 * 1024;
+/// Bytes one text block, tool result or tool input may show.
+const SESSION_READ_BLOCK: usize = 2 * 1024;
+
+/// The last messages of a session as a compact transcript: no images,
+/// documents or reasoning, and bounded text.
+fn read_excerpt(messages: &[crate::llm::Message]) -> Vec<Value> {
+    let mut left = SESSION_READ_LIMIT;
+    messages
+        .iter()
+        .map(|message| {
+            let mut content = Vec::new();
+            for block in &message.content {
+                match block["type"].as_str().unwrap_or("") {
+                    "text" => {
+                        if let Some(text) = block["text"].as_str() {
+                            content.push(json!({
+                                "type": "text",
+                                "text": excerpt_text(text, &mut left),
+                            }));
+                        }
+                    }
+                    "image" => content.push(json!({"type": "text", "text": "[image omitted]"})),
+                    "document" => {
+                        let title = block["title"].as_str().unwrap_or("document");
+                        content.push(json!({"type": "text", "text": format!("[{title} omitted]")}));
+                    }
+                    "tool_use" => {
+                        let input = json!(block["input"]).to_string();
+                        content.push(json!({
+                            "type": "tool_use",
+                            "name": block["name"],
+                            "input": excerpt_text(&input, &mut left),
+                        }));
+                    }
+                    "tool_result" => {
+                        let text = tool_result_excerpt(&block["content"]);
+                        content.push(json!({
+                            "type": "tool_result",
+                            "tool_use_id": block["tool_use_id"],
+                            "content": excerpt_text(&text, &mut left),
+                            "is_error": block["is_error"] == true,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            json!({"role": message.role, "content": content})
+        })
+        .collect()
+}
+
+fn tool_result_excerpt(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block["type"].as_str() {
+                Some("text") => block["text"].as_str().map(str::to_string),
+                Some("image") => Some("[image omitted]".into()),
+                Some("document") => Some("[document omitted]".into()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn excerpt_text(text: &str, left: &mut usize) -> String {
+    if *left == 0 {
+        return "[omitted]".into();
+    }
+    let cut = crate::tools::truncate(text, (*left).min(SESSION_READ_BLOCK));
+    *left = (*left).saturating_sub(cut.len());
+    cut
+}
+
 struct SessionRead(Shared, Arc<Scope>);
 
 #[async_trait::async_trait]
@@ -365,8 +448,9 @@ impl crate::tools::Tool for SessionRead {
     }
 
     fn description(&self) -> &str {
-        "Read a session's latest reply (or the last messages when full is true). Use it to collect the \
-         results of a session you started in the background."
+        "Read a session's latest reply (or a compact transcript of the last 20 messages when full is true; \
+         images, reasoning and oversized tool results are trimmed). Use it to collect the results of a session \
+         you started in the background."
     }
 
     fn input_schema(&self) -> Value {
@@ -413,14 +497,9 @@ impl crate::tools::Tool for SessionRead {
             );
         };
         task.ensure_loaded(&mut agent);
-        let messages: Vec<Value> = agent
-            .conversation()
-            .iter()
-            .rev()
-            .take(20)
-            .rev()
-            .map(crate::session::message_json)
-            .collect();
+        let history = agent.conversation();
+        let start = history.len().saturating_sub(20);
+        let messages = read_excerpt(&history[start..]);
         output(
             json!({"session_id": session, "status": task.status_str(), "messages": messages})
                 .to_string(),
@@ -1014,6 +1093,7 @@ mod tests {
             agent,
             Forks::default(),
             None,
+            None,
             Some(store),
             BrowserMode::Auto,
             None,
@@ -1271,6 +1351,9 @@ mod tests {
             cwd: ".".into(),
             title: "trajectory test".into(),
             model: "test/model".into(),
+            system: None,
+            tools: None,
+            effort: None,
             tool_mode: None,
             browser_mode: None,
             project_id: Some("p1".into()),
@@ -1282,6 +1365,7 @@ mod tests {
             updated: 2,
             messages: 1,
             elapsed: 3,
+            worktree: None,
         }
     }
 
@@ -1397,6 +1481,33 @@ mod tests {
         assert_eq!(data.events[0]["type"], "tool_call");
         assert_eq!(data.session["live"], true);
         assert_eq!(data.session["status"], "idle");
+    }
+
+    #[test]
+    fn session_read_excerpts_drop_media_reasoning_and_oversized_results() {
+        let messages = vec![
+            crate::llm::Message {
+                role: "assistant",
+                content: vec![
+                    json!({"type": "openai_reasoning", "item": {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "secret thoughts"}]}}),
+                    json!({"type": "tool_use", "id": "t1", "name": "session_read", "input": {"code": "x".repeat(5000)}}),
+                ],
+                source: Some("test/model".into()),
+                at: Some(10),
+            },
+            crate::llm::Message::user(vec![
+                json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A".repeat(200_000)}}),
+                json!({"type": "tool_result", "tool_use_id": "t1", "content": "log ".repeat(200_000), "is_error": false}),
+                json!({"type": "text", "text": "keep this answer"}),
+            ]),
+        ];
+        let excerpt = read_excerpt(&messages);
+        let text = serde_json::to_string(&excerpt).unwrap();
+        assert!(!text.contains("secret thoughts"));
+        assert!(!text.contains("AAAAAAAA"));
+        assert!(text.contains("[image omitted]"));
+        assert!(text.contains("keep this answer"));
+        assert!(text.len() < 40_000, "excerpt too large: {}", text.len());
     }
 }
 

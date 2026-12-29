@@ -1,21 +1,37 @@
 import { app, BrowserWindow, dialog, Menu, nativeTheme, net, protocol, session, shell, WebContentsView, type WebContents } from "electron"
 import { spawn } from "node:child_process"
+import { rmSync } from "node:fs"
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
+import { setTimeout as delay } from "node:timers/promises"
 import { basename, dirname, join, resolve, sep } from "node:path"
 import { createInterface } from "node:readline"
 import { BrowserManager } from "./browser"
+import { ChatFolders } from "./chatFolders"
+import { previewScheme } from "./htmlPreview"
 import { backgroundSettings, loadBackground, releasePower, saveBackground, trackActivity } from "./background"
 import { loadSidebarWidth, saveSidebarWidth, sidebarWidth } from "./sidebar"
 import { loadNotifications, notificationSettings, notifySession, saveNotifications, testNotification } from "./notifications"
 import { isActivelyViewing, parseNotificationPayload, projectLabel } from "./notificationText"
 import { branchState, branches, switchBranch } from "./git"
 import { pathToFileURL } from "node:url"
+import { allowedProxyRequest } from "./proxyRules"
 
 const origin = "app://harness"
 const root = resolve(__dirname, "../../..")
 const web = join(root, "apps/web/dist")
-const managed = join(process.env.HOME || app.getPath("home"), ".harness/workspaces")
+let managed = join(process.env.HOME || app.getPath("home"), ".harness/workspaces")
+function outsideProject(path: string) {
+  return path === managed || path.startsWith(managed + sep)
+}
+// Temporary copies made for "open artifact with default app"; removed on quit.
+const artifactDirs = new Set<string>()
+function clearArtifactDirs() {
+  for (const dir of artifactDirs) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+  artifactDirs.clear()
+}
 const EXTERNAL_OPEN_RE = /\.(pdf|docx?|docm|dotx?|dotm|xlsx?|xlsm|xltx?|xltm|xlsb|pptx?|pptm|potx?|potm|ppsx?|ppsm|odt|ods|odp|rtf|pages|numbers|key|csv|tsv|txt|md|markdown|json|xml|ya?ml|png|jpe?g|gif|webp|svg|bmp|heic|mp4|mov|mp3|wav)$/i
 
 async function resolveWorkspaceFile(cwd: string, name: string): Promise<string> {
@@ -29,7 +45,12 @@ async function resolveWorkspaceFile(cwd: string, name: string): Promise<string> 
   return file
 }
 type Connection = { url: string; token: string; workspace_id: string }
-type Runtime = { server: Connection; cwd: string; browser: BrowserManager; window: BrowserWindow; contents: WebContents; view?: WebContentsView; busy?: boolean; retain?: boolean; inFlight: number; lastActivity: number; dispose: () => void }
+type Runtime = {
+  server: Connection; cwd: string; browser: BrowserManager; window: BrowserWindow; contents: WebContents
+  view?: WebContentsView; busy?: boolean; retain?: boolean; inFlight: number; lastActivity: number
+  outsideDraft?: boolean; promoting?: Promise<void>; retiring?: boolean
+  stop: () => void; dispose: () => void
+}
 const windows = new Map<BrowserWindow, Map<string, Runtime>>()
 const activeWorkspaces = new Map<BrowserWindow, Runtime>()
 const runtimeContexts = new Map<WebContents, Runtime>()
@@ -116,7 +137,7 @@ function showWorkspace(window: BrowserWindow) {
 function updateDockMenu() {
   if (!app.dock) return
   app.dock.setMenu(Menu.buildFromTemplate([...activeWorkspaces].map(([window, { cwd }]) => ({
-    label: cwd.startsWith(managed + sep) ? "临时工作区 · " + basename(cwd) : cwd,
+    label: outsideProject(cwd) ? "无项目" : cwd,
     click: () => showWorkspace(window),
   }))))
 }
@@ -161,13 +182,13 @@ async function loadRecentProjects() {
     try {
       const text = await readFile(projectsFile(), "utf8")
       const parsed: unknown = JSON.parse(text)
-      if (!Array.isArray(parsed)) return
+      if (!Array.isArray(parsed)) throw new Error("工作区列表无效")
       const projects: string[] = []
       for (const value of parsed) {
         if (typeof value !== "string") continue
         try {
           const path = await realpath(value)
-          if ((await stat(path)).isDirectory() && !projects.includes(path)) projects.push(path)
+          if (!outsideProject(path) && (await stat(path)).isDirectory() && !projects.includes(path)) projects.push(path)
         } catch { /* projects can be moved or removed */ }
         if (projects.length >= MAX_RECENT_PROJECTS) break
       }
@@ -175,7 +196,7 @@ async function loadRecentProjects() {
     } catch { /* first launch or unreadable local preference */ }
     try {
       const path = await realpath((await readFile(lastProjectFile(), "utf8")).trim())
-      if ((await stat(path)).isDirectory() && path !== managed && !path.startsWith(managed + sep)) lastProject = path
+      if ((await stat(path)).isDirectory()) lastProject = path
     } catch { /* first launch or a project that moved */ }
   })()
   await projectsLoad
@@ -195,8 +216,10 @@ async function saveRecentProjects() {
 async function rememberProject(path: string) {
   await loadRecentProjects()
   // A project stays where it was added: opening one does not reorder the sidebar.
-  if (!recentProjects.includes(path)) recentProjects = [path, ...recentProjects].slice(0, MAX_RECENT_PROJECTS)
-  lastProject = path
+  const outside = outsideProject(path)
+  if (!outside && !recentProjects.includes(path)) recentProjects = [path, ...recentProjects].slice(0, MAX_RECENT_PROJECTS)
+  // Persist the mode, never launch a new conversation in a previous chat's folder.
+  lastProject = outside ? managed : path
   projectsWrite = projectsWrite.then(saveRecentProjects, saveRecentProjects).catch(() => {})
   await projectsWrite
   notifyWindows("projects")
@@ -206,9 +229,7 @@ async function rememberProject(path: string) {
 // spaces, never listed as projects.
 async function listRecentProjects() {
   await loadRecentProjects()
-  return recentProjects
-    .filter(path => path !== managed && !path.startsWith(managed + sep))
-    .map(path => ({ path, name: basename(path) || path }))
+  return recentProjects.map(path => ({ path, name: basename(path) || path }))
 }
 
 async function openProject(path: string, window: BrowserWindow, newWindow: boolean, conversation?: string, newChat = false): Promise<"here" | "elsewhere"> {
@@ -272,6 +293,9 @@ async function openNotificationTarget(sessionId: string, cwd: string, contents: 
 }
 
 protocol.registerSchemesAsPrivileged([{
+  scheme: previewScheme,
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+}, {
   scheme: "app",
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
 }])
@@ -384,13 +408,85 @@ async function serverActive(runtime: Runtime): Promise<boolean> {
   }
 }
 
-async function temporary(first = false) {
+function chatFolders() {
+  return new ChatFolders(managed, join(app.getPath("userData"), "chat-folders"))
+}
+
+async function outsideDraft() {
   await mkdir(managed, { recursive: true, mode: 0o700 })
-  const dir = first ? join(managed, "default") : await mkdtemp(join(managed, "ws-"))
-  for (const name of ["inputs", "work", "outputs"]) {
-    await mkdir(join(dir, name), { recursive: true, mode: 0o700 })
+  managed = await realpath(managed)
+  return chatFolders().draft(dir => [...runtimeContexts.values()].some(r => r.cwd === dir))
+}
+
+// A workspace id is derived from the canonical cwd. Move all staged inputs
+// together, then bind the same renderer to a service rooted at the final path.
+async function promoteDraft(runtime: Runtime) {
+  const { cwd, contents, window } = runtime
+  const owner = windows.get(window)!
+  const folders = chatFolders()
+  const dir = await folders.promote(cwd)
+  const next = await startServer(dir, contents).catch(async error => {
+    await folders.rollback(dir, cwd)
+    throw error
+  })
+  runtime.stop()
+  runtime.browser.shutdown()
+  owner.delete(cwd)
+  runtime.cwd = dir
+  runtime.server = next.connection
+  runtime.stop = next.stop
+  runtime.browser = new BrowserManager(window, next.connection, dir, contents)
+  runtime.browser.setActive(activeWorkspaces.get(window) === runtime)
+  owner.set(dir, runtime)
+  notifyWindows("config", [contents])
+}
+
+async function removeEmptyChat(runtime: Runtime, pendingDelete: string | null) {
+  const { cwd, server, window } = runtime
+  const folders = chatFolders()
+  if (dirname(cwd) !== managed || !await folders.isSessionFolder(cwd)) return
+  const inUseElsewhere = () => [...runtimeContexts.values()].some(r =>
+    r !== runtime && (r.cwd === cwd || r.cwd.startsWith(cwd + sep)))
+  if (inUseElsewhere()) return
+
+  async function list(route: string): Promise<{ id: unknown }[]> {
+    const response = await fetch(server.url + route, {
+      headers: { Authorization: "Bearer " + server.token, Origin: origin, "X-Harness": "desktop" },
+      redirect: "error", signal: AbortSignal.timeout(3000),
+    })
+    const items = response.ok && await response.json()
+    if (!Array.isArray(items)) throw new Error("无法确认目录是否仍在使用")
+    return items
   }
-  return dir
+
+  // DELETE /tasks can finish before its final autosave and session removal.
+  // Wait for that specific deletion, never for an unrelated fork or archive.
+  const deadline = Date.now() + 3000
+  for (;;) {
+    if (runtime.retiring || runtimeContexts.get(runtime.contents) !== runtime) return
+    if (!runtime.inFlight) {
+      const [saved, tasks] = await Promise.all([list("/api/sessions"), list("/api/tasks")])
+      if (tasks.length || saved.some(item => item.id !== pendingDelete)) return
+      if (!saved.length && !runtime.inFlight) break
+    }
+    if (Date.now() >= deadline) throw new Error("会话目录仍在使用")
+    await delay(50)
+  }
+  if (runtime.retiring || inUseElsewhere() || runtimeContexts.get(runtime.contents) !== runtime) return
+  runtime.retiring = true
+  try {
+    if (activeWorkspaces.get(window) === runtime) await switchWorkspace(null, window, undefined, true)
+  } catch (error) {
+    runtime.retiring = false
+    throw error
+  }
+  runtime.stop()
+  try {
+    if (!await folders.remove(cwd)) throw new Error("目录已被替换")
+  } finally {
+    // Let the renderer receive the DELETE response before releasing its view.
+    setTimeout(runtime.dispose, 250).unref()
+  }
 }
 
 function terminalURL(server: Connection) {
@@ -401,21 +497,32 @@ function terminalURL(server: Connection) {
 async function serve(request: Request, contents: WebContents) {
   const context = runtimeContexts.get(contents)
   if (!context) return new Response(null, { status: 503 })
-  const { server, cwd, browser, window } = context
   const url = new URL(request.url)
   if (url.host !== "harness") return new Response(null, { status: 403 })
   const path = url.pathname
+  if (context.retiring) return path === "/desktop/active-session"
+    ? Response.json({ session: null }) : new Response(null, { status: 410 })
+  if (context.outsideDraft && basename(context.cwd).startsWith(".draft") && request.method === "POST"
+    && ["/api/tasks", "/desktop/terminal", "/desktop/browser", "/api/schedules"].includes(path)) {
+    context.promoting ??= promoteDraft(context).finally(() => { context.promoting = undefined })
+  }
+  if (context.promoting) await context.promoting
+  const { server, cwd, browser, window } = context
   const get = request.method === "GET"
   if (get && (path === "/" || /^\/assets\/[\w.-]+$/.test(path))) {
     const file = join(web, path === "/" ? "index.html" : path)
-    if (path === "/" || file.endsWith(".html")) {
-      const resolved = resolvedAppearance()
-      // index.html carries the resolved palette so the first paint matches the
-      // stored mode; inline scripts are not allowed by its CSP.
-      const html = (await readFile(file, "utf8")).replace("<html ", `<html data-theme="${resolved}" data-appearance="${appearance}" data-sidebar-width="${sidebarWidth().width}" `)
-      return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } })
+    try {
+      if (path === "/" || file.endsWith(".html")) {
+        const resolved = resolvedAppearance()
+        // index.html carries the resolved palette so the first paint matches the
+        // stored mode; inline scripts are not allowed by its CSP.
+        const html = (await readFile(file, "utf8")).replace("<html ", `<html data-outside-project="${outsideProject(cwd)}" data-theme="${resolved}" data-appearance="${appearance}" data-sidebar-width="${sidebarWidth().width}" `)
+        return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } })
+      }
+      return await net.fetch(pathToFileURL(file).href)
+    } catch {
+      return new Response("界面资源不存在，请重新加载窗口", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } })
     }
-    return net.fetch(pathToFileURL(file).href)
   }
   if (get && path === "/desktop/appearance") return Response.json({ mode: appearance })
   if (get && path === "/desktop/background") return Response.json(backgroundSettings())
@@ -474,6 +581,9 @@ async function serve(request: Request, contents: WebContents) {
         }
       } catch {}
     }))
+    for (const entry of sessions.values()) {
+      if (typeof entry.cwd === "string" && outsideProject(entry.cwd)) entry.outside_project = true
+    }
     return Response.json([...sessions.values()])
   }
   if (get && path === "/desktop/branch") return Response.json(await branchState(cwd))
@@ -491,7 +601,7 @@ async function serve(request: Request, contents: WebContents) {
   if (request.method === "POST" && path.startsWith("/desktop/")) {
     if (path === "/desktop/open" || path === "/desktop/reopen") {
       const answer = await dialog.showOpenDialog(window, {
-        properties: ["openDirectory"], defaultPath: path.endsWith("/reopen") ? managed : cwd,
+        properties: ["openDirectory"], defaultPath: path.endsWith("/reopen") ? managed : outsideProject(cwd) ? app.getPath("home") : cwd,
       })
       if (!answer.canceled) await openProject(answer.filePaths[0], window, url.searchParams.get("window") === "new")
     } else if (path === "/desktop/open-project") {
@@ -520,11 +630,13 @@ async function serve(request: Request, contents: WebContents) {
       if (session !== null && session !== undefined && (typeof session !== "string" || !session.trim())) throw new Error("需要有效的会话")
       const value = typeof session === "string" ? session : null
       activeSessions.set(contents, value)
+      if (value) context.outsideDraft = false
       context.retain = (body as { retain?: boolean } | null)?.retain === true
       context.lastActivity = Date.now()
       return Response.json({ session: value })
     } else if (path === "/desktop/new") {
-      await openProject(await temporary(), window, url.searchParams.get("window") === "new")
+      if (url.searchParams.get("window") === "new") await openWorkspace(null)
+      else await switchWorkspace(null, window, undefined, true)
     } else if (path === "/desktop/terminal") {
       return Response.json({ url: terminalURL(server) })
     } else if (path === "/desktop/memory-folder") {
@@ -558,6 +670,7 @@ async function serve(request: Request, contents: WebContents) {
           if (!result.ok) return result
           const safeName = basename(name).replace(/[\/:*?"<>|\x00-\x1f]/g, "_") || "artifact"
           const dir = await mkdtemp(join(tmpdir(), "harness-artifact-"))
+          artifactDirs.add(dir)
           const tempFile = join(dir, safeName)
           await writeFile(tempFile, new Uint8Array(await result.arrayBuffer()), { mode: 0o600 })
           const answer = await dialog.showMessageBox(window, {
@@ -595,15 +708,7 @@ async function serve(request: Request, contents: WebContents) {
     return Response.json({})
   }
   const workspace = path.startsWith(prefix) ? path.slice(prefix.length) : ""
-  const allowed = get
-    ? path === "/api/runtime/resources" || /^\/api\/tasks\/\d+\/runtime(?:\/(?:events|metrics|t_[0-9a-f]{32}\/output))?$/.test(path) || /^\/api\/sessions\/[\w.-]+\/trajectory(?:\/export)?$/.test(path) ||
-      /^\/api\/(info|sessions|sessions\/all|sessions\/projects|sessions\/overview|memory|schedules|extensions|mcp-servers|mcp-servers\/[\w.-]+|plugins(?:\/(?:marketplaces|available|details))?|tools|tasks|tasks\/\d+|tasks\/\d+\/(?:events|subagents|subagents\/[\w.-]+|checkpoints|permissions))$/.test(path) ||
-      /^(files(\/(stat|content|office-edit|download|diff))?|events|artifacts|changes|project-changes)$/.test(workspace)
-    : request.method === "PUT" ? workspace === "files/content" || workspace === "files/office-edit" || /^\/api\/(extensions|memory|mcp-servers|schedules\/[\w-]+)$/.test(path)
-    : request.method === "DELETE" ? /^\/api\/(models|tasks\/\d+|mcp-servers\/[\w.-]+|sessions\/[\w.-]+|schedules\/[\w-]+)$/.test(path)
-    : request.method === "POST" && (
-      /^\/api\/(history|memory\/(?:delete|enabled)|chrome|providers|providers\/enabled|providers\/models|models|models\/default|models\/title|deepseek|extensions\/(?:reload|switch|skills)|mcp-servers|mcp-servers\/import|tools|tools\/[\w.-]+|schedules|plugins\/(?:install|uninstall|enable|disable|configure|update|marketplaces\/(?:add|remove))|tasks|tasks\/\d+\/(?:runtime\/(?:wait|recover|t_[0-9a-f]{32}\/cancel)|messages(?:\/\d+\/withdraw)?|model|effort|cancel|fork|mode|browser|subagent-model|permissions\/\d+|questions\/\d+|subagents\/[\w.-]+\/stop|processes\/[\w.-]+\/stop|checkpoints|rewind)|sessions\/[\w.-]+\/(?:resume|fork|archive|project|title|auto-title))$/.test(path)
-      || /^(files\/(upload|search|move)|artifacts)$/.test(workspace))
+  const allowed = allowedProxyRequest(request.method, path, workspace)
   if (!allowed) {
     return Response.json({ error: `无法访问 ${request.method} ${path}：桌面代理未授权此接口` }, { status: 403 })
   }
@@ -623,6 +728,12 @@ async function serve(request: Request, contents: WebContents) {
       context.lastActivity = Date.now()
     }
   }
+  if (response.ok && request.method === "POST" && path === "/api/tasks") context.outsideDraft = false
+  if (response.ok && request.method === "DELETE" && /^\/api\/(?:sessions\/[\w.-]+|tasks\/\d+)$/.test(path)) {
+    await removeEmptyChat(context, path.startsWith("/api/tasks/") ? url.searchParams.get("session") : null).catch(error => {
+      dialog.showErrorBox("Harness", "会话已删除，但未能清理会话文件夹：" + String(error))
+    })
+  }
   if (response.ok && ((request.method === "POST" && ["/api/providers", "/api/providers/enabled", "/api/models", "/api/models/default", "/api/models/title", "/api/deepseek"].includes(path)) ||
       (request.method === "DELETE" && path === "/api/models"))) {
     await synchronizeModels(server)
@@ -630,9 +741,13 @@ async function serve(request: Request, contents: WebContents) {
   return response
 }
 
-async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversation?: string, newChat = false) {
-  const cwd = await realpath(path)
-  const managedWorkspace = cwd === managed || cwd.startsWith(managed + sep)
+async function openWorkspace(path: string | null, reuseWindow?: BrowserWindow, conversation?: string, newChat = false) {
+  // Resolve the draft inside the window's switch queue, so repeated clicks
+  // cannot allocate competing directories for the same unsent chat.
+  const draft = path === null && reuseWindow
+    ? [...(windows.get(reuseWindow)?.values() || [])].find(r => r.outsideDraft && !r.retiring && !r.promoting && !r.inFlight)
+    : undefined
+  const cwd = path === null ? draft?.cwd ?? await outsideDraft() : await realpath(path)
   const window = reuseWindow || new BrowserWindow({
     width: 1320, height: 840, minWidth: 760, minHeight: 540, show: false,
     titleBarStyle: "hiddenInset", backgroundColor: appearanceTheme[resolvedAppearance()].background,
@@ -665,6 +780,7 @@ async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversa
   }
   const runtimes = windows.get(window)!
   let runtime = runtimes.get(cwd)
+  if (runtime?.retiring) throw new Error("会话已删除")
   const previous = activeWorkspaces.get(window)
   const view = runtime?.view || (!runtime && reuseWindow ? new WebContentsView({ webPreferences: {
     session: session.fromPartition("harness-ui-" + ++partition), sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -704,17 +820,17 @@ async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversa
       contents.on("will-attach-webview", prevent)
       const started = await startServer(cwd, contents)
       const server = started.connection
-      const browser = new BrowserManager(window, server, contents)
+      const browser = new BrowserManager(window, server, cwd, contents)
       browser.setActive(false)
       let disposed = false
       const dispose = () => {
         if (disposed) return
         disposed = true
-        started.stop()
-        browser.shutdown()
+        runtime!.stop()
+        runtime!.browser.shutdown()
         runtimeContexts.delete(contents)
         const owner = windows.get(window)
-        if (owner && owner.get(cwd) === runtime) owner.delete(cwd)
+        if (owner && owner.get(runtime!.cwd) === runtime) owner.delete(runtime!.cwd)
         if (activeWorkspaces.get(window) === runtime) activeWorkspaces.delete(window)
         pendingSessions.delete(contents)
         activeSessions.delete(contents)
@@ -742,16 +858,16 @@ async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversa
         void ui.closeAllConnections().catch(() => {})
         void ui.clearData().catch(() => {})
       }
-      runtime = { server, cwd, browser, window, contents, view, dispose, inFlight: 0, lastActivity: Date.now() }
+      runtime = { server, cwd, browser, window, contents, view, dispose, stop: started.stop, outsideDraft: path === null, inFlight: 0, lastActivity: Date.now() }
       runtimeContexts.set(contents, runtime)
       runtimes.set(cwd, runtime)
       contents.once("destroyed", dispose)
       ui.protocol.handle("app", req => serve(req, contents).catch(error =>
         Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 })))
       ui.webRequest.onBeforeSendHeaders({ urls: ["ws://127.0.0.1/*"] }, (details, reply) => {
-        if (details.url !== terminalURL(server) || details.webContentsId !== contents.id ||
+        if (details.url !== terminalURL(runtime!.server) || details.webContentsId !== contents.id ||
             details.requestHeaders.Origin !== origin) return reply({ cancel: true })
-        reply({ requestHeaders: { ...details.requestHeaders, Authorization: "Bearer " + server.token } })
+        reply({ requestHeaders: { ...details.requestHeaders, Authorization: "Bearer " + runtime!.server.token } })
       })
       if (conversation) pendingSessions.set(contents, conversation)
       await contents.loadURL(origin + "/")
@@ -778,7 +894,7 @@ async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversa
     const others = [...runtimes.values()].filter(r => r !== runtime)
     runtime.lastActivity = Date.now()
     const protectedRuntime = (r: Runtime) =>
-      r === previous || r.busy || r.retain || r.inFlight > 0 || Date.now() - r.lastActivity < WORKSPACE_GRACE_MS
+      r === previous || r.promoting || r.retiring || r.busy || r.retain || r.inFlight > 0 || Date.now() - r.lastActivity < WORKSPACE_GRACE_MS
     const candidates = others.filter(r => !protectedRuntime(r))
     const protectedCount = others.length - candidates.length
     const keep = Math.max(0, MAX_RETAINED_WORKSPACES - 1 - protectedCount)
@@ -808,7 +924,7 @@ async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversa
     contents.focus()
     showWorkspace(window)
     updateDockMenu()
-    if (!managedWorkspace) await rememberProject(cwd)
+    await rememberProject(cwd)
   } catch (error) {
     if (!reuseWindow) window.destroy()
     else if (!runtimes.has(cwd) || runtime !== previous) {
@@ -818,7 +934,7 @@ async function openWorkspace(path: string, reuseWindow?: BrowserWindow, conversa
   }
 }
 
-function switchWorkspace(path: string, window: BrowserWindow, conversation?: string, newChat = false) {
+function switchWorkspace(path: string | null, window: BrowserWindow, conversation?: string, newChat = false) {
   const previous = workspaceSwitches.get(window) || Promise.resolve()
   const pending = previous.catch(() => {}).then(() => openWorkspace(path, window, conversation, newChat))
   workspaceSwitches.set(window, pending)
@@ -829,20 +945,20 @@ function switchWorkspace(path: string, window: BrowserWindow, conversation?: str
 }
 
 app.on("before-quit", () => { quitting = true })
-app.on("will-quit", releasePower)
+app.on("will-quit", () => { releasePower(); clearArtifactDirs() })
 app.on("window-all-closed", () => app.quit())
 
-// The directory asked for, else the project last used or the newest one. Only a first launch
-// without any project starts in the scratch workspace under `managed`.
+// An explicit workspace wins. Otherwise restore the last mode or the newest project.
 async function startupWorkspace() {
   await loadRecentProjects()
+  if (lastProject && outsideProject(lastProject)) return null
   for (const path of [lastProject, ...recentProjects]) {
-    if (!path || path === managed || path.startsWith(managed + sep)) continue
+    if (!path) continue
     try {
       if ((await stat(path)).isDirectory()) return path
     } catch { /* the project moved or was removed */ }
   }
-  return temporary(true)
+  return null
 }
 
 const workspace = process.env.HARNESS_WORKSPACE
@@ -852,6 +968,7 @@ if (!app.requestSingleInstanceLock({ workspace })) {
   const startup = app.whenReady().then(async () => {
     if (process.platform === "win32") app.setAppUserModelId("com.harness.desktop")
     await Promise.all([loadAppearance(), loadBackground(), loadSidebarWidth(), loadNotifications()])
+    managed = await realpath(managed).catch(() => managed)
     await openWorkspace(workspace || await startupWorkspace())
   })
   startup.catch(error => { dialog.showErrorBox("Harness", error.message); app.quit() })
