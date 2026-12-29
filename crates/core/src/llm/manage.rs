@@ -19,7 +19,7 @@ Usage: harness provider <command>
 Commands:
   list                             The providers, their models and the default model
   add <name> [options]             Add a gateway, or change one; asks for what the options leave out
-      --protocol P                 anthropic or openai-responses
+      --protocol P                 anthropic, openai-responses or openai-chat
       --base-url URL
       --api-key KEY                The key, or '${VAR}' to read it from the environment ('' for none)
       --model MODEL                List a model on it (repeatable)
@@ -135,6 +135,98 @@ fn set_enabled(name: &str, enabled: bool) -> Result<Vec<String>> {
     })
 }
 
+/// An omitted credential stays on disk. An empty API key or null header
+/// explicitly removes it. No stored secret needs to round-trip through the UI.
+#[derive(serde::Deserialize)]
+pub struct ProviderEdit {
+    pub name: String,
+    pub protocol: Protocol,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub auth: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, Option<String>>,
+}
+
+impl ProviderEdit {
+    /// Patch only connection fields, preserving models and all other overrides.
+    pub fn apply(&self, provider: &mut Map<String, Value>) -> Result<()> {
+        let old_url = provider.get("base_url").and_then(Value::as_str);
+        let base_url = self.base_url.as_deref().or(old_url).unwrap_or("").trim();
+        let parse_url = |s: &str| reqwest::Url::parse(&crate::util::expand_env(s)).ok();
+        let next = parse_url(base_url)
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+            .context("请填写有效的 HTTP 或 HTTPS 服务地址")?;
+        let moved =
+            old_url.is_some_and(|s| parse_url(s).is_none_or(|u| u.origin() != next.origin()));
+        if moved && self.api_key.is_none() && provider.contains_key("api_key") {
+            bail!("服务地址已跨域，请重新填写或清除原 API 密钥。");
+        }
+        if let Some(key) = &self.api_key {
+            if key.is_empty() {
+                provider.shift_remove("api_key");
+            } else {
+                reqwest::header::HeaderValue::from_str(&crate::util::expand_env(key))
+                    .context("API 密钥包含无效字符")?;
+                provider.insert("api_key".into(), json!(key));
+            }
+        }
+        if let Some(auth) = &self.auth {
+            match auth.as_str() {
+                "" => {
+                    provider.shift_remove("auth");
+                }
+                "bearer" | "x-api-key" => {
+                    provider.insert("auth".into(), json!(auth));
+                }
+                _ => bail!("无效的鉴权方式"),
+            }
+        }
+        provider.insert("protocol".into(), json!(self.protocol.as_str()));
+        if let Some(url) = &self.base_url {
+            provider.insert("base_url".into(), json!(url.trim()));
+        }
+
+        let headers = settings::object(provider, "headers");
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in &self.headers {
+            let lower = name.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                bail!("请求头名称重复，请检查大小写。");
+            }
+            headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+            if let Some(value) = value {
+                reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    .context("请求头名称无效")?;
+                if matches!(
+                    lower.as_str(),
+                    "host"
+                        | "content-length"
+                        | "content-encoding"
+                        | "transfer-encoding"
+                        | "connection"
+                ) {
+                    bail!("该请求头由 HTTP 客户端管理。");
+                }
+                reqwest::header::HeaderValue::from_str(&crate::util::expand_env(value))
+                    .context("请求头的值包含无效字符")?;
+                headers.insert(name.clone(), json!(value));
+            }
+        }
+        if moved
+            && headers
+                .keys()
+                .any(|k| !seen.contains(&k.to_ascii_lowercase()))
+        {
+            bail!("服务地址已跨域，请重新填写或移除原自定义请求头。");
+        }
+        if headers.is_empty() {
+            provider.shift_remove("headers");
+        }
+        Ok(())
+    }
+}
+
 fn add(name: &str, args: &[&str], ask: &mut dyn Ask) -> Result<Vec<String>> {
     if name.is_empty()
         || !name
@@ -169,7 +261,7 @@ fn add(name: &str, args: &[&str], ask: &mut dyn Ask) -> Result<Vec<String>> {
             let current = existing.map_or(Protocol::Anthropic, |p| p.protocol);
             let answer = ask.ask(
                 &format!(
-                    "Protocol, anthropic or openai-responses [{}]: ",
+                    "Protocol, anthropic, openai-responses or openai-chat [{}]: ",
                     current.as_str()
                 ),
                 false,
@@ -272,27 +364,36 @@ fn add(name: &str, args: &[&str], ask: &mut dyn Ask) -> Result<Vec<String>> {
 
 fn remove(name: &str) -> Result<Vec<String>> {
     edit(|s| {
-        let providers = settings::object(s, "providers");
-        if providers.shift_remove(name).is_none() {
-            bail!("no provider `{name}` in the settings");
-        }
-        if providers.is_empty() {
-            s.shift_remove("providers");
-        }
         let mut lines = vec![format!("removed provider {name}")];
-        for key in ["model", "subagent_model", "title_model"] {
-            let on_it = s
-                .get(key)
-                .and_then(Value::as_str)
-                .and_then(|m| m.split_once('/'))
-                .is_some_and(|(p, _)| p == name);
-            if on_it {
-                s.shift_remove(key);
-                lines.push(format!("`{key}` was one of its models, and is unset now"));
-            }
+        for key in remove_provider(s, name)? {
+            lines.push(format!("`{key}` was one of its models, and is unset now"));
         }
         Ok(lines)
     })
+}
+
+/// Remove just this gateway and its qualified model selections in one settings edit.
+/// Model IDs may themselves contain slashes or be listed on other gateways.
+pub fn remove_provider(s: &mut Map<String, Value>, name: &str) -> Result<Vec<&'static str>> {
+    let providers = settings::object(s, "providers");
+    if providers.shift_remove(name).is_none() {
+        bail!("no provider `{name}` in the settings");
+    }
+    if providers.is_empty() {
+        s.shift_remove("providers");
+    }
+    let mut unset = Vec::new();
+    for key in ["model", "subagent_model", "title_model", "advisor_model"] {
+        if s.get(key)
+            .and_then(Value::as_str)
+            .and_then(|m| m.trim().split_once('/'))
+            .is_some_and(|(p, _)| p == name)
+        {
+            s.shift_remove(key);
+            unset.push(key);
+        }
+    }
+    Ok(unset)
 }
 
 fn add_model(spec: &str, args: &[&str]) -> Result<Vec<String>> {
@@ -520,13 +621,13 @@ fn parse(s: &Map<String, Value>) -> Result<Settings> {
 
 fn parse_protocol(s: &str) -> Result<Protocol> {
     serde_json::from_value(json!(s.trim()))
-        .map_err(|_| anyhow!("unknown protocol `{s}` (anthropic or openai-responses)"))
+        .map_err(|_| anyhow!("unknown protocol `{s}` (anthropic, openai-responses or openai-chat)"))
 }
 
 fn default_url(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Anthropic => "https://api.anthropic.com",
-        Protocol::OpenAiResponses => "https://api.openai.com/v1",
+        Protocol::OpenAiResponses | Protocol::OpenAiChat => "https://api.openai.com/v1",
     }
 }
 
@@ -575,7 +676,11 @@ pub fn list_models(config: &ProviderConfig) -> Result<Vec<Value>> {
 async fn fetch_model_pages(config: &ProviderConfig) -> Result<Vec<Value>> {
     let http = super::http_client()?;
     let mut headers = config.headers();
-    if config.protocol == Protocol::Anthropic {
+    if config.protocol == Protocol::Anthropic
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"))
+    {
         headers.push((
             "anthropic-version".into(),
             super::anthropic::API_VERSION.into(),

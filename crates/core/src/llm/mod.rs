@@ -6,6 +6,7 @@
 //!
 //! - [`anthropic`]: the Anthropic Messages API (`POST /v1/messages`).
 //! - [`openai`]: the OpenAI Responses API (`POST /v1/responses`).
+//! - [`openai_chat`]: the OpenAI Chat Completions API (`POST /v1/chat/completions`).
 //!
 //! Assistant messages remember which `provider/model` produced them, so
 //! model-bound blocks (Anthropic `thinking`, OpenAI reasoning items) are
@@ -17,6 +18,7 @@ pub mod config;
 mod http;
 pub mod manage;
 mod openai;
+mod openai_chat;
 pub(crate) mod trace;
 
 use std::collections::HashMap;
@@ -282,9 +284,15 @@ impl Client {
     pub fn switch(&self, spec: &str) -> Result<Self> {
         let provider = self.spec.split_once('/').map(|(p, _)| p);
         let spec = self.providers.resolve_spec(spec, provider)?;
-        self.providers.target(&spec)?;
+        self.switch_resolved(&spec)
+    }
+
+    /// Stored task models are already qualified. A removed provider must
+    /// never become part of a model ID on a different gateway.
+    pub fn switch_resolved(&self, spec: &str) -> Result<Self> {
+        self.providers.target(spec)?;
         Ok(Self {
-            spec,
+            spec: spec.to_owned(),
             ..self.clone()
         })
     }
@@ -361,8 +369,13 @@ impl Client {
         };
         let unused = |reason: String| AdvisorState::Unused { model, reason };
         if target.config.protocol != Protocol::Anthropic {
+            let api = match target.config.protocol {
+                Protocol::Anthropic => "Anthropic Messages API",
+                Protocol::OpenAiResponses => "OpenAI Responses API",
+                Protocol::OpenAiChat => "OpenAI Chat Completions API",
+            };
             return unused(format!(
-                "{} speaks the OpenAI Responses API; the advisor needs the Anthropic API",
+                "{} speaks the {api}; the advisor needs the Anthropic API",
                 target.provider
             ));
         }
@@ -469,7 +482,14 @@ impl Client {
         if let AdvisorState::On(model) = self.advisor_state() {
             target.advisor = Some(model);
         }
-        target.conversation = self.conversation.as_deref();
+        // Standalone requests (e.g. background summaries) may have no
+        // conversation. Allocate once so all retries use the same ID.
+        let standalone;
+        target.conversation = self.conversation.as_deref().filter(|id| !id.is_empty());
+        if target.conversation.is_none() && target.config.needs_session() {
+            standalone = crate::session::new_id();
+            target.conversation = Some(&standalone);
+        }
         let mut attempt = 0;
         loop {
             if let Some(attempts) = attempts {
@@ -486,6 +506,12 @@ impl Client {
                 }
                 Protocol::OpenAiResponses => {
                     openai::create(
+                        &self.http, &target, system, tools, messages, on_event, trace,
+                    )
+                    .await
+                }
+                Protocol::OpenAiChat => {
+                    openai_chat::create(
                         &self.http, &target, system, tools, messages, on_event, trace,
                     )
                     .await

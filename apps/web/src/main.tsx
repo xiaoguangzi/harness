@@ -902,6 +902,11 @@ function App() {
   if (info?.cwd) shown.current = info.cwd
   const cwd = info?.cwd || shown.current || ""
   const active = info?.config.active
+  // A draft selection may disappear after a settings edit in another window.
+  const draftModel = active?.models.includes(model) ? model : active?.default_model
+  const taskModel = current?.model
+  const availableTaskModel = taskModel && active?.providers?.some(p => p.enabled && taskModel.startsWith(p.name + "/"))
+    ? taskModel : undefined
   const ws = useMemo(() => info?.workspace_id ? new Workspace(info.workspace_id) : undefined, [info?.workspace_id])
   const tab = usePanel(s => s.tab)
   const [opened, setOpened] = useState(false)
@@ -1276,7 +1281,7 @@ function App() {
     <article className="main-body">
       {(problem || fault) && <p className="error">{problem || String(fault)}</p>}
       {worktreeNotice && <p className="note worktree-report" role="status">{worktreeNotice}<button className="icon-button" aria-label="关闭工作树报告" title="关闭" onClick={() => setWorktreeNotice("")}><X size={14}/></button></p>}
-      <Chat ws={ws} cwd={info?.cwd || ""} key={creatingProject ? "create-project" : current?.session_id ?? "new"} task={current} select={choose} model={current?.model || model || active?.default_model || ""}
+      <Chat ws={ws} cwd={info?.cwd || ""} key={creatingProject ? "create-project" : current?.session_id ?? "new"} task={current} select={choose} model={current ? availableTaskModel || active?.default_model || "" : draftModel || ""}
         models={active?.models || []} providers={active?.providers || []} modelDetails={active?.model_details || {}} commands={(info?.skills || []).map(skill => ({ value: "/" + skill.name, detail: skill.description, unavailable: skill.unavailable }))} defaultEffort={active?.effort || "high"} setModel={setModel}
         toolMode={toolMode || extensions.data?.active.tool_mode || "standard"} setToolMode={setToolMode} fullAccess={!!extensions.data?.active.full_access} opening={opening} info={info} openSettings={showSettings} project={project}
         forkAt={turn => { if (current) void forkSession({ key: current.session_id, title: current.title, task: current }, turn) }}

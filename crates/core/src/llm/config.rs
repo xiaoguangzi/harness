@@ -66,6 +66,13 @@ pub enum Protocol {
     Anthropic,
     #[serde(rename = "openai-responses", alias = "openai", alias = "responses")]
     OpenAiResponses,
+    #[serde(
+        rename = "openai-chat",
+        alias = "chat-completions",
+        alias = "openai-completions",
+        alias = "chat"
+    )]
+    OpenAiChat,
 }
 
 impl Protocol {
@@ -74,6 +81,7 @@ impl Protocol {
         match self {
             Protocol::Anthropic => "anthropic",
             Protocol::OpenAiResponses => "openai-responses",
+            Protocol::OpenAiChat => "openai-chat",
         }
     }
 }
@@ -382,7 +390,7 @@ impl Providers {
                 .model
                 .clone()
                 .filter(|spec| !this.is_disabled_spec(spec))
-                .or_else(|| this.fallback_default())
+                .or_else(|| this.fallback_default(settings))
         });
         let requested = requested.ok_or_else(|| {
             anyhow!("no default model: set one with `harness provider default <provider>/<model>`, or HARNESS_MODEL")
@@ -473,12 +481,8 @@ impl Providers {
 
     /// Without an explicit default: the implicit Anthropic provider's
     /// default model, or the first model listed on an enabled provider.
-    fn fallback_default(&self) -> Option<String> {
-        if self
-            .providers
-            .get("anthropic")
-            .is_some_and(|p| p.enabled && p.protocol == Protocol::Anthropic)
-        {
+    fn fallback_default(&self, settings: &Settings) -> Option<String> {
+        if !settings.providers.contains_key("anthropic") && self.enabled("anthropic") {
             return Some(format!("anthropic/{DEFAULT_ANTHROPIC_MODEL}"));
         }
         self.providers
@@ -518,6 +522,7 @@ impl Providers {
     pub fn target<'a>(&'a self, spec: &'a str) -> Result<Target<'a>> {
         let (provider, model) = spec
             .split_once('/')
+            .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
             .ok_or_else(|| anyhow!("unresolved model spec `{spec}`"))?;
         let config = self
             .providers
@@ -665,22 +670,59 @@ impl ProviderConfig {
         }
     }
 
-    /// Authentication and custom headers.
+    /// Restrict automatic session disclosure to the official Go routes.
+    fn opencode_go(&self) -> bool {
+        reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("opencode.ai")
+                && ["/inference/go", "/zen/go"].iter().any(|prefix| {
+                    url.path()
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+                })
+        })
+    }
+
+    pub(super) fn needs_session(&self) -> bool {
+        self.opencode_go() || self.headers.values().any(|v| v.contains("{{session_id}}"))
+    }
+
+    /// Discovery has no chat context. Use a separate ID for all its pages.
     pub fn headers(&self) -> Vec<(String, String)> {
+        let id = self.needs_session().then(crate::session::new_id);
+        self.headers_for(id.as_deref())
+    }
+
+    fn headers_for(&self, conversation: Option<&str>) -> Vec<(String, String)> {
         let mut headers = Vec::new();
+        let has = |name: &str| self.headers.keys().any(|k| k.eq_ignore_ascii_case(name));
         if let Some(key) = &self.api_key {
             let default = match self.protocol {
                 Protocol::Anthropic => AuthStyle::XApiKey,
-                Protocol::OpenAiResponses => AuthStyle::Bearer,
+                Protocol::OpenAiResponses | Protocol::OpenAiChat => AuthStyle::Bearer,
             };
             match self.auth.unwrap_or(default) {
-                AuthStyle::XApiKey => headers.push(("x-api-key".into(), key.clone())),
-                AuthStyle::Bearer => {
+                AuthStyle::XApiKey if !has("x-api-key") => {
+                    headers.push(("x-api-key".into(), key.clone()))
+                }
+                AuthStyle::Bearer if !has("authorization") => {
                     headers.push(("authorization".into(), format!("Bearer {key}")))
                 }
+                _ => {}
             }
         }
-        headers.extend(self.headers.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if let Some(id) = conversation
+            && self.opencode_go()
+            && !has("x-opencode-session")
+        {
+            headers.push(("x-opencode-session".into(), id.to_owned()));
+        }
+        headers.extend(self.headers.iter().map(|(k, v)| {
+            (
+                k.clone(),
+                v.replace("{{session_id}}", conversation.unwrap_or_default()),
+            )
+        }));
         headers
     }
 }
@@ -770,7 +812,7 @@ impl Target<'_> {
         match self.config.protocol {
             Protocol::Anthropic => self.config.prompt_cache.unwrap_or(true),
             // Gateways may refuse a parameter they do not know.
-            Protocol::OpenAiResponses => self
+            Protocol::OpenAiResponses | Protocol::OpenAiChat => self
                 .config
                 .prompt_cache
                 .unwrap_or_else(|| self.config.is_official_openai()),
@@ -787,9 +829,12 @@ impl Target<'_> {
 
     /// OpenAI only: the `prompt_cache_key` the request carries.
     pub fn prompt_cache_key(&self) -> Option<&str> {
-        (self.config.protocol == Protocol::OpenAiResponses && self.prompt_cache())
-            .then_some(self.conversation)
-            .flatten()
+        (matches!(
+            self.config.protocol,
+            Protocol::OpenAiResponses | Protocol::OpenAiChat
+        ) && self.prompt_cache())
+        .then_some(self.conversation)
+        .flatten()
     }
 
     /// How long the prompt cache keeps the conversation, when it is on.
@@ -826,7 +871,7 @@ impl Target<'_> {
     }
 
     pub fn headers(&self) -> Vec<(String, String)> {
-        self.config.headers()
+        self.config.headers_for(self.conversation)
     }
 }
 
@@ -898,4 +943,47 @@ fn known_context_window(model: &str) -> Option<u32> {
         return None;
     };
     Some(window)
+}
+
+#[cfg(test)]
+mod request_header_tests {
+    use super::*;
+
+    #[test]
+    fn go_routing_is_scoped_to_official_endpoints_and_respects_overrides() {
+        for protocol in [
+            Protocol::Anthropic,
+            Protocol::OpenAiResponses,
+            Protocol::OpenAiChat,
+        ] {
+            let mut p = ProviderConfig::implicit(
+                protocol,
+                "https://opencode.ai/inference/go/openai/v1".into(),
+                "key".into(),
+                AuthStyle::Bearer,
+            );
+            let session = |p: &ProviderConfig, id: &str| {
+                p.headers_for(Some(id))
+                    .into_iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("x-opencode-session"))
+                    .map(|(_, v)| v)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(session(&p, "first"), ["first"]);
+            assert_eq!(session(&p, "second"), ["second"]);
+            p.headers
+                .insert("X-OpenCode-Session".into(), "custom-{{session_id}}".into());
+            assert_eq!(session(&p, "first"), ["custom-first"]);
+            p.headers.clear();
+            for url in [
+                "https://opencode.ai/inference/gopher",
+                "https://opencode.ai.example/inference/go",
+                "https://opencode.ai@other.example/inference/go",
+                "https://api.openai.com/v1",
+            ] {
+                p.base_url = url.into();
+                assert!(session(&p, "private").is_empty());
+            }
+        }
+    }
 }

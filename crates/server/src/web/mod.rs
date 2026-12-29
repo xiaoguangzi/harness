@@ -335,7 +335,10 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         )
         .route("/api/mcp-servers/import", post(import_mcp_servers))
         .route("/api/mcp-servers/{name}", delete(delete_mcp_server))
-        .route("/api/providers", post(add_provider))
+        .route(
+            "/api/providers",
+            post(save_provider).put(save_provider).delete(delete_provider),
+        )
         .route("/api/providers/enabled", post(set_provider_enabled))
         .route("/api/providers/models", post(list_provider_models))
         .route("/api/providers/reload", post(reload_providers))
@@ -554,13 +557,19 @@ fn refresh_tasks(state: &Shared, client: Option<&Client>) -> (usize, usize) {
             }
             refresh_task_tools(state, &task, &mut agent);
             refreshed += 1;
-        } else if client.is_none() {
+        } else {
+            let reload_client = client.is_some();
             let weak = Arc::downgrade(state);
             let task = task.clone();
             tokio::spawn(async move {
                 let mut agent = task.agent.lock().await;
                 task.ensure_loaded(&mut agent);
                 if let Some(state) = weak.upgrade() {
+                    // Multiple edits may have happened during this turn.
+                    let _guard = state.reload_lock.lock().await;
+                    if reload_client && let Ok(client) = state.live.read().unwrap().client() {
+                        task.set_client(&mut agent, task.current_client(client));
+                    }
                     refresh_task_tools(&state, &task, &mut agent);
                 }
             });
@@ -796,6 +805,15 @@ fn configured_providers_json(settings: &Settings) -> Vec<Value> {
             // An implicit provider's key comes from the environment; never
             // treat it as a configured entry the user can delete or rename.
             entry["implicit"] = json!(!settings.providers.contains_key(name));
+            if let Some(raw) = settings.providers.get(name) {
+                use crate::llm::config::AuthStyle;
+                entry["header_names"] = json!(raw.headers.keys().collect::<Vec<_>>());
+                entry["has_api_key"] = json!(raw.api_key.is_some());
+                entry["auth"] = json!(raw.auth.map(|style| match style {
+                    AuthStyle::XApiKey => "x-api-key",
+                    AuthStyle::Bearer => "bearer",
+                }));
+            }
             entry
         })
         .collect()
@@ -1046,43 +1064,31 @@ async fn set_provider_enabled(
     reload_settings(state, edited).await
 }
 
-#[derive(Deserialize)]
-struct AddProvider {
-    name: String,
-    model: String,
-    protocol: String,
-    base_url: String,
-    api_key: String,
-}
-
-/// Add one provider without sending existing settings or credentials to the renderer.
-async fn add_provider(
+/// POST creates a gateway. PUT only edits an existing local entry.
+async fn save_provider(
     State(state): State<Shared>,
-    Json(req): Json<AddProvider>,
+    method: Method,
+    Json(req): Json<crate::llm::manage::ProviderEdit>,
 ) -> ApiResult<Json<Value>> {
     let name = req.name.trim();
-    let model = req.model.trim();
-    if !valid_config_name(name) || model.is_empty() {
-        return Err(bad_request("invalid provider name or model"));
+    if !valid_config_name(name) {
+        return Err(bad_request("invalid provider name"));
     }
-    let (settings, client) = settings::edit(|root| {
-        let entries = settings::object(root, "providers");
-        if entries.contains_key(name) {
-            bail!("provider already exists");
-        }
-        let mut provider =
-            json!({"protocol":req.protocol,"base_url":req.base_url.trim(),"models":{(model):{}}});
-        if !req.api_key.is_empty() {
-            provider["api_key"] = json!(req.api_key);
-        }
-        entries.insert(name.to_owned(), provider);
-        root.insert("model".into(), json!(format!("{name}/{model}")));
-        let settings = Settings::parse(&serde_json::to_string(root)?)?;
-        let providers = Providers::from_settings(&settings)?;
-        Ok((settings, Client::new(providers)?))
+    let edited = settings::edit(|root| {
+        let provider = if method == Method::PUT {
+            configured_provider(root, name)?
+        } else {
+            let entries = settings::object(root, "providers");
+            if entries.contains_key(name) {
+                bail!("服务名称已存在，请直接编辑该服务。");
+            }
+            settings::object(entries, name)
+        };
+        req.apply(provider)?;
+        Settings::parse(&serde_json::to_string(root)?)
     })
     .map_err(|e| bad_request(format!("{e:#}")))?;
-    apply_client(state, settings, Ok(client)).await
+    reload_settings(state, edited).await
 }
 
 #[derive(Deserialize)]
@@ -1187,13 +1193,29 @@ async fn delete_model(
 }
 
 #[derive(Deserialize)]
-struct ProviderModelsRequest {
+struct ProviderRequest {
     provider: String,
+}
+
+async fn delete_provider(
+    State(state): State<Shared>,
+    Json(req): Json<ProviderRequest>,
+) -> ApiResult<Json<Value>> {
+    let name = req.provider.trim();
+    if !valid_config_name(name) {
+        return Err(bad_request("invalid provider name"));
+    }
+    let edited = settings::edit(|root| {
+        crate::llm::manage::remove_provider(root, name)?;
+        Settings::parse(&serde_json::to_string(root)?)
+    })
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    reload_settings(state, edited).await
 }
 
 async fn list_provider_models(
     State(state): State<Shared>,
-    Json(req): Json<ProviderModelsRequest>,
+    Json(req): Json<ProviderRequest>,
 ) -> ApiResult<Json<Value>> {
     let name = req.provider.trim().to_string();
     let config = {
@@ -1263,8 +1285,8 @@ async fn reload_providers(State(state): State<Shared>) -> ApiResult<Json<Value>>
 /// so it can re-enable one without restarting the server.
 async fn reload_settings(state: Shared, settings: Settings) -> ApiResult<Json<Value>> {
     let client = match Providers::from_settings(&settings) {
-        Ok(providers) => Ok(Client::new(providers).map_err(|e| bad_request(format!("{e:#}")))?),
-        Err(_) => Err("no usable LLM provider; enable a provider in settings".into()),
+        Ok(providers) => Client::new(providers).map_err(|e| format!("{e:#}")),
+        Err(e) => Err(format!("{e:#}")),
     };
     apply_client(state, settings, client).await
 }
@@ -2010,7 +2032,7 @@ async fn auto_session_title(
         })
         .ok_or_else(|| bad_request("该会话还没有用户消息，无法自动命名"))?;
     let client = title_client(&state, requested, task.as_deref())?;
-    let title = generate_title(&client, &text)
+    let title = generate_title(&client.for_conversation(&session), &text)
         .await
         .map_err(|e| api_error(StatusCode::BAD_GATEWAY, format!("自动命名失败：{e:#}")))?;
     Ok(Json(store_session_title(
@@ -2294,7 +2316,7 @@ async fn restore_session(
             ));
             fallback
         } else {
-            match client.switch(requested) {
+            match client.switch_resolved(requested) {
                 Ok(client) => client,
                 Err(e) => {
                     let fallback = client.clone();
@@ -3259,6 +3281,10 @@ async fn create_task(
             let requested = settings_model.or(title_model_override);
             let Ok(client) = title_client(&state, requested.as_deref(), Some(&live)) else {
                 return;
+            };
+            let client = match live.session_id() {
+                Some(id) => client.for_conversation(&id),
+                None => client,
             };
             let Ok(title) = generate_title(&client, &first_prompt).await else {
                 return;

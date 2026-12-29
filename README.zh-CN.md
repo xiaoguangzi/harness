@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-一个用 Rust 编写的极简编码代理（coding-agent）框架。它通过原生 HTTP（带流式传输）与任意组合的 LLM 网关通信，支持 Anthropic Messages 协议或 OpenAI Responses 协议。
+一个用 Rust 编写的极简编码代理（coding-agent）框架。它通过原生 HTTP（带流式传输）与任意组合的 LLM 网关通信，支持 Anthropic Messages、OpenAI Responses 或 OpenAI Chat Completions 协议。
 
 ## 环境要求
 
@@ -44,7 +44,7 @@ harness --help                          # 查看全部选项
 | 环境变量 | 默认值 |
 |---|---|
 | `HARNESS_SETTINGS` | 读取这个[配置](#配置)文件，代替 `~/.harness/settings.json`（`--settings FILE` 优先） |
-| `HARNESS_MODEL` | 配置中的 `model`，否则 `anthropic/claude-opus-5` |
+| `HARNESS_MODEL` | 配置中的 `model`，否则使用环境变量提供的 `anthropic/claude-opus-5` 或已启用服务中列出的第一个模型 |
 | `HARNESS_SUBAGENT_MODEL` | 配置中的 `subagent_model`，否则与主模型相同 |
 | `HARNESS_MAX_TOKENS` | 配置中的 `max_tokens`，否则默认 `64000`，DeepSeek 的 low 为 `8192`、medium 为 `16384`，窗口至少 256,000 Token 时 medium 为 `32768`。provider 和单个模型设置优先 |
 | `HARNESS_EFFORT` | 配置中的 `effort`，否则 DeepSeek 默认 `medium`，其他模型默认 `high` |
@@ -244,6 +244,12 @@ pnpm desktop
 
 ## LLM 网关
 
+在桌面端「设置 → 模型与服务」中，先保存服务，再为它添加模型。服务可以暂时没有模型。点击服务右侧的垃圾桶并确认后，所有项目都会移除该服务的本地配置、模型列表及指向它的模型选择。其他服务上的同名模型不受影响。来自环境变量的服务需在环境中移除。
+
+点击服务旁的铅笔可修改协议、服务地址、鉴权方式、密钥和自定义请求头。服务名用于关联模型，编辑时保持不变。已有密钥和请求头值留空会保留原值。更换域名、端口或 URL 协议时，请重新填写或移除旧凭据。
+
+[OpenCode Go](https://opencode.ai/docs/console/go/#where-can-i-use-it) 官方地址会自动携带每个会话的 `x-opencode-session`。使用中转网关时，可在自定义请求头中将该字段设为 `{{session_id}}`，由 Harness 在发送时替换。手动设置的同名请求头优先。
+
 在[配置](#配置)的 `providers` 下声明网关。每个网关只说一种协议；模型以 `<provider>/<model>` 寻址。
 
 ```json
@@ -272,15 +278,15 @@ pnpm desktop
 
 | 字段 | 说明 |
 |---|---|
-| `protocol` | `anthropic`（`POST {base_url}/v1/messages`）或 `openai-responses`（`POST {base_url}/v1/responses`）；`base_url` 中已有的 `/v1` 不会重复拼接 |
+| `protocol` | `anthropic`（`POST {base_url}/v1/messages`）、`openai-responses`（`POST {base_url}/v1/responses`）或 `openai-chat`（`POST {base_url}/v1/chat/completions`，也可写作 `chat-completions`）；`base_url` 中已有的 `/v1` 不会重复拼接 |
 | `api_key` | 以 `x-api-key`（Anthropic）或 `Authorization: Bearer`（OpenAI）发送；可用 `"auth": "bearer"` / `"x-api-key"` 覆盖 |
 | `enabled` | 默认 `true`；设为 `false` 后保留该 provider 及其模型配置，但不再用于 `/model`、模型选择器和新请求。桌面端模型设置中有对应开关，关闭后自动收起模型列表 |
 | `headers` | 额外的请求头。请求带有 `User-Agent: harness/<version>`，同时服务多个 agent 的网关（比如 magpie）据此把 harness 的用量单独统计；在这里设置 `User-Agent` 会替换它 |
 | `max_tokens` | 输出上限：顶层、按 provider 或按模型设置 |
 | `context_window` | 模型的上下文窗口（token 数）：顶层、按 provider 或按模型设置；会话在窗口占满前会被[压缩](#上下文压缩)。不设置时，常见模型用它们自己的窗口（Claude Opus 4.6 及以后、Sonnet 4.6 及以后、Haiku 5.5 和 Fable 为 1M；更早的 Claude 模型为 200k；GPT-5 为 400k；网关加了前缀如 `anthropic/claude-…` 也能识别），其他模型为 `200000`；网关允许的更小时请手动设置 |
-| `effort` | 顶层或按模型设置：`low`、`medium`、`high`、`xhigh` 或 `max`。以 Anthropic 的 `output_config.effort` 或 OpenAI 的 `reasoning.effort` 发送；`extra_body` 仍可覆盖它，例如对不支持 effort 的模型用 `{"output_config": null}` |
+| `effort` | 顶层或按模型设置：`low`、`medium`、`high`、`xhigh` 或 `max`。以 Anthropic 的 `output_config.effort`、OpenAI Responses 的 `reasoning.effort` 或 Chat Completions 的 `reasoning_effort` 发送（DeepSeek 模型不发送，因为它们会拒绝该参数；此时可用 `extra_body` 设置）；`extra_body` 仍可覆盖它，例如对不支持 effort 的模型用 `{"output_config": null}` |
 | `extra_body` | 合并进每个请求体，也可按模型设置；`null` 会移除默认键，例如对不支持自适应思考的模型用 `{"thinking": null}`，或对拒绝加密推理的网关用 `{"include": null}` |
-| `multimodal` | 按模型设置，默认 `true`：该模型是否接受图片和 PDF。设为 `false` 后，用户发送的图片/PDF 会被拦截并提示；工具返回的图片/PDF 在请求里替换为文字占位。桌面端供应商对话框能按模型编辑 `max_tokens`、`context_window`、`effort`、`price`、`extra_body` 和 `multimodal` |
+| `multimodal` | 按模型设置，默认 `true`：该模型是否接受图片和 PDF。设为 `false` 后，用户发送的图片/PDF 会被拦截并提示；工具返回的图片/PDF 在请求里替换为文字占位。桌面端添加模型时可设置上下文长度、最大输出、思考和多模态支持 |
 | `fallbacks`、`eager_input_streaming` | 仅 Anthropic 的 API 特性；`api.anthropic.com` 默认开启，网关默认关闭 |
 | `advisor` | 仅 Anthropic：设置了顾问时请求带上 [advisor](#顾问advisor) 工具。`api.anthropic.com` 默认开启，网关默认关闭（网关可能不转发它） |
 | `tool_result_media` | 仅 Anthropic：工具返回的图片和 PDF（`read`、MCP 工具）放在 `tool_result` 里。`api.anthropic.com` 默认开启；网关默认关闭，此时它们放在同一条消息里、紧跟工具结果之后，因为很多网关会丢掉工具结果里的图片 |
@@ -321,7 +327,7 @@ harness provider add magpie-openai --protocol openai-responses --base-url http:/
 harness provider sync magpie-openai --include 'codex/*'
 ```
 
-会话中途可用 `/model <provider>/<model>` 直接切换模型，或输入无参数的 `/model` 并回车打开模型面板：第一行显示主模型和子代理默认模型，Tab 切换列表设置的是哪一个，↑/↓ 选择模型（模型多到一屏放不下时可输入文字筛选；Enter 采用高亮的模型，仅筛选不会改变设置），←/→ 调整共同的会话 effort（`auto`、`low`、`medium`、`high`、`xhigh`、`max`）。列表下方显示 effort、协议以及配置的上下文/输出上限；Enter 一次应用所有预览修改，Esc 放弃修改，仅影响本次会话。子代理默认模型可设置为跟随主模型，也可独立选择；代理自身指定的模型仍优先，已有子代理保留原模型。重定向输入时仍打印 provider、模型列表和实际生效的设置。`/effort <level>` 修改本次会话剩余部分的推理强度（`/model` 切换后保留），`/effort auto` 恢复为配置值。历史始终以 Anthropic 形式保存，请求 OpenAI 时再转换（`function_call` / `function_call_output`、`input_image`、`input_file`）；请求是无状态的（`store: false`），推理项会以其加密内容重放。如果网关不提供加密内容，DeepSeek 模型之前的推理会以明文传回，否则它每次调用工具后都要从头规划。绑定模型的块（Anthropic thinking、OpenAI reasoning）只会发回产生它们的那个模型。子代理可以通过 `subagent_model` 或代理自身的 `model` 使用不同的网关。
+会话中途可用 `/model <provider>/<model>` 直接切换模型，或输入无参数的 `/model` 并回车打开模型面板：第一行显示主模型和子代理默认模型，Tab 切换列表设置的是哪一个，↑/↓ 选择模型（模型多到一屏放不下时可输入文字筛选；Enter 采用高亮的模型，仅筛选不会改变设置），←/→ 调整共同的会话 effort（`auto`、`low`、`medium`、`high`、`xhigh`、`max`）。列表下方显示 effort、协议以及配置的上下文/输出上限；Enter 一次应用所有预览修改，Esc 放弃修改，仅影响本次会话。子代理默认模型可设置为跟随主模型，也可独立选择；代理自身指定的模型仍优先，已有子代理保留原模型。重定向输入时仍打印 provider、模型列表和实际生效的设置。`/effort <level>` 修改本次会话剩余部分的推理强度（`/model` 切换后保留），`/effort auto` 恢复为配置值。历史始终以 Anthropic 形式保存，请求 OpenAI 时再转换：Responses 使用 `function_call` / `function_call_output`、`input_image`、`input_file`，请求无状态（`store: false`），推理项以其加密内容重放；Chat Completions 使用 `tool_calls` / `tool` 消息、`image_url`、`file`，不回放推理。如果 Responses 网关不提供加密内容，DeepSeek 模型之前的推理会以明文传回，否则它每次调用工具后都要从头规划。绑定模型的块（Anthropic thinking、OpenAI reasoning）只会发回产生它们的那个模型。子代理可以通过 `subagent_model` 或代理自身的 `model` 使用不同的网关。
 
 ## 顾问（Advisor）
 

@@ -104,12 +104,12 @@ export default function ModelPicker({ model, models, providers, modelDetails, ef
       {groups.length > 1 ? <button type="button" className="model-provider" aria-expanded={providersOpen} aria-label={`切换模型服务：${activeGroup.label}`} onClick={() => setProvidersOpen(value => !value)}>
         <Box size={15}/>
         <span className="model-provider-name">{activeGroup.label}</span>
-        {activeGroup.protocol && <span className="model-provider-badge">{activeGroup.protocol === "anthropic" ? "Anthropic" : activeGroup.protocol === "openai-responses" ? "OpenAI" : activeGroup.protocol}</span>}
+        {activeGroup.protocol && <span className="model-provider-badge">{activeGroup.protocol === "anthropic" ? "Anthropic" : activeGroup.protocol === "openai-responses" || activeGroup.protocol === "openai-chat" ? "OpenAI" : activeGroup.protocol}</span>}
         <ChevronRight size={14}/>
       </button> : <div className="model-provider">
         <Box size={15}/>
         <span className="model-provider-name">{activeGroup.label}</span>
-        {activeGroup.protocol && <span className="model-provider-badge">{activeGroup.protocol === "anthropic" ? "Anthropic" : activeGroup.protocol === "openai-responses" ? "OpenAI" : activeGroup.protocol}</span>}
+        {activeGroup.protocol && <span className="model-provider-badge">{activeGroup.protocol === "anthropic" ? "Anthropic" : activeGroup.protocol === "openai-responses" || activeGroup.protocol === "openai-chat" ? "OpenAI" : activeGroup.protocol}</span>}
       </div>}
       {providersOpen && <div className="model-provider-list" role="listbox" aria-label="选择模型服务">
         {groups.map(item => <button type="button" role="option" aria-selected={item.key === activeGroup.key} className={item.key === activeGroup.key ? "model-provider-option selected" : "model-provider-option"} key={item.key} onClick={() => {

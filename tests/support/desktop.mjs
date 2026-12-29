@@ -71,9 +71,13 @@ export async function configure(page, gateway, { welcome = false, key = "fixture
     await button("模型与服务").click()
   }
   await button("添加服务").click()
-  for (const [name, value] of Object.entries({ name: "local", base_url: gateway, model: "test", api_key: key }))
+  for (const [name, value] of Object.entries({ name: "local", base_url: gateway, api_key: key }))
     await page.locator('[name="' + name + '"]').fill(value)
-  await button("保存并设为默认").click()
+  await button("保存服务").click()
+  await page.getByRole("button", { name: "为 local 添加模型", exact: true }).click()
+  await page.locator('[name="provider-model"]').fill("test")
+  await page.getByLabel("同时设为默认模型").check()
+  await button("保存模型").click()
   await page.getByLabel("选择模型", { exact: true }).waitFor()
   await button("关闭设置").click()
 }

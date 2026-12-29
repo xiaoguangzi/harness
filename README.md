@@ -1,7 +1,7 @@
 # harness
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A minimal coding-agent harness in Rust. It talks to any mix of LLM gateways that speak the Anthropic Messages protocol or the OpenAI Responses protocol (raw HTTP with streaming).
+A minimal coding-agent harness in Rust. It talks to any mix of LLM gateways that speak the Anthropic Messages, OpenAI Responses or OpenAI Chat Completions protocol (raw HTTP with streaming).
 
 ## Requirements
 
@@ -43,7 +43,7 @@ Rerun `cargo install --path crates/server` after pulling changes. While developi
 | Variable | Default |
 |---|---|
 | `HARNESS_SETTINGS` | read this [settings](#settings) file instead of `~/.harness/settings.json` (`--settings FILE` wins) |
-| `HARNESS_MODEL` | `model` from the settings, else `anthropic/claude-opus-5` |
+| `HARNESS_MODEL` | `model` from the settings, then the implicit Anthropic provider’s `anthropic/claude-opus-5` or the first listed model on an enabled provider |
 | `HARNESS_SUBAGENT_MODEL` | `subagent_model` from the settings, else the main model |
 | `HARNESS_MAX_TOKENS` | `max_tokens` from the settings, else `64000`. DeepSeek defaults to `8192` at low and `16384` at medium (`32768` at medium for windows of at least 256,000 tokens). Provider and model overrides take precedence |
 | `HARNESS_EFFORT` | `effort` from the settings, else `medium` for DeepSeek and `high` for other models |
@@ -243,6 +243,12 @@ SSH requires Bash on the remote host, previously trusted host keys and nonintera
 
 ## LLM gateways
 
+In the desktop app, open **Settings → Models and services** to save a provider before adding any models. Click the trash icon beside a provider and confirm to remove its local settings, listed models and associated model selections across all projects. Other providers keep their copies of the same model IDs. Remove environment providers through their environment variables.
+
+Use the pencil beside a provider to change its protocol, URL, authentication, API key or custom headers. The name stays fixed so model references remain valid. Leave a stored key or header value blank to keep it. If the scheme, host or port changes, re-enter or remove the old credentials.
+
+Harness sends a stable `x-opencode-session` per conversation to official [OpenCode Go](https://opencode.ai/docs/console/go/#where-can-i-use-it) endpoints. For a proxy, set this custom header to `{{session_id}}` to insert the conversation ID at request time. An explicit header takes precedence.
+
 Declare gateways under `providers` in the [settings](#settings). Each one speaks one protocol; models are addressed as `<provider>/<model>`.
 
 ```json
@@ -271,15 +277,15 @@ Declare gateways under `providers` in the [settings](#settings). Each one speaks
 
 | Field | |
 |---|---|
-| `protocol` | `anthropic` (`POST {base_url}/v1/messages`) or `openai-responses` (`POST {base_url}/v1/responses`); a `/v1` already in `base_url` is not doubled |
+| `protocol` | `anthropic` (`POST {base_url}/v1/messages`), `openai-responses` (`POST {base_url}/v1/responses`) or `openai-chat` (`POST {base_url}/v1/chat/completions`, also accepted as `chat-completions`); a `/v1` already in `base_url` is not doubled |
 | `api_key` | sent as `x-api-key` (Anthropic) or `Authorization: Bearer` (OpenAI); override with `"auth": "bearer"` / `"x-api-key"` |
 | `enabled` | default `true`; set to `false` to keep a provider and its models in the settings but stop using them in `/model`, the model picker and new requests. The desktop model settings have a switch for it and collapse the disabled provider's model list |
 | `headers` | extra request headers. Requests carry `User-Agent: harness/<version>`, by which gateways that serve several agents (magpie, say) tell the harness's usage apart; a `User-Agent` here replaces it |
 | `max_tokens` | output cap: top level, per provider or per model |
 | `context_window` | the model's context window in tokens: top level, per provider or per model; the conversation is [compacted](#compaction) before it fills up. Without one, well-known models get theirs (1M for Claude Opus 4.6 and later, Sonnet 4.6 and later, Haiku 5.5 and Fable; 200k for older Claude models; 400k for GPT-5, also behind a gateway's prefix such as `anthropic/claude-…`) and others `200000`; set it when a gateway allows less |
-| `effort` | top level or per model: `low`, `medium`, `high`, `xhigh` or `max`. Sent as Anthropic `output_config.effort` or OpenAI `reasoning.effort`; `extra_body` still overrides it, e.g. `{"output_config": null}` for a model that takes no effort |
+| `effort` | top level or per model: `low`, `medium`, `high`, `xhigh` or `max`. Sent as Anthropic `output_config.effort`, OpenAI Responses `reasoning.effort`, or Chat Completions `reasoning_effort` (not for DeepSeek models, which reject it; use `extra_body` there); `extra_body` still overrides it, e.g. `{"output_config": null}` for a model that takes no effort |
 | `extra_body` | merged into every request body, also per model; a `null` removes a default key, e.g. `{"thinking": null}` for a model without adaptive thinking, or `{"include": null}` for a gateway that rejects encrypted reasoning |
-| `multimodal` | per model, default `true`: whether the model takes images and PDFs. When `false`, images/PDFs sent by the user are refused with a clear message, and images/PDFs a tool returns are replaced by text placeholders in the request. The desktop provider dialog edits each model's `max_tokens`, `context_window`, `effort`, `price`, `extra_body` and `multimodal` separately |
+| `multimodal` | per model, default `true`: whether the model takes images and PDFs. When `false`, images/PDFs sent by the user are refused with a clear message, and images/PDFs a tool returns are replaced by text placeholders in the request. When adding a model in the desktop app, you can set its context window, output limit, thinking and multimodal support |
 | `fallbacks`, `eager_input_streaming` | Anthropic-only API features; default on for `api.anthropic.com`, off for gateways |
 | `advisor` | Anthropic only: requests carry the [advisor](#advisor) tool when one is chosen. Default on for `api.anthropic.com`, off for gateways, which may not pass it on |
 | `tool_result_media` | Anthropic only: images and PDFs a tool returns (`read`, MCP tools) stay inside its `tool_result`. Default on for `api.anthropic.com`; off for gateways, where they follow the tool results in the same message instead, because many gateways drop them from tool results |
@@ -320,7 +326,7 @@ harness provider add magpie-openai --protocol openai-responses --base-url http:/
 harness provider sync magpie-openai --include 'codex/*'
 ```
 
-Switch models mid-conversation with `/model <provider>/<model>`, or run `/model` without arguments to open the model panel. Its first row shows the main model and the subagents' default: Tab switches which of the two the list sets, ↑/↓ selects a model (with more models than fit, typing filters; Enter takes the highlighted model, filtering alone changes nothing), and ←/→ adjusts the shared session effort (`auto`, `low`, `medium`, `high`, `xhigh`, `max`). Under the list the panel shows the effort, the protocol and the configured context/output limits. Enter applies all previewed changes to this session; Esc cancels them. Subagents can follow the main model or use a separate default; agent-specific models still take priority and existing children keep their original model. Redirected input still prints providers, models and effective settings. `/effort <level>` changes the effort for the rest of the session (kept across `/model`), and `/effort auto` goes back to the configured one. The history is kept in Anthropic form and converted for OpenAI (`function_call` / `function_call_output`, `input_image`, `input_file`); requests are stateless (`store: false`), with reasoning items replayed from their encrypted content. DeepSeek models behind a gateway that gives no encrypted copy get their earlier reasoning back as plain text; without it they plan from scratch after every tool call. Model-bound blocks (Anthropic thinking, OpenAI reasoning) are only sent back to the model that produced them. Subagents can use a different gateway through `subagent_model` or an agent's `model`.
+Switch models mid-conversation with `/model <provider>/<model>`, or run `/model` without arguments to open the model panel. Its first row shows the main model and the subagents' default: Tab switches which of the two the list sets, ↑/↓ selects a model (with more models than fit, typing filters; Enter takes the highlighted model, filtering alone changes nothing), and ←/→ adjusts the shared session effort (`auto`, `low`, `medium`, `high`, `xhigh`, `max`). Under the list the panel shows the effort, the protocol and the configured context/output limits. Enter applies all previewed changes to this session; Esc cancels them. Subagents can follow the main model or use a separate default; agent-specific models still take priority and existing children keep their original model. Redirected input still prints providers, models and effective settings. `/effort <level>` changes the effort for the rest of the session (kept across `/model`), and `/effort auto` goes back to the configured one. The history is kept in Anthropic form and converted for OpenAI: Responses uses `function_call` / `function_call_output`, `input_image`, `input_file`, stateless requests (`store: false`) and replays reasoning items from their encrypted content; Chat Completions uses `tool_calls` / `tool` messages, `image_url`, `file`, and does not replay reasoning. DeepSeek models behind a Responses gateway that gives no encrypted copy get their earlier reasoning back as plain text; without it they plan from scratch after every tool call. Model-bound blocks (Anthropic thinking, OpenAI reasoning) are only sent back to the model that produced them. Subagents can use a different gateway through `subagent_model` or an agent's `model`.
 
 ## Advisor
 

@@ -165,7 +165,13 @@ pub async fn post(
     let encoding = Instant::now();
     let plain = serde_json::to_vec(body).context("serializing the request")?;
     let compressed = if gzip { compress(&plain)? } else { None };
-    let mut req = http.post(url).header("content-type", "application/json");
+    let mut req = http.post(url);
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        req = req.header("content-type", "application/json");
+    }
     for (k, v) in headers {
         // These describe the bytes actually sent.
         if !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length")
@@ -320,6 +326,9 @@ pub async fn read_sse(
             let event = String::from_utf8_lossy(&raw);
             for data in event.lines().filter_map(|l| l.strip_prefix("data:")) {
                 let data = data.trim();
+                if data == last {
+                    return Ok(());
+                }
                 if !data.starts_with('{') {
                     continue;
                 }

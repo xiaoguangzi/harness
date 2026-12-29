@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
-import { writeFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { test } from "node:test"
-import { desktop, serve, configure, respondToTitle } from "./support/desktop.mjs"
+import { setTimeout as delay } from "node:timers/promises"
+import { desktop, serve, configure, request, respond, respondToTitle } from "./support/desktop.mjs"
 
 test("Electron → Rust → approved Bash → streamed reply → SQLite resume and stop", { timeout: 60000 }, async t => {
   const { home, start } = await desktop(t, "ui")
@@ -114,4 +115,209 @@ test("Quitting Harness releases the main workspace without a main-process except
   })
   await app.close()
   assert.doesNotMatch(errors.join(""), /QUIT_ERROR|Object has been destroyed/)
+})
+
+test("Provider deletion clears only its selections and switches the next turn to a valid model", { timeout: 35000 }, async t => {
+  const { home, start } = await desktop(t, "remove-provider")
+  const requests = []
+  const pending = Promise.withResolvers()
+  const gateway = await serve(t, async (req, res) => {
+    let raw = ""
+    for await (const chunk of req) raw += chunk
+    const message = JSON.parse(raw)
+    if (respondToTitle(res, message)) return
+    requests.push([req.headers["x-api-key"], message.model])
+    if (requests.length === 1) pending.resolve(res)
+    else respond(res, "第二次完成")
+  })
+  const settings = join(home, ".harness/settings.json")
+  const read = async () => JSON.parse(await readFile(settings, "utf8"))
+  const kept = { protocol: "anthropic", base_url: gateway, api_key: "keep", models: { "org/shared": { max_tokens: 555 } } }
+  await mkdir(join(home, ".harness"))
+  await writeFile(settings, JSON.stringify({
+    providers: { relay: { ...kept, api_key: "remove" }, "relay-2": kept },
+    model: "relay/org/shared", subagent_model: "relay/other", advisor_model: "relay/advisor", title_model: "relay-2/org/shared",
+  }))
+  const { page } = await start(home)
+  const button = name => page.getByRole("button", { name, exact: true })
+  await page.locator("textarea").fill("第一次")
+  await button("发送").click()
+  const first = await pending.promise
+  await button("设置").click()
+  await button("模型与服务").click()
+  await button("删除服务 relay").click()
+  await button("取消").click()
+  assert.equal((await read()).model, "relay/org/shared")
+  await button("删除服务 relay").click()
+  await button("确认删除服务").click()
+  await page.getByText("已删除服务 relay。").waitFor()
+  const saved = await read()
+  assert.deepEqual(saved.providers, { "relay-2": kept })
+  for (const key of ["model", "subagent_model", "advisor_model"]) assert.ok(!(key in saved))
+  assert.equal(saved.title_model, "relay-2/org/shared")
+  assert.equal((await request(page, "/api/providers", { provider: "relay" }, "DELETE")).status, 400)
+  assert.deepEqual(await read(), saved)
+  await button("关闭设置").click()
+  respond(first, "第一次完成")
+  await page.getByText("第一次完成", { exact: true }).waitFor()
+  await page.locator("textarea").fill("第二次")
+  await button("发送").click()
+  await page.getByText("第二次完成", { exact: true }).waitFor()
+  assert.deepEqual(requests, [["remove", "org/shared"], ["keep", "org/shared"]])
+})
+
+test("Empty and disabled services can be deleted, model drafts and discovery stay on their own service", { timeout: 35000 }, async t => {
+  const { home, start } = await desktop(t, "provider-models")
+  const discovery = Promise.withResolvers()
+  const gateway = await serve(t, (_, res) => discovery.resolve(res))
+  const { app, page } = await start(home)
+  const button = name => page.getByRole("button", { name, exact: true })
+  await button("连接模型服务").click()
+  for (const name of ["anthropic", "other"]) {
+    await button("添加服务").click()
+    await page.getByLabel("服务名称").fill(name)
+    await page.getByLabel("服务地址").fill(gateway)
+    await button("保存服务").click()
+    await button("为 " + name + " 添加模型").waitFor()
+    assert.equal((await request(page, "/api/info")).body.config.active, null)
+  }
+  await button("为 anthropic 添加模型").click()
+  await page.getByLabel("上下文长度").fill("50000")
+  await page.getByLabel("支持思考").uncheck()
+  await button("获取模型列表").click()
+  const response = await discovery.promise
+  await button("为 other 添加模型").click()
+  const loaded = page.waitForResponse(res => res.url().endsWith("/api/providers/models"))
+  response.end(JSON.stringify({ data: [{ id: "should-not-appear" }] }))
+  await loaded
+  assert.equal(await page.getByLabel("上下文长度").inputValue(), "")
+  assert.equal(await page.getByLabel("支持思考").isChecked(), true)
+  assert.equal(await page.locator(".provider-model-discovery select").count(), 0)
+  await page.getByLabel("启用 anthropic 服务").click()
+  await page.getByText("已关闭服务 anthropic").waitFor()
+  await button("删除服务 anthropic").click()
+  await button("确认删除服务").click()
+  await page.getByText("已删除服务 anthropic。").waitFor()
+  await page.getByLabel("模型 ID").fill("shared")
+  await page.getByLabel("同时设为默认模型").check()
+  await button("保存模型").click()
+  await page.getByText("已添加模型 shared，并设为默认模型。").waitFor()
+  // A second project's live client must also stop offering the deleted service.
+  const path = join(home, "second-project")
+  await mkdir(path)
+  const opened = app.waitForEvent("window")
+  assert.equal((await request(page, "/desktop/open-project?window=new", { path })).status, 200)
+  const second = await opened
+  await second.getByLabel("选择模型", { exact: true }).waitFor()
+  await page.bringToFront()
+  await button("删除服务 other").click()
+  await button("确认删除服务").click()
+  await page.getByText("尚无模型服务。添加服务后即可开始新任务。").waitFor()
+  await button("关闭设置").click()
+  await button("连接模型服务").waitFor()
+  const config = (await request(page, "/api/info")).body.config
+  assert.equal(config.active, null)
+  assert.deepEqual(config.providers, [])
+  await second.getByRole("button", { name: "连接模型服务" }).waitFor()
+  assert.equal((await request(second, "/api/info")).body.config.active, null)
+})
+
+test("Provider editor rotates credentials and routes Chat Completions by conversation", { timeout: 40000 }, async t => {
+  const { home, start } = await desktop(t, "provider-edit")
+  const calls = []
+  const gateway = await serve(t, async (req, res) => {
+    let raw = ""
+    for await (const chunk of req) raw += chunk
+    const message = JSON.parse(raw)
+    const title = !message.tools?.length
+    calls.push({ url: req.url, headers: req.headers, title })
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    const delta = { content: title ? "对话标题" : "模型回复" }
+    res.end("data: " + JSON.stringify({ choices: [{ delta, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n")
+  })
+  const { page } = await start(home)
+  const button = name => page.getByRole("button", { name, exact: true })
+  const settings = async () => JSON.parse(await readFile(join(home, ".harness/settings.json"), "utf8"))
+  await button("连接模型服务").click()
+  await button("添加服务").click()
+  await page.getByLabel("服务名称").fill("relay")
+  await page.getByLabel("服务地址").fill(gateway)
+  await page.getByLabel("API 密钥").fill("original-secret")
+  await button("添加请求头").click()
+  await page.getByLabel("请求头名称 1").fill("X-Project")
+  await page.getByLabel("请求头值 1").fill("project-private")
+  await button("保存服务").click()
+  await button("为 relay 添加模型").click()
+  await page.getByLabel("模型 ID").fill("org/model")
+  await page.getByLabel("上下文长度").fill("34567")
+  await page.getByLabel("同时设为默认模型").check()
+  await button("保存模型").click()
+  await page.getByText("已添加模型 org/model，并设为默认模型。").waitFor()
+  const original = await settings()
+  await button("编辑服务 relay").click()
+  assert.equal(await page.getByLabel("API 密钥").inputValue(), "")
+  assert.equal(await page.getByLabel("请求头值 1").inputValue(), "")
+  assert.doesNotMatch(JSON.stringify((await request(page, "/api/info")).body), /original-secret|project-private/)
+  await page.locator('select[name="protocol"]').selectOption("openai-chat")
+  await page.getByLabel("服务地址").fill(gateway + "/openai/v1")
+  await button("添加请求头").click()
+  await page.getByLabel("请求头名称 2").fill("X-OpenCode-Session")
+  await page.getByLabel("请求头值 2").fill("{{session_id}}")
+  await button("保存更改").click()
+  await page.getByText("已更新服务 relay。").waitFor()
+  const edited = await settings()
+  assert.equal(edited.model, original.model)
+  assert.deepEqual(edited.providers.relay.models, original.providers.relay.models)
+  assert.equal(edited.providers.relay.api_key, "original-secret")
+  assert.equal(edited.providers.relay.headers["X-Project"], "project-private")
+  const update = fields => request(page, "/api/providers", { name: "relay", protocol: "openai-chat", ...fields }, "PUT")
+  for (const fields of [
+    { headers: { "bad name": "invalid" } }, { headers: { "X-Project": "v\r\nInjected: value" } },
+    { headers: { "X-Name": "1", "x-name": "2" } }, { base_url: "https://other.example" },
+    { base_url: "https://other.example", api_key: "replacement" }, { name: "missing" },
+  ]) assert.equal((await update(fields)).status, 400)
+  assert.deepEqual(await settings(), edited)
+  await button("编辑服务 relay").click()
+  await page.getByLabel("API 密钥").fill("replacement")
+  await page.getByLabel("请求头值 2").fill("project-updated")
+  await button("保存更改").click()
+  await page.getByText("已更新服务 relay。").waitFor()
+  await button("关闭设置").click()
+
+  const startTask = async prompt => (await request(page, "/api/tasks", { prompt })).body
+  async function idle(id) {
+    for (let n = 0; n < 150; n++) {
+      const task = (await request(page, "/api/tasks/" + id)).body
+      if (task.status === "idle") return
+      assert.notEqual(task.status, "error", task.error)
+      await delay(30)
+    }
+    assert.fail("chat did not finish")
+  }
+  const first = await startTask("第一条")
+  await idle(first.id)
+  await request(page, "/api/tasks/" + first.id + "/messages", { prompt: "同一会话" })
+  await idle(first.id)
+  const other = await startTask("另一个会话")
+  await idle(other.id)
+  for (let n = 0; calls.length < 5 && n < 100; n++) await delay(20)
+  assert.notEqual(first.session_id, other.session_id)
+  assert.deepEqual(calls.filter(c => !c.title).map(c => c.headers["x-opencode-session"]), [first.session_id, first.session_id, other.session_id])
+  assert.deepEqual(calls.filter(c => c.title).map(c => c.headers["x-opencode-session"]).sort(), [first.session_id, other.session_id].sort())
+  for (const { url, headers } of calls) {
+    assert.equal(url, "/openai/v1/chat/completions")
+    assert.equal(headers.authorization, "Bearer replacement")
+    assert.equal(headers["x-project"], "project-updated")
+    assert.match(headers["user-agent"], /^harness\//)
+  }
+  await button("设置").click()
+  await button("模型与服务").click()
+  await button("编辑服务 relay").click()
+  await page.getByLabel("清除已保存的密钥").check()
+  await button("移除请求头 2").click()
+  await button("保存更改").click()
+  await page.getByText("已更新服务 relay。").waitFor()
+  const cleared = (await settings()).providers.relay
+  assert.ok(!("api_key" in cleared))
+  assert.deepEqual(cleared.headers, { "X-OpenCode-Session": "{{session_id}}" })
 })

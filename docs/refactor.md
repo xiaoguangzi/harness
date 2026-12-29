@@ -162,7 +162,7 @@ Agent 仅可操作本轮创建的标签。默认逐次审批，点击「查看�
 
 ### 后续验收
 
-新客户端目前支持 Anthropic Messages 与 OpenAI Responses，尚未新增 Chat Completions 协议。仍需完成线上模型、真实远程 MCP 与 SSH 验收、完整远程工作区、旧会话导入和应用打包。
+新客户端支持 Anthropic Messages、OpenAI Responses 与 OpenAI Chat Completions（`openai-chat`）协议。仍需完成线上模型、真实远程 MCP 与 SSH 验收、完整远程工作区、旧会话导入和应用打包。
 
 ## Phase N · 会话项目归属与编排
 

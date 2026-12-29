@@ -133,7 +133,12 @@ pub(super) async fn create(
 /// The headers of a request with `body`: the betas it needs among them.
 fn request_headers(target: &Target<'_>, body: &Value) -> Vec<(String, String)> {
     let mut headers = target.headers();
-    headers.push(("anthropic-version".into(), API_VERSION.into()));
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"))
+    {
+        headers.push(("anthropic-version".into(), API_VERSION.into()));
+    }
     let mut betas = Vec::new();
     if target.fallbacks() {
         betas.push(FALLBACK_BETA);
@@ -152,7 +157,11 @@ fn request_headers(target: &Target<'_>, body: &Value) -> Vec<(String, String)> {
     {
         betas.push(advisor::BETA);
     }
-    if !betas.is_empty() {
+    if !betas.is_empty()
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+    {
         headers.push(("anthropic-beta".into(), betas.join(",")));
     }
     headers

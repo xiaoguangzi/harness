@@ -186,7 +186,8 @@ export type TrajectoryResponse = {
   [key: string]: unknown
 }
 export type RecentProject = { path: string; name: string }
-export type Provider = { name: string; protocol: string; base_url: string; api_key?: string | null; enabled: boolean; models: string[] }
+export type ProviderEdit = { name: string; protocol: string; base_url?: string; api_key?: string; auth?: string; headers?: Record<string, string | null> }
+export type Provider = { name: string; header_names?: string[]; has_api_key?: boolean; auth?: string | null; implicit?: boolean; protocol: string; base_url: string; api_key?: string | null; enabled: boolean; models: string[] }
 export type ModelDetails = { context_window: number; max_tokens: number; effort: string; multimodal: boolean; thinking: boolean }
 export type Info = {
   cwd: string; workspace_id: string
@@ -276,7 +277,9 @@ export const api = {
     request(`tasks/${id}/questions/${question}`, typeof answer === "number"
       ? { status: "selected", index: answer }
       : answer ? { status: "custom", text: answer } : { status: "cancelled" }),
-  addProvider: (config: Record<string, string>) => request<{info: Info}>("providers", config),
+  addProvider: (config: ProviderEdit & {base_url: string}) => request<{info: Info}>("providers", config),
+  updateProvider: (config: ProviderEdit) => request<{info: Info}>("providers", config, "PUT"),
+  deleteProvider: (provider: string) => request<{info: Info}>("providers", { provider }, "DELETE"),
   setProviderEnabled: (provider: string, enabled: boolean) => request<{info: Info}>("providers/enabled", { provider, enabled }),
   addModel: (provider: string, model: string, options: {context_window?: number; max_tokens?: number; effort?: string; thinking?: boolean; multimodal?: boolean} = {}) => request<{info: Info}>("models", { provider, model, ...options }),
   deleteModel: (provider: string, model: string) => request<{info: Info}>("models", { provider, model }, "DELETE"),

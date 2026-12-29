@@ -202,6 +202,7 @@ impl Hooks {
                 .filter(|d| is_reader(&d.name))
                 .collect();
         }
+        let client = client.for_conversation(&self.session_id());
         for _ in 0..if agent { 50 } else { 1 } {
             let response = client
                 .create(PROMPT_SYSTEM, &tools, &messages, &mut |_| {})

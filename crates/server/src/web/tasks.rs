@@ -1712,7 +1712,9 @@ impl Task {
     /// `client` itself if that model no longer resolves.
     pub fn current_client(&self, client: &Client) -> Client {
         let model = self.meta.lock().unwrap().model.clone();
-        client.switch(&model).unwrap_or_else(|_| client.clone())
+        client
+            .switch_resolved(&model)
+            .unwrap_or_else(|_| client.clone())
     }
 
     /// Moves `agent` (this task's, locked) to `client`.

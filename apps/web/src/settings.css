@@ -71,13 +71,18 @@
   flex: none; background: var(--surface-hover); font-weight: 500;
 }
 .settings-main :is(.settings-secondary,.provider-model-select,.settings-actions button:not(.primary)):enabled:hover { background: var(--surface-active); }
-.settings-main .provider-model-delete:enabled:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.settings-main :is(.provider-model-delete, .provider-delete):enabled:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
 .settings-feedback { display: flex; align-items: center; gap: 7px; color: var(--success); }
 .settings-error, .settings-feedback.error { color: var(--danger); white-space: pre-wrap; }
 .settings-diagnostic, .settings-save-note { color: var(--muted); }
 .settings-diagnostic p { margin-top: 8px; }
 .settings-form-actions, .settings-actions, .provider-model-actions { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
 .settings-actions > :is(.note,.settings-save-note) { margin-right: auto; }
+.provider-clear-key { display: flex; justify-content: flex-end; align-items: center; gap: 6px; margin-top: 10px; }
+.provider-headers { display: grid; gap: 10px; margin-top: 20px; }
+.provider-header-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto; align-items: center; gap: 8px; }
+.provider-form input:read-only { color: var(--muted); }
+.provider-headers code { font-size: 12px; }
 .provider-form-fields { min-width: 0; border: 0; padding: 0; }
 .provider-form, .settings-form, .provider-model-form { display: grid; min-width: 0; gap: 16px; grid-template-columns: minmax(0,1fr); }
 .settings-fields { min-width: 0; }
@@ -105,6 +110,10 @@
 .provider.is-disabled .provider-title { opacity: .68; }
 .provider-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 16px 0 12px; }
 .provider-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.provider-confirm { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px; margin-bottom: 12px; border-radius: 8px; background: color-mix(in srgb, var(--danger) 6%, transparent); }
+.provider-confirm p { flex: 1 1 240px; }
+.provider-confirm .settings-form-actions { margin-left: auto; }
+.settings-main .provider-confirm .provider-delete { color: var(--danger); }
 .provider-switch { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .provider-switch > input { position: relative; order: 1; appearance: none; flex: none; width: 32px; height: 20px; border-radius: 10px; background: var(--switch-bg); cursor: pointer; transition: background .15s; }
 .provider-switch > input::after { content: ""; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--on-accent); transition: transform .15s; }
