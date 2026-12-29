@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { makeTempDirSync } from "./support/temp.mjs";
 
 const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const harnessBin = path.join(repoRoot, "target", "debug", "harness");
@@ -41,8 +42,8 @@ function startMcp(cwd) {
   return { call, callTool, close };
 }
 
-test("harness office CLI help and project skill installation", () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "harness-office-cli-"));
+test("harness office CLI help and project skill installation", (t) => {
+  const tmp = makeTempDirSync(t, "office-cli-");
   try {
     const help = spawnSync(harnessBin, ["office", "help"], { cwd: tmp, encoding: "utf8" });
     assert.equal(help.status, 0);
@@ -59,7 +60,7 @@ test("harness office CLI help and project skill installation", () => {
 });
 
 test("harness office-mcp guides, authoring, OOXML round-trip, and XLSX error gate", { timeout: 120000 }, async () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "harness-office-mcp-"));
+  const tmp = makeTempDirSync(t, "office-mcp-");
   const mcp = startMcp(tmp);
   try {
     const init = await mcp.call("initialize", {

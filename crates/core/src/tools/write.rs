@@ -9,11 +9,22 @@ use super::{FileChange, FileTracker, Tool, ToolOutput, parse_input};
 /// Creates or overwrites a file with the given contents.
 pub struct WriteTool {
     files: FileTracker,
+    documents: Option<std::sync::Arc<harness_workspace::documents::DocumentStore>>,
 }
 
 impl WriteTool {
     pub fn new(files: FileTracker) -> Self {
-        Self { files }
+        Self { files, documents: None }
+    }
+
+    pub fn new_with_documents(
+        files: FileTracker,
+        documents: std::sync::Arc<harness_workspace::documents::DocumentStore>,
+    ) -> Self {
+        Self {
+            files,
+            documents: Some(documents),
+        }
     }
 }
 
@@ -70,6 +81,11 @@ impl Tool for WriteTool {
         input.path = super::workdir::resolve(&input.path);
         let path = Path::new(&input.path);
         if let Err(e) = crate::subagent::worktree::check_write(path) {
+            return ToolOutput::error(e);
+        }
+        if let Some(documents) = &self.documents
+            && let Err(e) = documents.check_direct_write(path)
+        {
             return ToolOutput::error(e);
         }
         if path.is_dir() {

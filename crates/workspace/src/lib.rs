@@ -1,4 +1,5 @@
 //! Local execution context shared by agents and workspace services.
+pub mod documents;
 pub mod files;
 pub mod runtime;
 pub mod scheduling;

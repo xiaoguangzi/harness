@@ -1,15 +1,18 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import { AtSign, Bot, ChevronDown, ChevronRight, Download, File, FileDiff, FileText, Folder, FolderOpen,
-  ExternalLink, FolderTree, GitBranch, Globe, ListTree, Pin, PinOff, Maximize2, Minimize2, Package, PanelRight, Pencil, Plus, RefreshCw, Terminal, X } from "lucide-react"
-import { desktop, type Artifact, type FileRef, type Workspace } from "@harness/sdk"
+  Activity, ExternalLink, FolderTree, GitBranch, Globe, ListTree, Pin, PinOff, Maximize2, Minimize2, Package, PanelRight, Pencil, Plus, RefreshCw, Terminal, X } from "lucide-react"
+import { desktop, type Artifact, type FileRef, type RuntimeSnapshot, type Task, type Workspace } from "@harness/sdk"
 import DiffView from "../DiffView"
 import { ProjectTasks, type ProjectView } from "../Projects"
 import Menu from "../Menu"
 import { AgentSummary, useSubagents } from "../SubagentTree"
+import BackgroundTasks, { useBackgroundTasks, type BackgroundView } from "../RuntimeMenu"
 import AgentPane from "./AgentPane"
 import { attach, basename, key, snapshot, usePanel, type Tab } from "./state"
+import { DraftBanner } from "./DocumentBars"
 import { branchLabel, useBranch } from "../Branches"
+import { outsideProject, workspaceName } from "./location"
 import "./panel.css"
 
 const Shell = lazy(() => import("./Terminal"))
@@ -157,7 +160,17 @@ function Changes({ ws, task }: Props) {
   </div>
 }
 
+function useOpenHtml() {
+  const client = useQueryClient()
+  return async (path: string) => {
+    const state = await desktop.browser({ action: "open", path })
+    client.setQueryData(["browser"], state)
+    usePanel.setState({ tab: "browser" })
+  }
+}
+
 export function ArtifactCard({ item }: { item: Artifact | { path: string; size: number } }) {
+  const openHtml = useOpenHtml()
   const [error, report] = useState("")
   const file: FileRef = "id" in item ? snapshot(item) : { path: item.path }
   const name = basename(item.path)
@@ -175,6 +188,7 @@ export function ArtifactCard({ item }: { item: Artifact | { path: string; size: 
         {"id" in item ? (item.title !== name ? item.title + " · " : "") + "v" + item.version : "工作区原件"} · {Math.ceil(item.size / 1024)} KB
       </small></span>
     </button>
+    {/\.html?$/i.test(name) && <button className="open-original" title="在内置浏览器打开原件" onClick={() => act(openHtml(item.path))}><Globe size={14}/>{file.artifact ? "打开原件" : "浏览器打开"}</button>}
     {EXTERNAL_OPEN_RE.test(name) && <button className="open-original" title="用系统默认应用打开原件" onClick={() => act(desktop.external({ path: item.path }))}><ExternalLink size={14}/>打开</button>}
     {["docx", "xlsx", "pptx"].includes(ext) &&
       <button title="编辑原件" onClick={() => preview({ path: item.path }, true)}><Pencil size={15}/>编辑</button>}
@@ -200,6 +214,7 @@ function Versions({ ws }: Props) {
 
 function Actions({ ws, task, file, draft }: Props & { file: FileRef; draft: number }) {
   const client = useQueryClient()
+  const openHtml = useOpenHtml()
   const { preview, closeFile, dirty, recent, pinned, set } = usePanel()
   const fixed = pinned.includes(key(file))
   const [error, report] = useState("")
@@ -231,6 +246,8 @@ function Actions({ ws, task, file, draft }: Props & { file: FileRef; draft: numb
           const copy = await ws.upload(new window.File([await response.blob()], basename(file.path)))
           attach(draft, copy.path)
         })}><AtSign/>{file.artifact ? "复制并引用" : "添加到对话"}</button>
+        {/\.html?$/i.test(file.path) && <button disabled={busy || dirty} onClick={() => act(() => openHtml(file.path))}>
+          <Globe/>{file.artifact ? "在内置浏览器打开原件" : "在内置浏览器打开"}</button>}
         {file.artifact ?
           <button onClick={() => preview({ path: file.path })}>查看原件</button> :
           <button disabled={busy || dirty} onClick={() => act(async () => {
@@ -256,7 +273,7 @@ function Actions({ ws, task, file, draft }: Props & { file: FileRef; draft: numb
 
 type PanelProps = Props & { cwd: string; branch?: string }
 
-function Summary({ ws, task, cwd, branch }: PanelProps) {
+function Summary({ ws, task, cwd, branch, background, selectTask }: PanelProps & { background: BackgroundView; selectTask?: (task: Task) => void }) {
   const agents = useSubagents(task)
   const head = useBranch(cwd)
   const ref = branch || (head.data && branchLabel(head.data))
@@ -283,7 +300,7 @@ function Summary({ ws, task, cwd, branch }: PanelProps) {
   return <div className="summary-body">
     <h3>更改</h3>
     <button className="summary-project" onClick={() => usePanel.setState({ tab: "changes" })} title={cwd + (ref ? " · " + ref : "")}>
-      <GitBranch/><span className="truncate">{basename(cwd)}{ref && " · " + ref}</span>
+      {outsideProject ? <Folder/> : <GitBranch/>}<span className="truncate">{workspaceName(cwd)}{ref && " · " + ref}</span>
       {changes.data && (counts && paths.length > 0 ? <span className="diff-stats"><ins>+{added.toLocaleString()}</ins> <del>−{removed.toLocaleString()}</del></span> :
         <small>{paths.length ? paths.length + " 个文件" : "暂无更改"}</small>)}
     </button>
@@ -293,6 +310,10 @@ function Summary({ ws, task, cwd, branch }: PanelProps) {
       <AgentSummary agents={agents.data} onOpen={() => usePanel.setState({ tab: "agents" })}/>
     </section>}
     {agents.error && <p className="error">子智能体状态读取失败，{agents.error.message}</p>}
+    {task && (background.processes.length > 0 || background.remote.length > 0 || background.recovery.length > 0) && <section className="summary-background">
+      <h3>后台命令</h3>
+      <BackgroundTasks id={task} view={background} select={selectTask}/>
+    </section>}
   </div>
 }
 
@@ -344,12 +365,14 @@ function ProjectSummary({ project, ws, close }: { project: ProjectView; ws: Work
   </>
 }
 
-export default function Panel({ ws, task, cwd, branch, project, draft = task ?? 0 }: PanelProps & { project?: ProjectView; draft?: number }) {
+export default function Panel({ ws, task, cwd, branch, project, runtime, selectTask, draft = task ?? 0 }: PanelProps & { project?: ProjectView; draft?: number; runtime?: RuntimeSnapshot; selectTask?: (task: Task) => void }) {
   const { tab, set, file, recent, follow, preview, closeFile, dirty, pinned } = usePanel()
   const [widths, resize] = useState({ summary: 300, agents: 710, workspace: 465, preview: 0 })
   const [max, maximize] = useState(false)
   const [term, launch] = useState(0)
   const [error, report] = useState("")
+  const background = useBackgroundTasks(task, runtime)
+  const hasBackground = background.processes.length > 0 || background.remote.length > 0 || background.recovery.length > 0
   const current = useRef<Tab>("files")
   if (tab) current.current = tab
   const active = current.current
@@ -361,6 +384,9 @@ export default function Panel({ ws, task, cwd, branch, project, draft = task ?? 
   useEffect(() => {
     if (tab === "agents" && !task) { maximize(false); set({ tab: null }) }
   }, [tab, task, set])
+  useEffect(() => {
+    if (tab === "background" && !hasBackground) set({ tab: "files" })
+  }, [tab, hasBackground, set])
   const close = () => { maximize(false); set({ tab: null }) }
   function open(action: "new" | "open" | "reopen") {
     report("")
@@ -375,7 +401,7 @@ export default function Panel({ ws, task, cwd, branch, project, draft = task ?? 
         <button title="切换到文件" className="summary-tab" onClick={() => set({ tab: "files" })}><ListTree/></button>
         <button title="关闭面板" onClick={close}><PanelRight/></button>
       </div>
-      {tab && <Summary ws={ws} task={task} cwd={cwd} branch={branch}/>}
+      {tab && <Summary ws={ws} task={task} cwd={cwd} branch={branch} background={background} selectTask={selectTask}/>}
     </> : agents ? <>
       <div className="panel-head agent-tabs">
         <div className="agent-tab"><Bot/>子智能体
@@ -404,10 +430,13 @@ export default function Panel({ ws, task, cwd, branch, project, draft = task ?? 
     <div className="ws-tabs">{tabs.map(([name, label, Icon]) =>
       <button key={name} aria-pressed={name === active} onClick={() => set({ tab: name })}>
         <Icon/>{label}{name === "preview" && dirty ? " *" : ""}
-      </button>)}</div>
+      </button>)}
+      {hasBackground && <button title="后台命令" aria-label="后台命令" aria-pressed={active === "background"} onClick={() => set({ tab: "background" })}><Activity/>后台</button>}
+    </div>
     </>}
     <div hidden={active !== "files"} className="pane"><Files ws={ws} task={draft}/></div>
     <div hidden={active !== "preview"} className="pane">
+      <DraftBanner ws={ws}/>
       {recent.length > 1 && <div className="recents">{recent.map(f =>
         <div key={key(f)} className={"recent-tab" + (file && key(file) === key(f) ? " selected" : "")}>
           <button title={f.path} onClick={() => preview(f)}>
@@ -420,6 +449,7 @@ export default function Panel({ ws, task, cwd, branch, project, draft = task ?? 
         <Suspense fallback={<p className="hint">加载预览…</p>}><Preview key={key(file)} ws={ws} file={file}/></Suspense>
       </> : <p className="hint">从文件树或成果列表选择文件。</p>}
     </div>
+    {active === "background" && task && hasBackground && <BackgroundTasks key={task} id={task} view={background} select={selectTask}/>}
     {active === "changes" && <Changes ws={ws} task={task} key={task}/>}
     {active === "artifacts" && <Versions ws={ws}/>}
     <div hidden={active !== "browser"} className="pane"><Suspense fallback={<p className="hint">加载浏览器…</p>}>{tab === "browser" && <Browser key={ws.id}/>}</Suspense></div>
@@ -432,7 +462,7 @@ export default function Panel({ ws, task, cwd, branch, project, draft = task ?? 
       </> : <div className="terminal-start"><Terminal/><p>在当前工作区启动本机 Shell。你输入的命令会直接执行，无需 Agent 审批。</p>
         <button className="primary" onClick={() => launch(1)}>启动终端</button></div>}
     </div>
-    {!summary && !agents && <div className="panel-footer"><label><input type="checkbox" checked={follow} onChange={e => set({ follow: e.target.checked })}/> 跟随 Agent</label>
+    {!summary && !agents && <div className="panel-footer"><label><input type="checkbox" checked={follow} onChange={e => usePanel.getState().setFollow(e.target.checked)}/> 跟随 Agent</label>
       <span>{follow ? "自动查看后台网页与新成果" : "仅显示主动打开的网页"}</span></div>}
   </div>
 }

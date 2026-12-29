@@ -11,14 +11,18 @@ use axum::{
     },
 };
 use harness_workspace::{
+    documents::{
+        ConflictInfo, DocError, DocOp, DocumentId, DocumentNotice, DocumentStore, LeaseAction,
+        ResolveAction,
+    },
     files::{self, Files, MAX_BYTES},
     scheduling,
     terminal::Terminal,
-    watch::Watch,
+    watch::{Change, Watch},
 };
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::Write,
     path::Path as FsPath,
     time::Duration,
 };
@@ -26,10 +30,10 @@ use tokio::sync::broadcast;
 
 pub struct Workspace {
     pub files: Arc<Files>,
+    pub documents: Arc<DocumentStore>,
     pub archive: Arc<Archive>,
     pub browser: Arc<browser::Bridge>,
     watch: Watch,
-    edits: Mutex<HashMap<String, Vec<u8>>>,
     pdf_cache: Mutex<HashMap<String, Vec<u8>>>,
     managed: bool,
 }
@@ -40,17 +44,57 @@ impl Workspace {
         let files = Arc::new(Files::open(&std::env::current_dir()?)?);
         let archive = Arc::new(Archive::open(home, files.clone())?);
         let watch = Watch::start(files.clone())?;
+        let drafts_root = home.join("document-drafts").join(&files.id);
+        let oplog_root = home.join("document-ops").join(&files.id);
+        let leases_root = home.join("document-leases").join(&files.id);
+        let events_tx = watch.events.clone();
+        let notifier = Arc::new(move |notice: DocumentNotice| {
+            let _ = events_tx.send(Change::document(&notice));
+        });
+        let documents = Arc::new(
+            DocumentStore::new(files.clone())
+                .with_drafts(drafts_root)
+                .with_oplog(oplog_root)
+                .with_leases(leases_root)
+                .with_notifier(notifier),
+        );
+        // After the watcher's stability window, reconcile open sessions with
+        // disk changes. Self-saves already match disk_revision and are ignored.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let mut rx = watch.events.subscribe();
+            let docs = documents.clone();
+            runtime.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(change)
+                            if change.doc_id.is_none()
+                                && matches!(
+                                    change.kind,
+                                    "file_changed" | "file_created" | "file_deleted"
+                                ) =>
+                        {
+                            let docs = docs.clone();
+                            let path = change.path.clone();
+                            let _ = tokio::task::spawn_blocking(move || docs.check_path(&path)).await;
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
         let managed = home
             .join("workspaces")
             .canonicalize()
             .is_ok_and(|base| files.path.parent() == Some(&base));
         Ok(Arc::new(Self {
             files,
+            documents,
             archive,
             browser: Arc::default(),
             watch,
             managed,
-            edits: Mutex::default(),
             pdf_cache: Mutex::default(),
         }))
     }
@@ -75,6 +119,16 @@ pub fn routes(workspace: Option<&Ws>) -> Router<Shared> {
         )
         .route("/files/download", get(download))
         .route("/files/move", post(move_file))
+        .route("/documents", get(documents_open))
+        .route("/documents/drafts", get(document_drafts))
+        .route("/documents/{doc}/ops", post(document_ops))
+        .route("/documents/{doc}/save", post(document_save))
+        .route("/documents/{doc}/reload", post(document_reload))
+        .route("/documents/{doc}/resolve", post(document_resolve))
+        .route("/documents/{doc}/discard", post(document_discard))
+        .route("/documents/{doc}/close", post(document_close))
+        .route("/documents/{doc}/restore", post(document_restore))
+        .route("/documents/{doc}/lease", post(document_lease))
         .route("/files/search", post(search))
         .route("/files/upload", post(upload))
         .route("/files/diff", get(diff))
@@ -96,6 +150,42 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| bad_request(e.to_string()))
+}
+
+fn doc_api_error(error: DocError) -> (StatusCode, Json<Value>) {
+    let status =
+        StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(error.body()))
+}
+
+async fn blocking_doc<T: Send + 'static>(
+    work: impl FnOnce() -> std::result::Result<T, DocError> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(doc_api_error)
+}
+
+fn file_access_for(ws: &Workspace, path: &str) -> scheduling::Access {
+    let absolute = ws.files.path.join(path).to_string_lossy().into_owned();
+    scheduling::file_access(&json!({"path": absolute}))
+}
+
+fn legacy_conflict(
+    ws: &Workspace,
+    path: &str,
+    base_revision: &str,
+    disk_revision: String,
+) -> DocError {
+    DocError::Conflict(ConflictInfo {
+        doc_id: DocumentId::derive(&ws.files.id, path)
+            .map(|id| id.0)
+            .unwrap_or_default(),
+        path: path.to_owned(),
+        base_revision: base_revision.to_owned(),
+        disk_revision,
+    })
 }
 #[derive(Deserialize, Default)]
 struct FileQuery {
@@ -265,16 +355,31 @@ async fn save(
     let revision = q
         .revision
         .ok_or_else(|| bad_request("保存需要原文件版本"))?;
-    let _guard = scheduling::acquire(scheduling::Access::Workspace)
-        .await
-        .map_err(bad_request)?;
-    blocking(move || {
-        let prior = ws.files.read(&q.path, 2 * 1024 * 1024)?;
-        ws.files.write(&q.path, &bytes, Some(&revision))?;
-        let mut edits = ws.edits.lock().unwrap();
-        if edits.len() < 50 {
-            edits.entry(q.path).or_insert(prior);
+    files::validate(&q.path).map_err(bad_request)?;
+    // Lock order: scheduler file guard first, then the per-document session
+    // mutex inside spawn_blocking. Never acquire the scheduler while holding a
+    // document session lock (DocumentStore never calls the scheduler).
+    let access = file_access_for(&ws, &q.path);
+    let _guard = scheduling::acquire(access).await.map_err(bad_request)?;
+    let path = q.path.clone();
+    blocking_doc(move || {
+        let prior = ws
+            .files
+            .read(&path, 2 * 1024 * 1024)
+            .map_err(|e| DocError::InvalidInput(e.to_string()))?;
+        match ws.files.write(&path, &bytes, Some(&revision)) {
+            Ok(()) => {}
+            Err(error) if error.downcast_ref::<files::RevisionConflict>().is_some() => {
+                let disk = ws
+                    .files
+                    .read(&path, MAX_BYTES)
+                    .map(|b| files::digest(&b))
+                    .unwrap_or_default();
+                return Err(legacy_conflict(&ws, &path, &revision, disk));
+            }
+            Err(error) => return Err(DocError::InvalidInput(error.to_string())),
         }
+        ws.documents.record_editor_change(&path, Some(prior));
         Ok(Json(json!({"revision":files::digest(&bytes)})))
     })
     .await
@@ -316,40 +421,37 @@ async fn office_edit_put(
     if req.edits.is_empty() || q.artifact.is_some() {
         return Err(bad_request("需要编辑工作区文件"));
     }
-    let _guard = scheduling::acquire(scheduling::Access::Workspace)
-        .await
-        .map_err(bad_request)?;
-    blocking(move || {
-        files::validate(&q.path)?;
-        let prior = ws.files.read(&q.path, MAX_BYTES)?;
-        anyhow::ensure!(
-            files::digest(&prior) == req.revision,
-            "磁盘文件已更新，请重新加载后再保存"
-        );
-        let (bytes, _) = office_edit::process(&prior, &q.path, &req.edits)?;
-        ws.files.write(&q.path, &bytes, Some(&req.revision))?;
-        if !req.edits.is_empty() {
-            let mut tracked = ws.edits.lock().unwrap();
-            if tracked.len() < 50 {
-                tracked.entry(q.path).or_insert(prior);
-            }
+    files::validate(&q.path).map_err(bad_request)?;
+    let access = file_access_for(&ws, &q.path);
+    let _guard = scheduling::acquire(access).await.map_err(bad_request)?;
+    let path = q.path.clone();
+    blocking_doc(move || {
+        let prior = ws
+            .files
+            .read(&path, MAX_BYTES)
+            .map_err(|e| DocError::InvalidInput(e.to_string()))?;
+        let actual = files::digest(&prior);
+        if actual != req.revision {
+            return Err(legacy_conflict(&ws, &path, &req.revision, actual));
         }
+        let (bytes, _) = office_edit::process(&prior, &path, &req.edits)
+            .map_err(|e| DocError::InvalidInput(e.to_string()))?;
+        match ws.files.write(&path, &bytes, Some(&req.revision)) {
+            Ok(()) => {}
+            Err(error) if error.downcast_ref::<files::RevisionConflict>().is_some() => {
+                let disk = ws
+                    .files
+                    .read(&path, MAX_BYTES)
+                    .map(|b| files::digest(&b))
+                    .unwrap_or_default();
+                return Err(legacy_conflict(&ws, &path, &req.revision, disk));
+            }
+            Err(error) => return Err(DocError::InvalidInput(error.to_string())),
+        }
+        ws.documents.record_editor_change(&path, Some(prior));
         Ok(Json(json!({"revision":files::digest(&bytes)})))
     })
     .await
-    .map_err(|e| {
-        let (status, body) = e;
-        if body
-            .0
-            .get("error")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.contains("磁盘文件已更新"))
-        {
-            (StatusCode::CONFLICT, body)
-        } else {
-            (status, body)
-        }
-    })
 }
 
 async fn upload(
@@ -377,8 +479,12 @@ async fn move_file(Extension(ws): Extension<Ws>, Json(req): Json<Move>) -> ApiRe
     let _guard = scheduling::acquire(scheduling::Access::Workspace)
         .await
         .map_err(bad_request)?;
-    blocking(move || {
-        ws.files.move_file(&req.from, &req.to)?;
+    blocking_doc(move || {
+        ws.documents.ensure_move_allowed(&req.from, &req.to)?;
+        ws.files
+            .move_file(&req.from, &req.to)
+            .map_err(|e| DocError::InvalidInput(e.to_string()))?;
+        ws.documents.on_moved(&req.from, &req.to);
         Ok(Json(json!({"path":req.to})))
     })
     .await
@@ -396,12 +502,235 @@ async fn search(
         .map(Json)
 }
 
+#[derive(Deserialize, Default)]
+struct DocumentQuery {
+    #[serde(default)]
+    path: Option<String>,
+    client_id: Option<String>,
+}
+
+async fn documents_open(
+    Extension(ws): Extension<Ws>,
+    Query(q): Query<DocumentQuery>,
+) -> ApiResult<Json<Value>> {
+    let DocumentQuery { path, client_id } = q;
+    match path.filter(|path| !path.is_empty()) {
+        Some(path) => blocking_doc(move || ws.documents.open(&path, client_id.as_deref()))
+            .await
+            .map(|snapshot| Json(json!(snapshot))),
+        None => Ok(Json(json!(ws.documents.list(client_id.as_deref())))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DocumentOpsRequest {
+    #[serde(default)]
+    ops: Vec<DocOp>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn document_ops(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentOpsRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || ws.documents.apply(&doc, req.ops, req.client_id.as_deref()))
+        .await
+        .map(|snapshot| Json(json!(snapshot)))
+}
+
+#[derive(Deserialize, Default)]
+struct DocumentSaveRequest {
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
+async fn document_save(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentSaveRequest>,
+) -> ApiResult<Json<Value>> {
+    let path = ws.documents.path_of(&doc).map_err(doc_api_error)?;
+    // Lock order matches legacy save: scheduler file guard, then per-doc lock.
+    let access = file_access_for(&ws, &path);
+    let _guard = scheduling::acquire(access).await.map_err(bad_request)?;
+    blocking_doc(move || {
+        ws.documents
+            .save(&doc, req.client_id.as_deref(), req.revision.as_deref())
+    })
+    .await
+    .map(|snapshot| Json(json!(snapshot)))
+}
+
+#[derive(Deserialize, Default)]
+struct DocumentClientRequest {
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn document_reload(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentClientRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || ws.documents.reload(&doc, req.client_id.as_deref()))
+        .await
+        .map(|snapshot| Json(json!(snapshot)))
+}
+
+async fn document_discard(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentClientRequest>,
+) -> ApiResult<Json<Value>> {
+    let discard_doc = doc.clone();
+    let ws_first = ws.clone();
+    match blocking_doc(move || ws_first.documents.discard(&discard_doc, req.client_id.as_deref())).await {
+        Ok(snapshot) => Ok(Json(json!(snapshot))),
+        Err((StatusCode::NOT_FOUND, _)) => {
+            let remove_doc = doc.clone();
+            let removed = tokio::task::spawn_blocking(move || ws.documents.remove_draft(&remove_doc))
+                .await
+                .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                .map_err(doc_api_error)?;
+            if removed {
+                Ok(Json(json!({"doc_id": doc, "discarded": true})))
+            } else {
+                Err(doc_api_error(DocError::NotFound(format!(
+                    "文档会话不存在: {doc}"
+                ))))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn document_close(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || ws.documents.close(&doc))
+        .await
+        .map(|snapshot| Json(json!(snapshot)))
+}
+
+async fn document_drafts(Extension(ws): Extension<Ws>) -> ApiResult<Json<Value>> {
+    let drafts = tokio::task::spawn_blocking(move || ws.documents.drafts())
+        .await
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!(drafts)))
+}
+
+#[derive(Deserialize, Default)]
+struct DocumentRestoreRequest {
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn document_restore(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentRestoreRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || ws.documents.restore_draft(&doc, req.client_id.as_deref()))
+        .await
+        .map(|snapshot| Json(json!(snapshot)))
+}
+
+#[derive(Deserialize)]
+struct DocumentLeaseRequest {
+    client_id: String,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+async fn document_lease(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentLeaseRequest>,
+) -> ApiResult<Json<Value>> {
+    if req.client_id.trim().is_empty() {
+        return Err(doc_api_error(DocError::InvalidInput(
+            "client_id 不能为空".into(),
+        )));
+    }
+    let action = match req.action.as_deref().unwrap_or("acquire") {
+        "acquire" => LeaseAction::Acquire,
+        "renew" | "heartbeat" => LeaseAction::Renew,
+        "release" => LeaseAction::Release,
+        "takeover" => LeaseAction::Takeover,
+        other => {
+            return Err(doc_api_error(DocError::InvalidInput(format!(
+                "未知的租约操作: {other}"
+            ))));
+        }
+    };
+    blocking_doc(move || ws.documents.lease(&doc, &req.client_id, action))
+        .await
+        .map(|snapshot| Json(json!(snapshot)))
+}
+
+#[derive(Deserialize)]
+struct DocumentResolveRequest {
+    action: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn document_resolve(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentResolveRequest>,
+) -> ApiResult<Json<Value>> {
+    let action = match req.action.as_str() {
+        "reload" => ResolveAction::Reload,
+        "overwrite" => ResolveAction::Overwrite,
+        "save_as" => ResolveAction::SaveAs(req.path.clone().ok_or_else(|| {
+            doc_api_error(DocError::InvalidInput("save_as 需要提供 path".into()))
+        })?),
+        other => {
+            return Err(doc_api_error(DocError::InvalidInput(format!(
+                "未知的冲突处理方式: {other}"
+            ))));
+        }
+    };
+    let path = ws.documents.path_of(&doc).map_err(doc_api_error)?;
+    let access = file_access_for(&ws, &path);
+    let _guard = scheduling::acquire(access).await.map_err(bad_request)?;
+    blocking_doc(move || {
+        ws.documents
+            .resolve(&doc, action, req.client_id.as_deref())
+    })
+    .await
+    .map(|snapshot| Json(json!(snapshot)))
+}
+
 async fn events(
     Extension(ws): Extension<Ws>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let events = futures::stream::unfold(ws.watch.events.subscribe(), |mut rx| async move {
         let value = match rx.recv().await {
-            Ok(change) => json!({"type":format!("workspace.{}",change.kind),"path":change.path}),
+            Ok(change) => {
+                let mut value = json!({"type": format!("workspace.{}", change.kind), "path": change.path});
+                if let Some(doc_id) = change.doc_id {
+                    value["doc_id"] = json!(doc_id);
+                }
+                if let Some(view_revision) = change.view_revision {
+                    value["view_revision"] = json!(view_revision);
+                }
+                if let Some(disk_revision) = change.disk_revision {
+                    value["disk_revision"] = json!(disk_revision);
+                }
+                if let Some(origin) = change.origin {
+                    value["origin"] = json!(origin);
+                }
+                value
+            }
             Err(broadcast::error::RecvError::Lagged(_)) => json!({"type":"workspace.reset"}),
             Err(_) => return None,
         };
@@ -452,8 +781,8 @@ async fn changes(
     Query(q): Query<FileQuery>,
 ) -> ApiResult<Json<Value>> {
     let mut paths = BTreeMap::new();
-    for path in ws.edits.lock().unwrap().keys() {
-        paths.insert(path.clone(), "editor");
+    for path in ws.documents.editor_changes() {
+        paths.insert(path, "editor");
     }
     let mut turns = Vec::new();
     if let Some(id) = q.task {
@@ -487,7 +816,7 @@ async fn diff(
                 .map(|t| t.history.original(&ws.files.path.join(&q.path)))
                 .transpose()?
                 .flatten()
-                .or_else(|| ws.edits.lock().unwrap().get(&q.path).cloned())
+                .or_else(|| ws.documents.editor_original(&q.path))
                 .context("没有修改前的快照")?;
             let current = match ws.files.read(&q.path, 2 * 1024 * 1024) {
                 Err(e)

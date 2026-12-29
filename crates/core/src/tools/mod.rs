@@ -23,6 +23,7 @@ pub use harness_workspace::scheduling;
 pub(crate) use harness_workspace::spill;
 pub use harness_workspace::workdir;
 pub mod deepseek;
+pub mod documents;
 pub mod install_skill;
 pub mod question;
 #[allow(dead_code)] // `todo_write` isn't registered; see `with_defaults`
@@ -244,6 +245,8 @@ pub struct ToolRegistry {
     /// Whether the conversation's model accepts images and PDFs; `read`
     /// extracts PDF text instead of returning a document block when false.
     multimodal: bool,
+    /// Shared document sessions, when the host server has a workspace.
+    documents: Option<Arc<harness_workspace::documents::DocumentStore>>,
     mode: Option<ToolMode>,
 }
 
@@ -253,6 +256,7 @@ impl Default for ToolRegistry {
             tools: BTreeMap::new(),
             files: None,
             multimodal: true,
+            documents: None,
             mode: None,
         }
     }
@@ -315,7 +319,11 @@ impl ToolRegistry {
             self.register(ReadTool::new_with(files.clone(), on));
         }
         if self.get(office_author::NAME).is_some() {
-            self.register(office_author::OfficeTool::new(files, on));
+            self.register(office_author::OfficeTool::with_optional_documents(
+                files,
+                on,
+                self.documents.clone(),
+            ));
         }
         if self.get(code::NAME).is_some() {
             self.register(code::CodeTool::new(self));
@@ -329,19 +337,51 @@ impl ToolRegistry {
             self.register(ReadTool::new_with(files.clone(), self.multimodal));
         }
         if self.get("edit").is_some() {
-            self.register(EditTool::new(files.clone()));
+            self.register(match &self.documents {
+                Some(documents) => EditTool::new_with_documents(files.clone(), documents.clone()),
+                None => EditTool::new(files.clone()),
+            });
         }
         if self.get("write").is_some() {
-            self.register(WriteTool::new(files.clone()));
+            self.register(match &self.documents {
+                Some(documents) => WriteTool::new_with_documents(files.clone(), documents.clone()),
+                None => WriteTool::new(files.clone()),
+            });
         }
         if self.get(office_author::NAME).is_some() {
-            self.register(office_author::OfficeTool::new(
+            self.register(office_author::OfficeTool::with_optional_documents(
                 files.clone(),
                 self.multimodal,
+                self.documents.clone(),
             ));
         }
         self.files = Some(files.clone());
         // `code` calls the file tools it was built with.
+        if self.get(code::NAME).is_some() {
+            self.register(code::CodeTool::new(self));
+        }
+    }
+
+    /// Injects the workspace's shared `DocumentStore`: registers the seven
+    /// `doc_*` agent tools and teaches `write`/`edit`/`office` to refuse paths
+    /// opened in a document session. Without a store, everything stays as before.
+    pub fn set_documents(&mut self, documents: Arc<harness_workspace::documents::DocumentStore>) {
+        self.documents = Some(documents.clone());
+        let files = self.files.clone().unwrap_or_default();
+        if self.get("edit").is_some() {
+            self.register(EditTool::new_with_documents(files.clone(), documents.clone()));
+        }
+        if self.get("write").is_some() {
+            self.register(WriteTool::new_with_documents(files.clone(), documents.clone()));
+        }
+        if self.get(office_author::NAME).is_some() {
+            self.register(office_author::OfficeTool::with_optional_documents(
+                files,
+                self.multimodal,
+                Some(documents.clone()),
+            ));
+        }
+        documents::register(self, documents);
         if self.get(code::NAME).is_some() {
             self.register(code::CodeTool::new(self));
         }
@@ -374,6 +414,19 @@ impl ToolRegistry {
             return;
         }
         self.tools.insert(tool.name().to_string(), tool);
+    }
+
+    /// Whether the task can change workspace files through this registry:
+    /// direct writers, MCP tools, and tools that can derive writes (a
+    /// subagent, a fork of the conversation, a code script over these tools).
+    pub fn writes_workspace(&self) -> bool {
+        self.tools.values().any(|tool| {
+            !tool.read_only()
+                && (matches!(
+                    tool.name(),
+                    "edit" | "write" | "bash" | "office" | "agent" | "fork_session" | "code"
+                ) || tool.full_name().starts_with("mcp__"))
+        })
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
@@ -804,6 +857,7 @@ impl FileTracker {
             return Ok(false);
         }
         let reason = if stale {
+            scheduling::record_conflict(Some(&key), &crate::runtime::requester());
             "changed since the last read"
         } else {
             "has not been read"
@@ -827,11 +881,16 @@ impl FileTracker {
                 "{} already exists; read it with the `read` tool before changing it",
                 path.display()
             )),
-            Some(seen) if now.is_none() || seen.stamp != now => Err(format!(
-                "{} changed since it was last read (another agent, a command or the user may have \
-                 changed it); read it again before changing it",
-                path.display()
-            )),
+            Some(seen) if now.is_none() || seen.stamp != now => {
+                scheduling::record_conflict(
+                    Some(&Self::key(path)),
+                    &crate::runtime::requester(),
+                );
+                Err(format!(
+                    "{} changed since it was last read (another agent, a command or the user may have \
+                     changed it); read it again before changing it", path.display()
+                ))
+            }
             Some(seen) if !seen.whole => Err(format!(
                 "{} was only partly read; read all of it with the `read` tool before replacing it \
                  with `write` (or use `edit` for part of it)",

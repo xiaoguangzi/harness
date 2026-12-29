@@ -6,6 +6,20 @@ import { JsonTree, Table, Workbook } from "./Structured"
 import { Streamdown } from "streamdown/core"
 import { EXTERNAL_OPEN_RE } from "./Panel"
 import { key, usePanel } from "./state"
+import {
+  beginEdit,
+  cancelEdit,
+  clearEditRequested,
+  editText,
+  endEdit,
+  hasLocalChanges,
+  saveDocument,
+  setComposing,
+  takeover,
+  useDocuments,
+  TEXT_AUTOSAVE_MAX_BYTES,
+} from "./documents"
+import { AutoSaveToggle, ConflictBar, DraftPrompt, StatusLabel } from "./DocumentBars"
 
 const OfficeEditor = lazy(() => import("./OfficeEditor"))
 const Editor = lazy(() => import("./Editor"))
@@ -51,10 +65,9 @@ function InlineImage({ ws, source, file, alt }: { ws: Workspace; source: string;
 
 function PreviewContent({ ws, file, data }: { ws: Workspace; file: FileRef; data: Content }) {
   const client = useQueryClient()
-  const [editing, edit] = useState(false)
-  const [draft, setDraft] = useState<{ text: string; revision: string }>()
+  const [editing, setEditing] = useState(false)
   const [error, report] = useState("")
-  const [saving, save] = useState(false)
+  const entry = useDocuments(state => state.docs[file.path])
   const ext = file.path.split(".").pop()?.toLowerCase() || ""
   const office = data.mime === "application/x-harness-office"
   const isSheet = OFFICE_SHEET_EXTS.has(ext)
@@ -62,37 +75,92 @@ function PreviewContent({ ws, file, data }: { ws: Workspace; file: FileRef; data
   const maxTextBytes = office ? 8 * 1024 * 1024 : 2 * 1024 * 1024
   const text = useMemo(() => !isPdf && data.bytes.length <= maxTextBytes ? decoded(data) : undefined, [data, isPdf, maxTextBytes])
   const editable = !file.artifact && !office && !isPdf && !OFFICE_DOC_EXTS.has(ext) && !isSheet && text !== undefined && data.bytes.length <= 2 * 1024 * 1024
-  const dirty = draft !== undefined
-  useEffect(() => {
-    usePanel.setState({ dirty })
-    const protect = (event: BeforeUnloadEvent) => event.preventDefault()
-    if (dirty) window.addEventListener("beforeunload", protect)
-    return () => {
-      window.removeEventListener("beforeunload", protect)
-      usePanel.setState({ dirty: false })
-    }
-  }, [dirty])
-  async function commit() {
-    if (!draft || saving) return
-    save(true)
+  const shownError = entry?.error || error
+
+  async function startEditing() {
+    report("")
+    setEditing(true)
     try {
-      await ws.save(file.path, draft.revision, draft.text)
-      await client.invalidateQueries({ queryKey: ["file", ws.id, key(file)] })
-      await client.invalidateQueries({ queryKey: ["changes"] })
-      setDraft(undefined)
-      edit(false)
-      report("")
-    } catch (e) { report(e instanceof Error ? e.message : String(e)) }
-    finally { save(false) }
+      await beginEdit(ws, file.path)
+    } catch (e) {
+      report(e instanceof Error ? e.message : String(e))
+      setEditing(false)
+    }
   }
+
+  useEffect(() => {
+    if (!entry?.editRequested || !editable || editing) return
+    clearEditRequested(file.path)
+    void startEditing()
+  }, [entry?.editRequested, editable, editing, file.path])
+
+  useEffect(() => {
+    return () => {
+      if (useDocuments.getState().docs[file.path]?.editing) endEdit(file.path)
+    }
+  }, [file.path])
+
+  async function commit() {
+    const result = await saveDocument(file.path)
+    if (!result.ok) return
+    await client.invalidateQueries({ queryKey: ["file", ws.id, key(file)] })
+    await client.invalidateQueries({ queryKey: ["changes"] })
+    const after = useDocuments.getState().docs[file.path]
+    if (!after || (!after.dirty && !after.conflict && !hasLocalChanges(after))) {
+      endEdit(file.path)
+      setEditing(false)
+      report("")
+    }
+  }
+
+  async function cancelEditing() {
+    await cancelEdit(file.path)
+    await client.invalidateQueries({ queryKey: ["file", ws.id, key(file)] })
+    await client.invalidateQueries({ queryKey: ["changes"] })
+    setEditing(false)
+    report("")
+  }
+
   async function fallbackAction(fn: () => Promise<unknown>) {
     report("")
     try { await fn() } catch (e) { report(e instanceof Error ? e.message : String(e)) }
   }
+
+  if (editing) {
+    const large = (entry?.snapshot?.size ?? (entry?.text ? new TextEncoder().encode(entry.text).length : 0)) > TEXT_AUTOSAVE_MAX_BYTES
+    const readOnly = entry?.readOnly ?? false
+    return <>
+      <div className="bar">
+        <StatusLabel entry={entry}/>
+        <span className="grow"/>
+        <AutoSaveToggle/>
+        <button onClick={() => void cancelEditing()}><Undo2 size={14}/>取消</button>
+        <button className="primary" disabled={!entry?.snapshot || entry?.saving} onClick={() => void commit()}><Check size={14}/>保存</button>
+      </div>
+      {large && <p className="hint">文件较大，已暂停自动保存，请使用保存按钮（或 Ctrl/Cmd+S）手动保存。</p>}
+      {readOnly && <div className="bar read-only-bar">
+        <span>文档正由另一个窗口编辑（只读）</span>
+        <button onClick={() => void takeover(ws, file.path)}>接管</button>
+      </div>}
+      <ConflictBar path={file.path}/>
+      {shownError && !entry?.conflict && <p className="error">{shownError}</p>}
+      {!entry?.snapshot
+        ? <p className="hint">正在打开文档…</p>
+        : <div className="preview-body" onKeyDown={event => {
+            if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+              event.preventDefault()
+              void commit()
+            }
+          }}
+            onCompositionStart={() => setComposing(file.path, true)}
+            onCompositionEnd={() => setComposing(file.path, false)}>
+            <Editor value={entry.text ?? ""} ext={ext} editing={!readOnly} change={next => editText(ws, file.path, next)}/>
+          </div>}
+    </>
+  }
+
   function render() {
-    if (editing && draft) return <Editor value={draft.text} ext={ext} editing change={next =>
-      setDraft(next === text ? undefined : { ...draft, text: next })}/>
-    if (!editing && /^(image|video|audio)\//.test(data.mime)) return <Media data={data} alt={file.path}/>
+    if (/^(image|video|audio)\//.test(data.mime)) return <Media data={data} alt={file.path}/>
     if (isPdf) return <Pdf data={data}/>
     if (text === undefined || data.bytes.length > maxTextBytes) {
       return <div className="preview-fallback">
@@ -111,27 +179,21 @@ function PreviewContent({ ws, file, data }: { ws: Workspace; file: FileRef; data
         {text}
       </Streamdown></div>
     }
-    if (!editing) {
-      if (ext === "md" || ext === "markdown") return <div className="report"><Streamdown mode="static" skipHtml
-        disallowedElements={["a", "form", "input"]} unwrapDisallowed
-        components={{ img: ({ src, alt }) => <InlineImage ws={ws} source={String(src || "")} file={file} alt={alt || ""}/> }}>
-        {text}
-      </Streamdown></div>
-      if (ext === "csv" || ext === "tsv") return <Table key={data.revision} text={text} separator={ext === "csv" ? "," : "\t"}/>
-    }
-    if (ext === "json" && !editing) return <JsonTree key={data.revision} text={text}/>
-    return <Editor value={text} ext={ext} editing={editing} change={next =>
-      setDraft(next === text ? undefined : { revision: data.revision, text: next })}/>
+    if (ext === "md" || ext === "markdown") return <div className="report"><Streamdown mode="static" skipHtml
+      disallowedElements={["a", "form", "input"]} unwrapDisallowed
+      components={{ img: ({ src, alt }) => <InlineImage ws={ws} source={String(src || "")} file={file} alt={alt || ""}/> }}>
+      {text}
+    </Streamdown></div>
+    if (ext === "csv" || ext === "tsv") return <Table key={data.revision} text={text} separator={ext === "csv" ? "," : "\t"}/>
+    if (ext === "json") return <JsonTree key={data.revision} text={text}/>
+    return <Editor value={text} ext={ext} editing={false} change={() => undefined}/>
   }
   return <>
-    {(editable || dirty) && <div className="bar">
-      {editing ? <>
-        <button onClick={() => { edit(false); setDraft(undefined); report("") }} disabled={saving}><Undo2 size={14}/>取消</button>
-        <button className="primary" disabled={!dirty || saving} onClick={commit}><Check size={14}/>保存</button>
-      </> : <button onClick={() => edit(true)}><Pencil size={14}/>编辑</button>}
-      {draft && data.revision !== draft.revision && <span className="error">文件已被其他程序修改</span>}
+    {(editable || entry?.dirty) && <div className="bar">
+      <button onClick={() => void startEditing()}><Pencil size={14}/>编辑</button>
     </div>}
-    {error && <p className="error">{error}</p>}
+    <ConflictBar path={file.path}/>
+    {shownError && !entry?.conflict && <p className="error">{shownError}</p>}
     <div className="preview-body"><Suspense fallback={<p className="hint">正在加载…</p>}>{render()}</Suspense></div>
   </>
 }
@@ -144,6 +206,9 @@ export default function Preview({ ws, file }: { ws: Workspace; file: FileRef }) 
   const setEditing = (on: boolean) => usePanel.setState({ editOffice: on ? file.path : undefined })
   const isOffice = isDocOrSlide || isSheet
   const [mode, setMode] = useState<"pdf" | "text" | undefined>(undefined)
+  const entry = useDocuments(state => state.docs[file.path])
+  const draft = useDocuments(state => file.artifact ? undefined : state.drafts.find(item => item.path === file.path))
+  const showDraft = !!draft && !entry?.dirty && !entry?.conflict && !entry?.snapshot?.dirty
   const query = useQuery({
     queryKey: ["file", ws.id, key(file), mode ?? "auto"],
     queryFn: () => ws.read(file, mode),
@@ -151,12 +216,17 @@ export default function Preview({ ws, file }: { ws: Workspace; file: FileRef }) 
     staleTime: file.artifact ? Infinity : 0,
     retry: false,
   })
-  if (editing) return <OfficeEditor ws={ws} file={file} close={() => setEditing(false)}/>
+  if (editing) return <>
+    {showDraft && <DraftPrompt ws={ws} draft={draft}/>}
+    <OfficeEditor ws={ws} file={file} close={() => setEditing(false)}/>
+  </>
   const layoutFailed = isDocOrSlide && !mode && query.data?.officeMode === "text"
   const activeMode = query.data?.officeMode || (mode ?? (isSheet ? "table" : "pdf"))
   return <>
+    {showDraft && <DraftPrompt ws={ws} draft={draft}/>}
     {isOffice && <div className="bar office-mode-bar">
       <span>{layoutFailed ? "排版失败，已显示文本" : isSheet ? "电子表格预览" : "Office 文档预览"}</span>
+      {!["docx", "xlsx", "pptx"].includes(ext) && <span className="hint-inline" title="docm/xlsm/pptm/odt 等格式仅支持只读预览">只读格式（编辑仅支持 docx/xlsx/pptx）</span>}
       {isSheet ? <>
         <button aria-pressed={activeMode !== "pdf"} onClick={() => setMode(undefined)}>表格视图</button>
         <button aria-pressed={activeMode === "pdf"} onClick={() => setMode("pdf")}>排版预览</button>

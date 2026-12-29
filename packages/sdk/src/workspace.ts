@@ -11,6 +11,59 @@ export type Changes = {
 }
 export type Content = { bytes: Uint8Array<ArrayBuffer>; mime: string; revision: string; officeMode?: string }
 export type FileRef = { path: string; artifact?: string; image?: string; version?: number }
+export type DocumentFormat = "text" | "docx" | "xlsx" | "pptx"
+export type DocumentActor = { type: "user" } | { type: "agent"; task?: number; turn?: string }
+export type DocumentTableRef = { table: number; row: number; col: number }
+export type DocumentBlock = {
+  id: number; label: string; text: string; editable: boolean; table?: boolean
+  block_id?: string; style?: string; sheet?: string; sheet_index?: number; cell?: string
+  formula?: string; slide?: number; shape?: string; shape_id?: number; table_ref?: DocumentTableRef
+  bold?: boolean; italic?: boolean; underline?: boolean; color?: string
+}
+export type DocumentSheet = string | number
+export type DocumentCellValue = string | number | boolean
+type DocumentOpBase = { op_id: string; base_revision: string; actor?: DocumentActor; timestamp?: number }
+export type DocumentOp =
+  | (DocumentOpBase & { kind: "replace_text"; text: string })
+  | (DocumentOpBase & { kind: "replace_office_blocks"; edits: { id: number; text: string }[] })
+  | (DocumentOpBase & { kind: "set_cell"; sheet: DocumentSheet; cell: string; value: DocumentCellValue })
+  | (DocumentOpBase & { kind: "set_formula"; sheet: DocumentSheet; cell: string; formula: string })
+  | (DocumentOpBase & { kind: "insert_paragraph"; after_block_id?: string; before_block_id?: string; text: string; style?: string })
+  | (DocumentOpBase & { kind: "delete_paragraph" | "delete_block"; block_id: string })
+  | (DocumentOpBase & { kind: "set_paragraph_style"; block_id: string; style: string })
+  | (DocumentOpBase & { kind: "set_run_format"; block_id: string; bold?: boolean; italic?: boolean; underline?: boolean | string; color?: string })
+  | (DocumentOpBase & { kind: "set_table_cell"; table: number; row: number; col: number; text: string })
+  | (DocumentOpBase & { kind: "set_shape_text"; slide: number; shape?: string; shape_id?: number; text: string })
+export type DocumentConflict = { doc_id: string; path: string; base_revision: string; disk_revision: string }
+export type DocumentSnapshot = {
+  doc_id: string; workspace_id: string; path: string; format: DocumentFormat
+  disk_revision: string; view_revision: string; dirty: boolean
+  save_state: "clean" | "dirty" | "saving" | "conflict"
+  staged_ops: DocumentOp[]; owner: { client_id: string; expires_at: number } | null
+  conflict: DocumentConflict | null; read_only: boolean
+  text?: string; blocks?: DocumentBlock[]; conflict_copy?: string; size?: number
+}
+export type DraftSummary = {
+  doc_id: string; path: string; format: DocumentFormat
+  base_revision: string; view_revision: string; updated_at: number
+  staged_ops: number; disk_revision: string; disk_changed: boolean
+}
+export type WorkspaceEvent = {
+  type: string; path?: string
+  doc_id?: string; view_revision?: string; disk_revision?: string; origin?: string
+}
+export class DocumentError extends Error {
+  readonly status: number
+  readonly code?: string
+  readonly conflict?: DocumentConflict
+  constructor(message: string, status: number, code?: string, conflict?: DocumentConflict) {
+    super(message)
+    this.name = "DocumentError"
+    this.status = status
+    this.code = code
+    this.conflict = conflict
+  }
+}
 
 const query = (file: FileRef) => "?" + new URLSearchParams({
   path: file.path, ...(file.artifact ? { artifact: file.artifact, ...(file.image ? { image: file.image } : {}) } : {}),
@@ -27,6 +80,24 @@ async function checked(url: string, init?: RequestInit) {
 }
 const json = async <T>(url: string, body?: unknown): Promise<T> =>
   (await checked(url, body === undefined ? undefined : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  })).json()
+
+async function documentChecked(url: string, init?: RequestInit) {
+  const response = await fetch(url, init)
+  if (!response.ok) {
+    const text = await response.text()
+    let payload: any
+    try { payload = JSON.parse(text) } catch { /* plain status */ }
+    const conflict = payload?.code === "conflict"
+      ? { doc_id: payload.doc_id || "", path: payload.path || "", base_revision: payload.base_revision || "", disk_revision: payload.disk_revision || "" }
+      : undefined
+    throw new DocumentError(payload?.error || text || response.statusText, response.status, payload?.code, conflict)
+  }
+  return response
+}
+const documentJson = async <T>(url: string, body?: unknown): Promise<T> =>
+  (await documentChecked(url, body === undefined ? undefined : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   })).json()
 
@@ -115,7 +186,44 @@ export class Workspace {
       method: "PUT", body: text,
     })).json()
   }
-  watch(refresh: (path?: string) => void) {
+  documents = () => documentJson<DocumentSnapshot[]>(this.base + "documents")
+  openDocument(path: string, clientId?: string) {
+    const params = new URLSearchParams({ path, ...(clientId ? { client_id: clientId } : {}) })
+    return documentJson<DocumentSnapshot>(this.base + "documents?" + params)
+  }
+  applyOps(docId: string, ops: DocumentOp[], clientId?: string) {
+    return documentJson<DocumentSnapshot>(this.base + "documents/" + encodeURIComponent(docId) + "/ops",
+      { ops, ...(clientId ? { client_id: clientId } : {}) })
+  }
+  saveDocument(docId: string, options: { clientId?: string; revision?: string } = {}) {
+    return documentJson<DocumentSnapshot>(this.base + "documents/" + encodeURIComponent(docId) + "/save",
+      { ...(options.clientId ? { client_id: options.clientId } : {}), ...(options.revision ? { revision: options.revision } : {}) })
+  }
+  reloadDocument(docId: string, clientId?: string) {
+    return documentJson<DocumentSnapshot>(this.base + "documents/" + encodeURIComponent(docId) + "/reload",
+      clientId ? { client_id: clientId } : {})
+  }
+  resolveDocument(docId: string, action: "reload" | "overwrite" | "save_as", options: { path?: string; clientId?: string } = {}) {
+    return documentJson<DocumentSnapshot>(this.base + "documents/" + encodeURIComponent(docId) + "/resolve",
+      { action, ...(options.path ? { path: options.path } : {}), ...(options.clientId ? { client_id: options.clientId } : {}) })
+  }
+  discardDocument(docId: string, clientId?: string) {
+    return documentJson<DocumentSnapshot | { doc_id: string; discarded: boolean }>(this.base + "documents/" + encodeURIComponent(docId) + "/discard",
+      clientId ? { client_id: clientId } : {})
+  }
+  closeDocument(docId: string) {
+    return documentJson<DocumentSnapshot>(this.base + "documents/" + encodeURIComponent(docId) + "/close", {})
+  }
+  drafts = () => documentJson<DraftSummary[]>(this.base + "documents/drafts")
+  restoreDocument(docId: string, clientId?: string) {
+    return documentJson<DocumentSnapshot>(this.base + "documents/" + encodeURIComponent(docId) + "/restore",
+      clientId ? { client_id: clientId } : {})
+  }
+  leaseDocument(docId: string, clientId: string, action: "acquire" | "renew" | "release" | "takeover" = "acquire") {
+    return documentJson<DocumentSnapshot>(this.base + "documents/" + encodeURIComponent(docId) + "/lease",
+      { client_id: clientId, action })
+  }
+  watch(refresh: (path?: string, event?: WorkspaceEvent) => void) {
     const controller = new AbortController()
     const { signal } = controller
     let retry: number | undefined
@@ -132,7 +240,12 @@ export class Workspace {
           const lines = buffer.split("\n")
           buffer = lines.pop()!
           for (const line of lines) {
-            if (line.startsWith("data:")) refresh(JSON.parse(line.slice(5)).path)
+            if (line.startsWith("data:")) {
+              try {
+                const event = JSON.parse(line.slice(5)) as WorkspaceEvent
+                refresh(event.path, event)
+              } catch { /* ignore malformed frames */ }
+            }
           }
         }
       } catch { /* reconnect and reload the snapshot */ }

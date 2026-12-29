@@ -704,6 +704,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "chrono",
  "futures",
  "harness-core",
  "harness-workspace",
@@ -758,16 +759,20 @@ name = "harness-workspace"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "fs2",
  "libc",
  "mime_guess",
  "notify",
  "portable-pty",
+ "roxmltree",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
+ "zip",
 ]
 
 [[package]]

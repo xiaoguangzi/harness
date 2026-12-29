@@ -10,11 +10,22 @@ use super::{FileChange, FileTracker, Tool, ToolOutput, parse_input};
 /// change rather than the whole file.
 pub struct EditTool {
     files: FileTracker,
+    documents: Option<std::sync::Arc<harness_workspace::documents::DocumentStore>>,
 }
 
 impl EditTool {
     pub fn new(files: FileTracker) -> Self {
-        Self { files }
+        Self { files, documents: None }
+    }
+
+    pub fn new_with_documents(
+        files: FileTracker,
+        documents: std::sync::Arc<harness_workspace::documents::DocumentStore>,
+    ) -> Self {
+        Self {
+            files,
+            documents: Some(documents),
+        }
     }
 
     fn directory_notes(&self, path: &Path) -> String {
@@ -102,6 +113,11 @@ impl Tool for EditTool {
         let mut input: Input = parse_input!(input);
         input.path = super::workdir::resolve(&input.path);
         if let Err(e) = crate::subagent::worktree::check_write(Path::new(&input.path)) {
+            return ToolOutput::error(e);
+        }
+        if let Some(documents) = &self.documents
+            && let Err(e) = documents.check_direct_write(Path::new(&input.path))
+        {
             return ToolOutput::error(e);
         }
         if input.old_string.is_empty() {

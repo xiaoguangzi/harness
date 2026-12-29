@@ -3,8 +3,8 @@ export * from "./runtime.ts"
 import type { RuntimeTasks, RuntimeTask, RuntimeMetrics, RuntimeOutput, RuntimeWaitResult } from "./runtime"
 export type * from "./events"
 import type { TurnFile } from "./workspace"
-import type { ContextUsage, MediaBlock } from "./events"
-export type { ContextUsage, MediaBlock, Question, TaskEvent } from "./events"
+import type { ContextUsage, MediaBlock, TokenUsage } from "./events"
+export type { ContextUsage, MediaBlock, Question, TaskEvent, TokenUsage } from "./events"
 export type BrowserMode = "auto" | "builtin" | "chrome"
 export type ToolMode = "minimal" | "standard" | "full"
 /** Who a runtime call, wait or resource claim belongs to. */
@@ -59,13 +59,27 @@ export type RuntimeResource = {
 }
 export type RuntimeResources = { entries: RuntimeResource[]; tasks?: RuntimeMcpTask[] }
 export type Delivery = "queue" | "steer"
+/** Structured settle report for a git worktree. Nothing is merged automatically. */
+export type WorktreeReport = {
+  kept?: boolean; removed?: boolean; merged?: boolean; recovered?: boolean; changes?: boolean | null
+  files?: number; commits?: number; untracked?: number
+  branch?: string; head?: string; merge_ref?: string; dir?: string; base?: string
+  reason?: string; automatic?: boolean; background?: boolean; switched?: boolean; own_commits?: number
+  main_branch?: string | null; main_head?: string | null; main_advanced?: boolean; main_commits?: number
+  conflicts?: string[]; has_conflicts?: boolean; message?: string; error?: string
+  [key: string]: unknown
+}
+export type Worktree = {
+  branch: string; dir: string; exists?: boolean; base?: string
+  reason?: string; automatic?: boolean; report?: WorktreeReport | null
+}
 export type Subagent = {
   runtime?: RuntimeSnapshot | null
   id: string; agent_type: string; label: string; description: string; model: string
   effort?: string; updated_at?: number; preview?: string
   status: "running" | "completed" | "failed" | "stopped"
   background: boolean; tool_calls: number; last_call: string | null; seconds: number
-  worktree?: { branch: string; dir: string; exists: boolean } | null
+  worktree?: Worktree | null
 }
 export type SubagentChange = { path: string; added: number; removed: number; diff: string }
 export type SubagentTranscriptEntry =
@@ -117,6 +131,8 @@ export type Task = {
   /** The call the task is waiting on, if any, with holder and actor identity. */
   wait?: RuntimeWait | null
   interrupted?: boolean
+  /** Server-authoritative: the running turn is compacting the conversation. */
+  compacting?: boolean
   project_id?: string | null
   orchestrator?: boolean
   turns?: number
@@ -135,6 +151,7 @@ export type Task = {
   /** Messages sent while the task runs that the model has not read yet. */
   queued?: { id: number; delivery?: Delivery; text: string; attachments?: string[] | null }[]
   context?: ContextUsage
+  usage?: TokenUsage
   tool_mode?: ToolMode
   browser_mode?: BrowserMode
   permission_mode?: string
@@ -142,9 +159,9 @@ export type Task = {
   subagent_model?: string | null
   title_model?: string | null
   active?: boolean
-  worktree?: { dir: string; branch: string; exists?: boolean } | null
+  worktree?: Worktree | null
 }
-export type Session = { interrupted?: boolean; project_id?: string | null; orchestrator?: boolean; id: string; title: string; model: string; task: number | null; cwd: string; archived: boolean; created: number; updated: number; browser_mode?: BrowserMode | null; live_task?: Task }
+export type Session = { outside_project?: boolean; interrupted?: boolean; project_id?: string | null; orchestrator?: boolean; id: string; title: string; model: string; task: number | null; cwd: string; archived: boolean; created: number; updated: number; browser_mode?: BrowserMode | null; live_task?: Task }
 export type ToolInfo = { name: string; description: string; schema: unknown; read_only: boolean }
 export type Checkpoint = { message: number; prompt: string; time: number; files: number }
 /**
@@ -203,6 +220,7 @@ async function request<T>(path: string, body?: unknown, method = body === undefi
 export const api = {
   recentProjects: () => request<RecentProject[]>("desktop/projects"),
   openWorkspace: (path: string, newWindow = false, session?: string, newChat = false) => request<{ opened: "here" | "elsewhere" }>("desktop/open-project" + (newWindow ? "?window=new" : ""), { path, session, ...(newChat ? { newChat: true } : {}) }),
+  workOutsideProject: () => request<void>("desktop/new", {}),
   chooseWorkspace: (newWindow = false) => request<void>("desktop/open" + (newWindow ? "?window=new" : ""), {}),
   pendingSession: () => request<{ session: string | null }>("desktop/pending-session", {}),
   info: () => request<Info>("info"),
@@ -214,7 +232,7 @@ export const api = {
   // Adjust the export path/query here if the server route differs.
   trajectory: (id: string) => request<TrajectoryResponse>(`sessions/${encodeURIComponent(id)}/trajectory`),
   trajectoryExportUrl: (id: string, format = "jsonl") => `/api/sessions/${encodeURIComponent(id)}/trajectory/export?format=${encodeURIComponent(format)}`,
-  deleteTask: (id: number, session: string) => request<{ deleted: number }>(`tasks/${id}?session=${encodeURIComponent(session)}`, undefined, "DELETE"),
+  deleteTask: (id: number, session: string) => request<{ deleted: number; worktree?: WorktreeReport }>(`tasks/${id}?session=${encodeURIComponent(session)}`, undefined, "DELETE"),
   tasks: () => request<Task[]>("tasks"),
   task: (id: number) => request<Task>(`tasks/${id}`),
   /** Cross-session resource claims: holders and queued waiters. */

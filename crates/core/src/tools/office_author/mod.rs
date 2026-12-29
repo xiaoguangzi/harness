@@ -35,7 +35,8 @@ Workflow (target 3-5 rounds): \
 (3) Author or edit the file with `action: \"run\"` (`runtime: \"python\"` or `\"node\"`, passing `code` or `script_path`, plus `output_path` for tracking). \
 (4) Call `action: \"verify\"` on the output file (set `recalc: true` for `.xlsx`) to validate OOXML/formulas/geometry and receive rendered contact-sheet PNGs directly for visual inspection; zoom into flagged pages with `action: \"render\"` (`pages: [2, 4]`). \
 (5) Apply at most 1-2 targeted fix passes before delivering. When available, use `artifact_publish` once per verified final workspace file. Include each final workspace-relative path in backticks in the reply. \
-Also supports `unpack` / `pack` for surgical OOXML template/comment/redline edits, `status` for runtime diagnostics, and `install_skills` to install `/docx`, `/pptx`, `/xlsx`, `/pdf` skills.";
+Also supports `unpack` / `pack` for surgical OOXML template/comment/redline edits, `status` for runtime diagnostics, and `install_skills` to install `/docx`, `/pptx`, `/xlsx`, `/pdf` skills. \
+If the target file is already open in a document session, writing it with `run`/`pack` is refused; use the `doc_*` tools (doc_read/doc_apply/doc_save) instead. `verify`/`render`/`unpack` stay available for read-only inspection.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,11 +79,28 @@ struct Input {
 pub struct OfficeTool {
     files: FileTracker,
     multimodal: bool,
+    documents: Option<std::sync::Arc<harness_workspace::documents::DocumentStore>>,
 }
 
 impl OfficeTool {
     pub fn new(files: FileTracker, multimodal: bool) -> Self {
-        Self { files, multimodal }
+        Self {
+            files,
+            multimodal,
+            documents: None,
+        }
+    }
+
+    pub fn with_optional_documents(
+        files: FileTracker,
+        multimodal: bool,
+        documents: Option<std::sync::Arc<harness_workspace::documents::DocumentStore>>,
+    ) -> Self {
+        Self {
+            files,
+            multimodal,
+            documents,
+        }
     }
 }
 
@@ -337,6 +355,12 @@ impl Tool for OfficeTool {
                     .output_path
                     .as_deref()
                     .map(|p| PathBuf::from(workdir::resolve(p)));
+                if let Some(out) = &tracked_output
+                    && let Some(documents) = &self.documents
+                    && let Err(e) = documents.check_direct_write(out)
+                {
+                    return ToolOutput::error(e);
+                }
                 let mut existed = false;
                 let _guard = if let Some(out) = &tracked_output {
                     if let Err(e) = check_write_allowed(out) {
@@ -567,6 +591,11 @@ impl Tool for OfficeTool {
                 };
                 let src_dir = PathBuf::from(workdir::resolve(src));
                 let dst_path = PathBuf::from(workdir::resolve(dst));
+                if let Some(documents) = &self.documents
+                    && let Err(e) = documents.check_direct_write(&dst_path)
+                {
+                    return ToolOutput::error(e);
+                }
                 if let Err(e) =
                     check_read_allowed(&src_dir).and_then(|()| check_write_allowed(&dst_path))
                 {

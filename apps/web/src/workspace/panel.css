@@ -265,3 +265,57 @@ button.artifact-card svg { flex: none; color: var(--accent); }
 .report.office-paper { min-height:100%; padding:8% 10%; background:white; color:#242930; box-shadow:0 2px 10px #0002; font:16px/1.85 Georgia, "Songti SC", serif; }
 .report.office-paper :is(h1,h2,h3) { color:#193961; font-family:system-ui,sans-serif; }
 .report.office-paper p { line-height:1.85; }
+
+/* ---------- P4b rich Office editor ---------- */
+.office-editor { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.office-editor .pane-scroll, .office-fields { overflow: auto; }
+.office-fields .hint-inline, .office-editor .hint-inline { padding: 0; margin: 0; color: var(--muted); font-size: 11px; }
+.office-note { display: block; padding: 8px 2px; line-height: 1.55; }
+.badge-row { margin-top: 4px; }
+.badge { display: inline-block; padding: 1px 6px; border-radius: 5px; background: var(--surface-active); color: var(--text-soft); font-size: 11px; line-height: 1.6; white-space: nowrap; }
+.badge.muted { background: var(--surface-hover); color: var(--muted); }
+.field-error { margin-top: 5px; padding: 5px 8px; border-radius: 6px; background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); font-size: 12px; white-space: pre-wrap; }
+tr.has-error td { background: color-mix(in srgb, var(--danger) 6%, transparent); }
+.sheet-tabs { flex-wrap: wrap; min-height: 36px; padding: 4px 6px; }
+.sheet-tabs button[aria-pressed=true] { background: var(--surface-active); color: var(--text); font-weight: 600; }
+.pager { justify-content: center; border-top: 1px solid var(--line-soft); border-bottom: 0; }
+.xlsx-editor { padding: 0 10px 24px; }
+.xlsx-table, .docx-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; }
+.xlsx-table th, .xlsx-table td, .docx-table th, .docx-table td { padding: 6px 5px; border-bottom: 1px solid var(--line-soft); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.xlsx-table th:first-child, .docx-table th:first-child { width: 76px; }
+.xlsx-table th:last-child { width: 138px; }
+.xlsx-table textarea, .docx-table textarea { margin: 0; min-height: 30px; font-size: 13px; }
+.xlsx-table .cell-actions { display: flex; flex-direction: column; gap: 4px; }
+.xlsx-table .cell-actions select, .xlsx-table .cell-actions button { min-height: 27px; padding: 3px 5px; font-size: 11px; }
+.formula-preview { margin-bottom: 3px; padding: 2px 6px; border-radius: 5px; background: var(--surface-hover); color: var(--text-soft); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; }
+.docx-editor { padding: 8px 12px 32px; }
+.docx-block { padding: 9px 0; border-bottom: 1px solid var(--line-soft); }
+.docx-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 5px; }
+.docx-meta .block-id { font-size: 11px; color: var(--muted); }
+.docx-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 5px; padding: 4px; border-radius: 7px; background: var(--surface-subtle); }
+.docx-tools button { min-height: 27px; padding: 3px 7px; font-size: 12px; }
+.docx-tools button[aria-pressed=true] { background: var(--surface-active); color: var(--text); font-weight: 600; }
+.inline-field { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.inline-field select, .inline-field input[type="color"] { min-height: 26px; padding: 2px 4px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface-raised); color: var(--text); }
+.inline-field input[type="color"] { width: 30px; height: 26px; padding: 1px; }
+.docx-editor > .docx-block > textarea { margin: 0; }
+.insert-form { margin-top: 6px; padding: 7px; border: 1px dashed var(--line); border-radius: 8px; background: var(--surface-subtle); }
+.insert-form textarea { margin: 5px 0; background: var(--surface-raised); color: var(--text); font: 13px/1.5 system-ui, sans-serif; }
+.form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.docx-tables { margin-top: 14px; }
+.docx-tables h4 { padding: 6px 0; }
+.pptx-editor { padding: 0 10px 24px; }
+.pptx-shape { padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
+.pptx-shape textarea { margin-top: 4px; }
+.shape-name { font-weight: 600; color: var(--text); }
+.read-only-bar { background: var(--surface-subtle); }
+.word-fields .docx-tools, .word-fields .docx-meta { color: #4b5563; }
+.word-fields .docx-tools { background: #f3f6fa; }
+.word-fields .badge { background: #e6edf5; color: #45556c; }
+.word-fields .docx-tools button { border-color: #d5deea; background: #fff; color: #2b3440; }
+.word-fields .docx-tools button[aria-pressed=true] { background: #dbe9fb; border-color: #92b6e6; color: #17365f; }
+.word-fields .inline-field select { background: #fff; color: #20242a; }
+.word-fields .hint-inline { color: #687381; }
+.word-fields .field-error { color: #b42318; background: #fdeceb; }
+.word-fields .insert-form { background: #f6f8fb; border-color: #cdd7e4; }
+

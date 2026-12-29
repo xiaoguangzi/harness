@@ -28,7 +28,7 @@ const REPORT: &str = "You are a subagent: another agent gave you this task and g
 
 /// Tool definitions already carry usage, parameters and examples. Only
 /// include guidance here that spans tools or depends on the session.
-const CHROME: &str = "Chrome uses the user's signed-in profile. Use only tabs opened here or explicitly shared. \
+const CHROME: &str = "When available, Chrome uses the user's signed-in profile. Use only tabs opened here or explicitly shared. \
     If multiple browsers are connected, wait for selection. Ask before sending, buying, deleting or changing an account. \
     Recheck stale targets. Verify outcomes after dispatch or a disconnect before retrying.";
 
@@ -172,13 +172,18 @@ fn tools_section(tools: &ToolRegistry, aliases: bool) -> String {
     }
     let chrome = tools.names().any(crate::chrome::tools::is_tool);
     if has("browser") {
-        lines.push("Use the built-in browser for local development, UI testing, interaction and pages that need rendering. \
-            Use chrome_* when available for the user's existing Chrome sign-ins, extensions or shared tabs. \
-            You may use both in one task. Keep each tab and its element references in its original browser. \
-            Respect explicit browser choices. A leading /browser or /chrome applies only to that request. \
-            If the requested browser is unavailable, explain and ask before switching.".to_owned());
+        lines.push("Use the built-in `browser` tool to open, show and test pages. For a static HTML file you create or the user wants to see, \
+            call browser({\"action\":\"open\",\"path\":\"outputs/index.html\",\"visible\":true}) with its workspace path. \
+            No file:// URL, shell opener or server is needed. For a running app use its HTTP(S) URL in `url`. \
+            Verify rendering with snapshot or screenshot and leave the final tab visible.".to_owned());
+    }
+    if chrome && has("browser") {
+        lines.push("Use chrome_* for the user's existing Chrome sign-ins, extensions or shared tabs. \
+            You may use both in one task. Keep each tab and its element references in its original browser.".to_owned());
     }
     if chrome || has("browser") {
+        lines.push("Respect explicit browser choices. A leading /browser or /chrome applies only to that request. \
+            If the requested browser is unavailable, explain and ask before switching.".to_owned());
         lines.push(CHROME.to_owned());
     }
     let servers: BTreeSet<_> = tools
@@ -253,9 +258,9 @@ fn environment(tools: &ToolRegistry) -> String {
     if let Some(sandbox) = crate::security::sandbox::active() {
         lines.push(format!("- Sandbox: {}", sandbox.prompt_note()));
     }
-    if let Some(date) = today() {
-        lines.push(format!("- Today's date: {date}"));
-    }
+    // No wall-clock date here: the system prompt is the prompt-cache prefix
+    // and must stay byte-identical across requests. Every user message
+    // carries its own `<timestamp>` instead.
     lines.join("\n")
 }
 
@@ -422,17 +427,6 @@ fn notes_text(path: &Path, label: &str, limit: usize) -> Option<String> {
     Some(format!("<agents-md>\n{shown}\n</agents-md>{rest}"))
 }
 
-/// The local date as `YYYY-MM-DD`.
-fn today() -> Option<String> {
-    let tm = local_time()?;
-    Some(format!(
-        "{:04}-{:02}-{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday
-    ))
-}
-
 /// The local time as `YYYY-MM-DD HH:MM:SS +HH:MM`.
 pub fn timestamp() -> Option<String> {
     let tm = local_time()?;
@@ -466,5 +460,28 @@ fn local_time() -> Option<libc::tm> {
             return None;
         }
         Some(tm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_has_no_wall_clock_date() {
+        // The date moves with the clock and would invalidate the cached system
+        // prompt; each user message carries its own timestamp instead.
+        let env = environment(&ToolRegistry::new());
+        assert!(!env.contains("Today's date"), "{env}");
+        assert!(!env.contains("date:"), "{env}");
+    }
+
+    #[test]
+    fn timestamp_has_the_local_time_and_offset() {
+        let stamp = timestamp().expect("local time");
+        assert_eq!(stamp.len(), 26, "{stamp}");
+        assert_eq!(&stamp[4..5], "-");
+        assert_eq!(&stamp[10..11], " ");
+        assert!(stamp[20..].starts_with('+') || stamp[20..].starts_with('-'));
     }
 }

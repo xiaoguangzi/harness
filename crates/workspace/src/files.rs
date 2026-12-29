@@ -24,6 +24,25 @@ pub struct Entry {
     pub size: u64,
     pub modified: i64,
 }
+#[derive(Debug)]
+pub struct RevisionConflict;
+
+impl std::fmt::Display for RevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "磁盘文件已更新，请重新加载后再保存")
+    }
+}
+
+impl std::error::Error for RevisionConflict {}
+
+pub fn is_missing(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
+}
+
+pub fn is_exists(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::EXIST)
+}
+
 pub struct Files {
     root: File,
     pub path: PathBuf,
@@ -191,10 +210,9 @@ impl Files {
             file.sync_all()?;
             if let Some(revision) = revision {
                 let (prior, mode) = Self::read_at(&dir, name, MAX_BYTES)?;
-                ensure!(
-                    digest(&prior) == revision,
-                    "磁盘文件已更新，请重新加载后再保存"
-                );
+                if digest(&prior) != revision {
+                    return Err(anyhow::Error::new(RevisionConflict));
+                }
                 fs::fchmod(&file, mode)?;
                 fs::renameat(&dir, tmp.as_str(), &dir, name)?;
             } else {

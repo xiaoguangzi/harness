@@ -16,3 +16,9 @@ rustix = { version = "1.1", features = ["fs"] }
 portable-pty = "0.9"
 notify = "8.2"
 mime_guess = "2"
+zip.workspace = true
+roxmltree.workspace = true
+flate2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
