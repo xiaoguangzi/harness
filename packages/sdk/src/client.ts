@@ -116,7 +116,9 @@ export type MemoryScope = "user" | "project"
 export type MemoryType = "user" | "feedback" | "project" | "reference"
 export type MemoryDraft = { scope: MemoryScope; type: MemoryType; name: string; description: string; body: string }
 export type Memory = MemoryDraft & { id: string; version: string; updated: number; path: string }
-export type Memories = { enabled: boolean; project: string; folders: Record<MemoryScope, string>; memories: Memory[] }
+export type LearningConfig = { enabled: boolean; model: string | null; limit: number }
+export type LearnedTask = { id: number; session: string; project: string; updated: number; body: string }
+export type Memories = { learning?: LearningConfig & { calls: number; items: LearnedTask[]; digests: { project: string; body: string }[] }; enabled: boolean; project: string; folders: Record<MemoryScope, string>; memories: Memory[] }
 export type ScheduleInput = {
   title: string; prompt: string; model: string | null; next_run_at: number
   interval_seconds: number | null; enabled: boolean
@@ -315,6 +317,9 @@ export const api = {
   addMarketplace: (source: string, autoUpdate = false) => request<{lines: string[]}>("plugins/marketplaces/add", { source, auto_update: autoUpdate }),
   removeMarketplace: (name: string) => request<{lines: string[]}>("plugins/marketplaces/remove", { name }),
   memory: () => request<Memories>("memory"),
+  configureLearning: (config: LearningConfig) => request<Memories>("memory/learning", config),
+  learnMemory: () => request<Memories>("memory/run", {}),
+  forgetTask: (id: number) => request<{ deleted: boolean }>("memory/forget", { id }),
   saveMemory: (memory: MemoryDraft, original?: Memory) => request<Memory>("memory", {
     memory, original: original && { scope: original.scope, id: original.id, version: original.version },
   }, "PUT"),

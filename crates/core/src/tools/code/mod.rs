@@ -74,7 +74,7 @@ pub fn offered(tools: &ToolRegistry, name: &str) -> bool {
         NAME | "bash" | "bash_output" | "kill_shell" | "edit" | "write" => true,
         "ask_user_question" | "skill" | "tool_search" | "browser" => true,
         // When to save is in its description, which only a direct tool has.
-        "memory_read" | "memory_save" | "memory_delete" => true,
+        "memory_forget" | "memory_recall" | "memory_read" | "memory_save" | "memory_delete" => true,
         _ if NOT_IN_SCRIPTS.contains(&name) => true,
         "deepseek_search" | "deepseek_fetch" => super::deepseek::active().is_some(),
         "read" | "grep" | "glob" => tools.get("bash").is_none(),

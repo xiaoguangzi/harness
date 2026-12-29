@@ -781,11 +781,17 @@ type: feedback
 Fork from the end of a reply, not from below the prompt: ...
 ```
 
-A conversation starts with a list of the names and descriptions, up to 24 KB, and the model reads one in full with `memory_read` when it matters. The list stays as it was until the next conversation, so saving something does not cost the prompt cache. A file without the frontmatter works too: its first line describes it.
+A conversation starts with note names, descriptions and excerpts, about 4 KB each for global and repository notes, and the model reads one in full with `memory_read` when it matters. The list stays as it was until the next conversation, so saving something does not cost the prompt cache. A file without the frontmatter works too: its first line describes it.
 
-The model saves with `memory_save` when you ask it to remember something, correct how it works, or state a lasting preference or decision. It is told to leave out what the code, git history or `AGENTS.md` shows, the state of the current task, and secrets; text in the form of a key or password is refused. Saving does not ask, deleting (`memory_delete`) does, and both show the previous text in the conversation; `permissions` rules apply to both. Nothing is extracted from conversations in the background. Subagents get no memory tools.
+The model saves with `memory_save` when you ask it to remember something, correct how it works, or state a lasting preference or decision. It is told to leave out what the code, git history or `AGENTS.md` shows, the state of the current task, and secrets; text in the form of a key or password is refused. Saving does not ask, deleting (`memory_delete`) does, and both show the previous text in the conversation; `permissions` rules apply to both. Subagents get no memory tools.
 
 See and change memories with `/memory`, under **记忆** in the desktop settings, or in the files. `/memory tidy` (**让 Harness 整理**) has the model look for outdated, repeated and needless ones and propose changes before making any. `"memory": false`, `/memory off` or the switch in the settings turns memory off for new conversations, together with the history search of the desktop's projects. `--bare` leaves it out too.
+
+### Automatic learning
+
+The desktop checks every 30 seconds for new memory-enabled root sessions idle for two minutes. By default it sends visible conversation excerpts to the default model, which may differ from the original session model. It extracts task accounts and combines the latest 16 into a project digest. Credential filtering is best effort. Memory settings let you pause learning (`memory_learning`), select a separate `memory_model`, or change `memory_daily_limit` (24 logical requests per UTC day across workspaces). The main memory switch also pauses learning.
+
+Generated Markdown lives in `data.db`, scoped by workspace and project ID. New sessions receive the digest or recent excerpts while consolidation is pending. Use `memory_recall` to search or retrieve details by session ID. Reading details extends the 90-day retention period. Archiving, moving, rewriting or deleting a source invalidates the derived account. Settings show the digest and accounts and let you process up to three sessions immediately, including older memory-enabled sessions. Forgetting an account excludes that source from future learning. Original transcripts and existing prompt snapshots remain. The CLI uses explicit notes only.
 
 The desktop imports the notes of earlier versions once, when it opens their workspace. The originals stay in `~/.harness/data.db`.
 

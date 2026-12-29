@@ -1,11 +1,16 @@
 //! The user's side of memory: see, edit and delete what is saved, and turn it
 //! off. The model has tools of its own (`harness_core::memory`).
+mod learning;
 use super::*;
 use harness_core::memory::{self, Conflict, Draft, Kind, Scope, Store};
+pub(super) use learning::{forget_source, recall, snapshot, start};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/memory", get(list).put(save))
+        .route("/api/memory/forget", post(learning::forget))
+        .route("/api/memory/run", post(learning::run))
+        .route("/api/memory/learning", post(configure))
         .route("/api/memory/delete", post(remove))
         .route("/api/memory/enabled", post(enable))
 }
@@ -25,10 +30,11 @@ fn failed(e: anyhow::Error) -> (StatusCode, Json<Value>) {
     }
 }
 
-async fn list() -> ApiResult<Json<Value>> {
+async fn list(State(state): State<Shared>) -> ApiResult<Json<Value>> {
     let store = store()?;
     Ok(Json(json!({
         "enabled": memory::enabled(),
+        "learning":state.history.as_ref().map(|h|learning::status(h)).transpose().map_err(failed)?,
         "project": store.project,
         "folders": { "user": store.dir(Scope::User), "project": store.dir(Scope::Project) },
         "memories": store.list(),
@@ -71,14 +77,14 @@ struct Enable {
 }
 
 /// Applies to the conversations started from now on.
-async fn enable(Json(req): Json<Enable>) -> ApiResult<Json<Value>> {
+async fn enable(State(state): State<Shared>, Json(req): Json<Enable>) -> ApiResult<Json<Value>> {
     settings::edit(|root| {
         root.insert("memory".into(), req.enabled.into());
         Ok(())
     })
     .map_err(bad_request)?;
     memory::set_enabled(req.enabled);
-    list().await
+    list(State(state)).await
 }
 
 /// Moves what earlier versions kept into memory files, once: the notes in
@@ -240,4 +246,24 @@ mod tests {
             .unwrap();
         assert_eq!(left, 6);
     }
+}
+
+#[derive(Deserialize)]
+struct LearningConfig {
+    enabled: bool,
+    model: Option<String>,
+    limit: u32,
+}
+async fn configure(
+    State(state): State<Shared>,
+    Json(req): Json<LearningConfig>,
+) -> ApiResult<Json<Value>> {
+    settings::edit(|root| {
+        root.insert("memory_learning".into(), req.enabled.into());
+        root.insert("memory_daily_limit".into(), req.limit.into());
+        root.insert("memory_model".into(), json!(req.model));
+        Ok(())
+    })
+    .map_err(bad_request)?;
+    list(State(state)).await
 }

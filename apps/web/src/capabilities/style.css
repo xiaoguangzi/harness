@@ -28,16 +28,16 @@
 .memory-bar { display: flex; align-items: center; gap: 8px; padding-block: 14px; }
 .memory-bar input { flex: 1; }
 .memory-form { display: grid; gap: 14px; }
-.memory-entry { border-bottom: 1px solid var(--line); }
-.memory-entry > .memory-form { padding-block: 14px; }
-.memory-entry summary { display: flex; align-items: baseline; gap: 8px; padding: 12px 0; list-style: none; cursor: pointer; }
-.memory-entry summary::-webkit-details-marker { display: none; }
-.memory-entry summary > svg { flex: none; align-self: flex-start; margin-top: 3px; color: var(--muted); transition: transform .15s; }
-.memory-entry[open] summary > svg { transform: rotate(90deg); }
-.memory-entry summary > span { display: grid; gap: 2px; flex: 1; min-width: 0; }
-.memory-entry .memory-type { flex: none; }
-.memory-entry pre { margin-left: 22px; padding: 12px 14px; max-height: 420px; overflow: auto; border-radius: 8px; background: var(--surface-hover); font-family: inherit; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
-.memory-entry .settings-actions { margin: 10px 0 14px 22px; }
+:is(.memory-entry, .memory-learning) { border-bottom: 1px solid var(--line); }
+:is(.memory-entry, .memory-learning) > .memory-form { padding-block: 14px; }
+:is(.memory-entry, .memory-learning) summary { display: flex; align-items: baseline; gap: 8px; padding: 12px 0; list-style: none; cursor: pointer; }
+:is(.memory-entry, .memory-learning) summary::-webkit-details-marker { display: none; }
+:is(.memory-entry, .memory-learning) summary > svg { flex: none; align-self: flex-start; margin-top: 3px; color: var(--muted); transition: transform .15s; }
+.memory-settings details[open] > summary > svg { transform: rotate(90deg); }
+:is(.memory-entry, .memory-learning) summary > span { display: grid; gap: 2px; flex: 1; min-width: 0; }
+:is(.memory-entry, .memory-learning) .memory-type { flex: none; }
+:is(.memory-entry, .memory-learning) pre { margin-left: 22px; padding: 12px 14px; max-height: 420px; overflow: auto; border-radius: 8px; background: var(--surface-hover); font-family: inherit; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+:is(.memory-entry, .memory-learning) .settings-actions { margin: 10px 0 14px 22px; }
 
 @media (max-width: 540px) {
   .default-mode { align-items: flex-start; flex-direction: column; }

@@ -318,6 +318,7 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         schedules,
     });
 
+    memory::start(&state);
     let app = Router::new()
         .merge(workspace::routes(state.workspace.as_ref()))
         .merge(memory::routes())
@@ -3164,6 +3165,9 @@ async fn create_task(
     } else {
         validate_preference(&tools, browser)?;
         system = base_system_prompt(def.as_ref(), &tools, worktree.as_ref(), browser);
+    }
+    if tools.get(history::RECALL).is_some() && let Some(history) = &state.history {
+        system.push_str(&memory::snapshot(history, project_id.as_deref().unwrap_or_default()));
     }
     if let Some(notice) = &notice {
         system.push_str("\n\n");

@@ -85,6 +85,8 @@ impl ToolMode {
                     | "artifact_publish"
                     | "office"
                     | "memory_read"
+                    | "memory_recall"
+                    | "memory_forget"
                     | "memory_save"
                     | "memory_delete"
                     | "session_search"

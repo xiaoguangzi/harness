@@ -87,6 +87,9 @@ pub struct Settings {
     /// Keep memories across conversations and give them to new ones.
     /// Default: on.
     pub memory: Option<bool>,
+    pub memory_learning: Option<bool>,
+    pub memory_model: Option<String>,
+    pub memory_daily_limit: Option<u32>,
     /// Start a conversation with a snapshot of the git repository. Default: on.
     pub git_status: Option<bool>,
     #[serde(default)]

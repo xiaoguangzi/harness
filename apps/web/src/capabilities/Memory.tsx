@@ -18,6 +18,7 @@ export default function MemorySection({ invoke }: { invoke: (command: string) =>
   const [editing, edit] = useState<Editing>()
   const [pending, setPending] = useState(false)
   const [error, fail] = useState("")
+  const learning = state.data?.learning
   const memories = state.data?.memories ?? []
   const words = query.trim().toLowerCase()
   const shown = memories.filter(m => [m.name, m.description, m.body].some(text => text.toLowerCase().includes(words)))
@@ -44,7 +45,7 @@ export default function MemorySection({ invoke }: { invoke: (command: string) =>
     })
   }}>
     <label>名称<input required autoFocus maxLength={80} value={editing.draft.name} placeholder="简短、具体" onChange={event => change({ name: event.target.value })}/></label>
-    <label>说明<input required maxLength={200} value={editing.draft.description} placeholder="一句话说明什么时候用得上，新对话只会先看到名称和这句话" onChange={event => change({ description: event.target.value })}/></label>
+    <label>说明<input required maxLength={200} value={editing.draft.description} placeholder="一句话说明什么时候用得上，新对话会看到说明和正文摘要" onChange={event => change({ description: event.target.value })}/></label>
     <div className="settings-fields">
       <label>适用范围<select value={editing.draft.scope} onChange={event => change({ scope: event.target.value as MemoryScope })}>
         {Object.entries(scopes).map(([key, { title }]) => <option key={key} value={key}>{title}</option>)}
@@ -62,12 +63,44 @@ export default function MemorySection({ invoke }: { invoke: (command: string) =>
 
   return <div className="settings-content memory-settings">
     <div className="settings-intro schedule-intro">
-      <div><h2 id="settings-title">记忆</h2><p>跨对话保留的事实，每条是一个 Markdown 文件。Harness 在对话中按需保存，你可以随时查看、修改和删除。</p></div>
+      <div><h2 id="settings-title">记忆</h2><p>手动记忆保存在 Markdown 文件中，优先于自动生成的任务摘要。新对话会带上相关记忆。</p></div>
       <button className="primary" disabled={pending || !state.data} onClick={() => start({ draft: { scope: "project", type: "project", name: "", description: "", body: "" } })}><Plus size={14}/>新建</button>
     </div>
     <section className="settings-group memory-tools">
       <label className="switch-row"><input type="checkbox" disabled={pending || !state.data} checked={state.data?.enabled ?? true} onChange={event => { const enabled = event.target.checked; void act(() => api.enableMemory(enabled)) }}/>
         <span><strong>在对话中使用记忆</strong><small>关闭后，新对话不再读取和保存记忆，也不能搜索历史对话。已有文件会保留。</small></span></label>
+      {learning && <>
+        <label className="switch-row"><input type="checkbox" disabled={pending || !state.data?.enabled} checked={learning.enabled} onChange={event => {
+          const enabled = event.target.checked
+          void act(() => api.configureLearning({ enabled, model: learning.model, limit: learning.limit }))
+        }}/>
+          <span><strong>自动学习会话</strong><small>会话空闲两分钟后，将对话文本发送给整理模型，消耗模型额度。关闭会暂停学习，保留已有摘要。</small></span></label>
+        <details className="memory-learning">
+          <summary><ChevronRight size={14}/><span><strong>学习设置与任务摘要</strong><small>今日已请求 {learning.calls} / {learning.limit} 次 · 本工作区 {learning.items.length} 条</small></span></summary>
+          <form className="settings-form memory-form" key={JSON.stringify([learning.model, learning.limit])} onSubmit={event => {
+            event.preventDefault()
+            const fields = new FormData(event.currentTarget)
+            void act(() => api.configureLearning({ enabled: learning.enabled, model: String(fields.get("model")).trim() || null, limit: Number(fields.get("limit")) }))
+          }}>
+            <label>整理模型<input name="model" defaultValue={learning.model ?? ""} placeholder="提供商/模型，留空使用默认模型"/></label>
+            <label>每日请求上限（所有工作区共用，UTC）<input required type="number" min={0} max={10000} name="limit" defaultValue={learning.limit}/></label>
+            <div className="settings-actions">
+              <button type="button" disabled={pending || !state.data?.enabled || !learning.enabled || learning.calls >= learning.limit} onClick={() => void act(() => api.learnMemory())}>立即学习</button>
+              <button disabled={pending}>保存设置</button>
+            </div>
+            <small>立即学习最多处理 3 条近期非运行会话，包含升级前已开启记忆的会话。重复执行可继续补充。</small>
+          </form>
+          {learning.digests.filter(d => d.body.toLowerCase().includes(words)).map(d => <details key={d.project}>
+            <summary><ChevronRight size={14}/><strong>新对话摘要 · {d.project || "工作区"}</strong></summary>
+            <pre>{d.body}</pre>
+          </details>)}
+          {learning.items.filter(item => item.body.toLowerCase().includes(words)).map(item => <details key={item.id}>
+            <summary><ChevronRight size={14}/><span><strong>{item.body.slice(0, 60)}</strong><small>{new Date(item.updated * 1000).toLocaleString()} · {item.project || "工作区"} · {item.session}</small></span></summary>
+            <pre>{item.body}</pre>
+            <button className="danger" disabled={pending} onClick={() => { if (window.confirm("删除这条摘要并停止学习此会话？原对话会保留。")) void act(() => api.forgetTask(item.id)) }}>忘记此会话</button>
+          </details>)}
+        </details>
+      </>}
       <div className="memory-bar">
         <input type="search" aria-label="搜索记忆" placeholder="搜索名称和内容" value={query} onChange={event => search(event.target.value)}/>
         <button className="settings-secondary" disabled={!memories.length} title="在对话中检查过时、重复和多余的记忆，修改前会先列出方案" onClick={() => invoke("memory tidy")}>让 Harness 整理</button>
