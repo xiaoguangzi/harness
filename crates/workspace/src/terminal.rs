@@ -11,41 +11,48 @@ pub struct Terminal {
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     pub output: mpsc::Receiver<Vec<u8>>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::UnboundedSender<Vec<u8>>,
 }
 
 impl Terminal {
     pub fn start(cwd: &Path) -> Result<Self> {
-        let pair = native_pty_system().openpty(PtySize::default())?;
+        let pair = native_pty_system().openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
         let shell = std::env::var_os("SHELL")
             .filter(|s| Path::new(s).is_absolute())
             .unwrap_or_else(|| "/bin/sh".into());
+        // Inherit the server's environment (Homebrew, rustup and ZDOTDIR
+        // settings included) rather than a minimal allowlist, and start a
+        // login shell like Terminal.app or iTerm2 so ~/.zprofile and
+        // ~/.zshrc both run and PATH matches the user's own terminal.
+        let name = Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
         let mut command = CommandBuilder::new(shell);
-        command.env_clear();
-        for key in [
-            "SHELL",
-            "PATH",
-            "HOME",
-            "USER",
-            "LOGNAME",
-            "LANG",
-            "LC_CTYPE",
-            "TMPDIR",
-            "SSH_AUTH_SOCK",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
+        if matches!(name.as_str(), "zsh" | "bash" | "fish" | "ksh") {
+            command.arg("-l");
         }
+        command.arg("-i");
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
         command.env("PWD", cwd);
-        command.arg("-i");
+        // A GUI-launched server has no locale; without a UTF-8 locale zsh
+        // prints pasted CJK bytes as <0090>-style escapes.
+        if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
+            command.env("LANG", "en_US.UTF-8");
+        }
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
         let child = pair.slave.spawn_command(command)?;
         let (tx, output) = mpsc::channel(32);
-        let (input, mut rx) = mpsc::channel::<Vec<u8>>(32);
+        let (input, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = reader.read(&mut buf) {
@@ -55,8 +62,7 @@ impl Terminal {
             }
         });
         std::thread::spawn(move || {
-            while let Some(data) = rx.blocking_recv() {
-                if writer.write_all(&data).is_err() {
+            while let Some(data) = rx.blocking_recv() {                if writer.write_all(&data).is_err() {
                     break;
                 }
             }
@@ -76,7 +82,7 @@ impl Terminal {
         })
     }
     pub fn write(&self, bytes: Vec<u8>) -> Result<()> {
-        self.input.try_send(bytes)?;
+        self.input.send(bytes)?;
         Ok(())
     }
 }
