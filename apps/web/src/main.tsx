@@ -1,14 +1,15 @@
-import { Component, lazy, Suspense, useEffect, useEffectEvent, useMemo, useReducer, useRef, useState, type ErrorInfo, type ReactNode } from "react"
+import { Component, lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useReducer, useRef, useState, type ErrorInfo, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
 import { ArrowUp, AtSign, Blocks, CornerDownRight, FileText, Folder, Layers, GitBranch, ListTree, Paperclip, Plus, Square, Undo2, X } from "lucide-react"
-import { desktop, subscribe, Workspace, type ContextUsage, type Info, type ModelDetails, type Provider, type Session, type Task, type TaskEvent, type ToolMode } from "@harness/sdk"
+import { desktop, subscribe, Workspace, type ContextUsage, type Info, type ModelDetails, type Provider, type Session, type Task, type TaskEvent } from "@harness/sdk"
 import { empty, reduceEvents } from "./transcript"
+import { enqueue, type Delta } from "./streamQueue"
 import "./style.css"
 import "./projects.css"
 import { groupProjects, type ProjectView } from "./Projects"
 import Panel from "./workspace/Panel"
-import { attach, snapshot, useDraft, usePanel, type DraftFile } from "./workspace/state"
+import { attach, registerOfficePromptSender, snapshot, useDocxSelection, useDraft, usePanel, useXlsxSelection, type DraftFile } from "./workspace/state"
 import { handleWorkspaceEvent, isEditingPath, refreshDrafts, setFileWrittenHandler } from "./workspace/documents"
 import { api, byCreation, type ProjectSession } from "./sessions"
 import SettingsDialog, { type SettingsSection } from "./SettingsDialog"
@@ -22,12 +23,15 @@ import Conversation, { RunStatus } from "./Conversation"
 import ModelPicker from "./ModelPicker"
 import { initAppearance } from "./appearance"
 import { callStatus } from "./runtime"
+import { anyRuntimeWork, fetchTasks, hasBackgroundRuntime, publishTaskRuntime, rememberTask, runtimeOf, taskSeq, useTaskRuntimeStore } from "./taskRuntime"
 import { subagentStatusLabel } from "./subagents"
 const Trajectory = lazy(() => import("./Trajectory"))
 
 
 // New-chat drafts use 0. Task ids are positive.
 const PROJECT_DRAFT = -1
+// Shortest gap between two visual updates that only extend what is on screen.
+const VISUAL_INTERVAL = 48
 
 const slashCommands = [
   ["/help", "查看帮助"], ["/compact", "压缩上下文"], ["/model", "切换模型"],
@@ -63,7 +67,9 @@ function describePermission(mode: string) {
 const client = new QueryClient({ defaultOptions: { queries: { retry: 1 } } })
 setFileWrittenHandler((workspaceId, path) => {
   void client.invalidateQueries({ queryKey: ["file", workspaceId, "/" + path] })
+  void client.invalidateQueries({ queryKey: ["sheet-preview", workspaceId, path] })
   void client.invalidateQueries({ queryKey: ["changes"] })
+  window.dispatchEvent(new CustomEvent("harness:file-written", { detail: { workspaceId, path } }))
 })
 
 function refresh() {
@@ -72,7 +78,7 @@ function refresh() {
   void client.invalidateQueries({ queryKey: ["sessions"] })
 }
 
-function Chat({ ws, cwd, projects, onProject, task, model, models, providers, commands, modelDetails, defaultEffort, select, setModel, toolMode, setToolMode, fullAccess, opening, info, openSettings, creatingProject, cancelProject, project, subagents, forkAt }: {
+function Chat({ ws, cwd, projects, onProject, task, model, models, providers, commands, modelDetails, defaultEffort, select, setModel, opening, info, openSettings, creatingProject, cancelProject, project, subagents, forkAt }: {
   ws?: Workspace; task?: Task; model: string; models: string[]; providers: Provider[]; select: (task: Task) => void
   commands: Suggestion[]
   cwd: string
@@ -80,8 +86,6 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
   onProject: (path?: string | null, newChat?: boolean) => Promise<unknown> | void
   modelDetails: Record<string, ModelDetails>; defaultEffort: string
   setModel: (name: string) => void
-  toolMode: ToolMode; setToolMode: (mode: ToolMode) => void
-  fullAccess: boolean
   /** A conversation of another project is on its way to this window. */
   opening: boolean
   creatingProject: boolean
@@ -111,6 +115,43 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
   useEffect(() => { showTrajectory(false) }, [task?.session_id])
   const { drafts, images, files: draftFiles, write, addImages, removeImage, clearImages, addFiles, removeFile, clearFiles } = useDraft()
   const text = drafts[draft] || ""
+  const selectionTag = useXlsxSelection(s => s.tag)
+  const docxTag = useDocxSelection(s => s.tag)
+  // A selection handed from the Excel grid fills the input once (as a
+  // removable reference); it is never sent automatically.
+  const lastTag = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!selectionTag) { lastTag.current = undefined; return }
+    const key = selectionTag.path + selectionTag.revision + selectionTag.sheet + selectionTag.range
+    if (lastTag.current === key) return
+    lastTag.current = key
+    const tag = `[[选区 ${selectionTag.path} › ${selectionTag.sheet}!${selectionTag.range}（${selectionTag.preview}）]]`
+    const current = useDraft.getState().drafts[draft] || ""
+    if (!current.includes(tag)) write(draft, current ? current.trimEnd() + " " + tag : tag)
+  }, [selectionTag, draft, write])
+  // Word range selection: block anchor + UTF-16 range + expected_text summary;
+  // pre-fills a removable reference tag only, never auto-sends.
+  const lastDocxTag = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!docxTag) { lastDocxTag.current = undefined; return }
+    const key = `${docxTag.path}|${docxTag.blockId}|${docxTag.start}|${docxTag.end}|${docxTag.expectedText}`
+    if (lastDocxTag.current === key) return
+    lastDocxTag.current = key
+    const tag = `[[Word选区 ${docxTag.path} › ${docxTag.blockId} [${docxTag.start}..${docxTag.end}]「${docxTag.preview}」]]`
+    const current = useDraft.getState().drafts[draft] || ""
+    if (!current.includes(tag)) write(draft, current ? current.trimEnd() + " " + tag : tag)
+  }, [docxTag, draft, write])
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const prompt = (e as CustomEvent<string>).detail
+      if (!prompt) return
+      const current = useDraft.getState().drafts[draft] || ""
+      write(draft, current ? current.trimEnd() + "\n\n" + prompt : prompt)
+      requestAnimationFrame(() => input.current?.focus())
+    }
+    window.addEventListener("harness:office-draft", handler)
+    return () => window.removeEventListener("harness:office-draft", handler)
+  }, [draft, write])
   const input = useRef<HTMLTextAreaElement>(null)
   const [suggestions, setSuggestions] = useState<Suggestion[]>([])
   const [suggestionIndex, setSuggestionIndex] = useState(0)
@@ -186,34 +227,75 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
 
   useEffect(() => {
     if (!id) return
-    // Replay and live tokens use the same ordered queue. Keep a single React
-    // update per batch even when progress events interrupt a block of text.
+    // Replay and live tokens use the same ordered queue. Receiving an event and
+    // showing it are separate: whatever the reader is waiting on (a prompt, a
+    // decision, a tool, an ending) is flushed in one React update at once,
+    // while text, thinking and runtime progress that only extends what is
+    // already on screen join the next 24ms visual update. Each flush applies
+    // every queued row and every visual value in a single render.
     let pending: TaskEvent[] = []
     let timer: number | undefined
     let invalidate: number | undefined
+    const delta: Delta = { kind: "" }
+    let visual: {
+      context?: ContextUsage | null
+      compacting?: boolean
+      phase?: string
+    } = {}
+    let shownAt = 0
     const flush = () => {
       timer = undefined
-      dispatch(pending)
+      shownAt = performance.now()
+      const events = pending
+      const updates = visual
       pending = []
+      visual = {}
+      if (updates.context !== undefined) setContext(updates.context ?? undefined)
+      if (updates.compacting !== undefined) setCompacting(updates.compacting)
+      if (updates.phase !== undefined) setPhase(updates.phase)
+      if (events.length) dispatch(events)
+    }
+    // Text, thinking and runtime progress join the next visual update. The 24ms
+    // timer still folds quick bursts into one update; the spacing keeps a long
+    // reply from rendering and re-laying out the page once per arriving delta
+    // when deltas arrive faster than that.
+    const schedule = () => {
+      if (timer !== undefined) return
+      const wait = Math.max(24, VISUAL_INTERVAL - (performance.now() - shownAt))
+      timer = window.setTimeout(flush, wait)
     }
     let lastSubagentStatus = new Map<string, string>()
+    // Events at or after this sequence happened after the snapshot that opened
+    // the conversation; earlier ones are replay of existing history.
+    const baselineSeq = taskSeq(id) || task?.event_seq || 0
     const stop = subscribe(id, (event, seq) => {
       if (event.type === "runtime") {
-        client.setQueryData<Task[]>(["tasks"], current => current?.map(item => item.id === id
-          ? { ...item, runtime: event.runtime, wait: event.wait } : item))
+        // Runtime only drives the run indicator and background view; keep it
+        // out of the transcript flush so it never renders the whole window.
+        publishTaskRuntime(id, event.runtime)
         return
       }
+      if (event.type === "status" && event.runtime) publishTaskRuntime(id, event.runtime)
+      if (event.type === "context") { visual.context = event; schedule(); return }
+      if (event.type === "compact_start") { visual.compacting = true; schedule(); return }
+      if (event.type === "request_progress") { visual.phase = event.phase; schedule(); return }
       if (event.type === "reset") {
+        // A reset replaces the whole transcript. Rows and progress waiting from
+        // the old generation are dropped before they can flash on screen.
+        if (timer !== undefined) window.clearTimeout(timer)
+        timer = undefined
+        pending = []
+        visual = {}
+        delta.kind = ""
         setContext(undefined)
         setCompacting(false)
         setPhase("")
         lastSubagentStatus = new Map()
+        dispatch([event])
+        return
       }
-      if (event.type === "context") setContext(event)
-      if (event.type === "compact_start") setCompacting(true)
-      if (["compact", "compact_skipped", "done", "cancelled", "error"].includes(event.type)) setCompacting(false)
-      if (event.type === "request_progress") setPhase(event.phase)
-      if (event.type === "tool_call") setPhase("tool")
+      if (["compact", "compact_skipped", "done", "cancelled", "error"].includes(event.type)) visual.compacting = false
+      if (event.type === "tool_call") visual.phase = "tool"
       // Subagent lists poll while running; refresh them only when an agent's
       // status actually changes instead of on every tool-call progress event.
       if (event.type === "subagent_status") {
@@ -222,10 +304,10 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
         if (agent && status !== undefined && lastSubagentStatus.get(agent) !== status) {
           lastSubagentStatus.set(agent, status)
           void client.invalidateQueries({ queryKey: ["subagents", id] })
-          if (seq >= (task?.event_seq ?? 0)) void client.invalidateQueries({ queryKey: ["subagent", id, agent] })
+          if (seq >= baselineSeq) void client.invalidateQueries({ queryKey: ["subagent", id, agent] })
         }
       }
-      if (event.type === "browser.activity" && seq >= (task?.event_seq ?? 0)) {
+      if (event.type === "browser.activity" && seq >= baselineSeq) {
         const panel = usePanel.getState()
         if (event.action === "handoff") panel.set({ tab: "browser" })
         else if ((event.visible || panel.follow) && !panel.dirty) {
@@ -238,18 +320,14 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
       if (event.type === "artifact.published") {
         void client.invalidateQueries({ queryKey: ["artifacts"] })
         const panel = usePanel.getState()
-        if (seq >= (task?.event_seq ?? 0) && panel.follow && !panel.dirty) panel.preview(snapshot(event.artifact))
+        if (seq >= baselineSeq && panel.follow && !panel.dirty) panel.preview(snapshot(event.artifact))
       }
-      if ((event.type === "tool_result" || event.type === "done") && seq >= (task?.event_seq ?? 0)) {
+      if ((event.type === "tool_result" || event.type === "done") && seq >= baselineSeq) {
         void client.invalidateQueries({ queryKey: ["changes"] })
       }
-      const tail = pending.at(-1)
-      if (event.type === "text" && tail?.type === "text") {
-        pending[pending.length - 1] = { type: "text", text: tail.text + event.text }
-      } else if (event.type === "thinking" && !event.complete && tail?.type === "thinking" && !tail.complete) {
-        pending[pending.length - 1] = { type: "thinking", text: tail.text + event.text }
-      } else if (!["request_progress", "context", "status", "queue"].includes(event.type)) pending.push(event)
-      if (pending.length) timer ??= window.setTimeout(flush, 24)
+      const queued = enqueue(pending, event, delta)
+      if (queued === "now") flush()
+      else if (queued === "later") schedule()
       // Status changes drive the run indicator and sidebar immediately, while
       // the periodic task poll remains the safety net. The 30ms debounce folds
       // bursts (e.g. a status change with an answer) into one refresh.
@@ -475,9 +553,10 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
               lines.push(`  ${agent.label || agent.description || agent.agent_type} · ${subagentStatusLabel(agent.status)} · ${agent.tool_calls} 次工具调用 · ${agent.seconds} 秒${agent.last_call ? " · " + agent.last_call : ""}`)
             }
           }
-          for (const call of task?.runtime?.calls || []) lines.push(`${call.tool} #${call.id} · ${callStatus(call)}`)
-          for (const process of task?.runtime?.processes || []) lines.push(`${process.id} · ${process.command}`)
-          for (const item of task?.runtime?.tasks || []) lines.push(`${item.id} · MCP ${item.server}/${item.tool}`)
+          const runtime = runtimeOf(task?.id, task?.runtime)
+          for (const call of runtime?.calls || []) lines.push(`${call.tool} #${call.id} · ${callStatus(call)}`)
+          for (const process of runtime?.processes || []) lines.push(`${process.id} · ${process.command}`)
+          for (const item of runtime?.tasks || []) lines.push(`${item.id} · MCP ${item.server}/${item.tool}`)
           if (task?.pending_tasks) lines.push(`后台任务：${task.pending_tasks} 个`)
           if (!lines.length) lines.push("当前没有正在运行的子代理或后台任务。")
           return lines.join("\n")
@@ -677,7 +756,7 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
       const prompt = pasted.length ? promptText + "\n" + pasted.map(image => "[Image #" + image.n + "]").join(" ") : promptText
       const result = await (id ? api.send(id, prompt, pasted, delivery)
         : creatingProject ? api.startOrchestrator(prompt, model, pasted, effort, name.trim() || undefined)
-        : api.start(prompt, model, toolMode, pasted, effort, worktree))
+        : api.start(prompt, model, pasted, effort, worktree))
       write(draft, "")
       clearImages(draft)
       clearFiles(draft)
@@ -705,7 +784,6 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
   const contextPercent = contextUsage && contextUsage.context_window_size > 0
     ? Math.max(0, Math.min(100, Math.round(contextUsage.used_percentage)))
     : 0
-  const mode = task?.tool_mode || toolMode
   const cannotSend = (!text.trim() && !images[draft]?.length && !draftFiles[draft]?.length) || !model || sending || uploading
   const composer = <div className="composer">
     {!creatingProject && !project && <ProjectContext cwd={cwd} projects={projects} onProject={onProject} worktree={worktree} onWorktree={setWorktree} creating={!id} running={running}/>}
@@ -732,6 +810,22 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
         <button type="button" aria-label={`移除图片 ${image.n}`} title="移除图片" disabled={sending || uploading} onClick={() => removeImage(draft, image.n)}><X size={12}/></button>
       </div>)}
     </div>}
+    {selectionTag && <div className="composer-selection-tag" aria-label="Excel 选区">
+      <span title="单元格选区（引用到消息，不会自动发送）">选区 {selectionTag.path} › {selectionTag.sheet}!{selectionTag.range} · {selectionTag.preview}</span>
+      <button type="button" aria-label="移除选区" title="移除选区" onClick={() => useXlsxSelection.getState().set(undefined)}><X size={12}/></button>
+    </div>}
+    {docxTag && <div className="composer-selection-tag" aria-label="Word 选区">
+      <span title="Word 选文（引用到消息，不会自动发送）">Word 选区 {docxTag.path} › {docxTag.blockId} [{docxTag.start}..{docxTag.end}]「{docxTag.preview}」</span>
+      <button type="button" aria-label="移除 Word 选区" title="移除 Word 选区" onClick={() => useDocxSelection.getState().set(undefined)}><X size={12}/></button>
+    </div>}
+    {!!selectionTag && (text || "").includes("[[选区 ") && <button type="button" className="composer-selection-clear" onClick={() => {
+      const current = useDraft.getState().drafts[draft] || ""
+      write(draft, current.replace(/\[\[选区 [^\]]*\]\]\s*/g, "").trim())
+    }}>从消息中移除选区引用</button>}
+    {!!docxTag && (text || "").includes("[[Word选区 ") && <button type="button" className="composer-selection-clear" onClick={() => {
+      const current = useDraft.getState().drafts[draft] || ""
+      write(draft, current.replace(/\[\[Word选区 [^\]]*\]\]\s*/g, "").trim())
+    }}>从消息中移除 Word 选区引用</button>}
     <div className="composer-entry">
       {!!suggestions.length && <div ref={suggestionList} className="composer-suggestions popover" role="listbox" aria-label="输入建议">
         {suggestions.map((item, index) => <button type="button" role="option" aria-selected={index === suggestionIndex} className={index === suggestionIndex ? "selected" : ""} key={item.value} onMouseDown={event => { event.preventDefault(); chooseSuggestion(item) }}>
@@ -775,13 +869,7 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
         }}><AtSign size={15}/>引用项目文件</button>
         <button onClick={() => openSettings("skills")}><Blocks size={15}/>使用技能</button>
       </Menu>
-      {project || creatingProject ? <span className="project-role">{mainProject || creatingProject ? <><Layers size={14}/>项目对话</> : <><GitBranch size={14}/>任务对话</>}</span> :
-      <label className="tool-mode" title={id ? "工具模式在会话创建后固定" : "选择工具范围" + (fullAccess ? "" : "，权限审批仍然生效")}>
-        <span>{{ minimal: "精简模式", standard: "标准模式", full: "完整模式" }[mode]}</span>
-        <select aria-label="工具模式" value={mode} disabled={!!id || sending} onChange={event => setToolMode(event.target.value as ToolMode)}>
-          <option value="minimal">精简模式 · Bash</option><option value="standard">标准模式 · 工作区与浏览器</option><option value="full">完整模式 · 全部已启用工具</option>
-        </select>
-      </label>}
+      {(project || creatingProject) && <span className="project-role">{mainProject || creatingProject ? <><Layers size={14}/>项目对话</> : <><GitBranch size={14}/>任务对话</>}</span>}
       {(worktree || task?.worktree?.exists !== false && task?.worktree) && <span className="worktree-info" title={worktreeTitle}><GitBranch size={14}/><span className="truncate">{task?.worktree?.branch || "独立工作树"}{task?.worktree?.automatic ? " · 自动" : ""}</span>{worktreeConflicts.length > 0 && <span className="worktree-conflict">冲突 {worktreeConflicts.length}</span>}</span>}
       {uploading && !sending && <span className="note">正在上传…</span>}
       {!!id && !trajectory && <button type="button" className="icon-button traj-entry" title="查看轨迹" aria-label="查看轨迹" onClick={() => showTrajectory(true)}><ListTree size={16} strokeWidth={1.9}/></button>}
@@ -855,20 +943,50 @@ function Chat({ ws, cwd, projects, onProject, task, model, models, providers, co
   </section>
 }
 
+type AppHandlers = {
+  changeSession: (entry: Entry, action: SessionAction) => Promise<void>
+  batchSessions: (entries: Entry[], action: "archive" | "delete") => Promise<BatchResult>
+  moveSession: (entry: Entry, project_id: string | null) => Promise<void>
+  forkCurrent: () => void
+  forkEntry: (entry: Entry) => void
+  newTask: () => void
+  newProject: () => void
+  settings: (section?: SettingsSection) => void
+  switchProject: (path?: string | null, newWindow?: boolean, session?: string, newChat?: boolean) => Promise<"here" | "elsewhere" | undefined>
+  resume: (entry: Entry) => Promise<void>
+  navigate: (delta: number) => void
+  onSessionRenamed: (id: string, title: string) => void
+}
+
 function App() {
   const { data: info, error } = useQuery({ queryKey: ["info"], queryFn: api.info })
   const tasks = useQuery({
-    queryKey: ["tasks"], queryFn: api.tasks, refetchIntervalInBackground: false,
-    // Poll faster while a turn or background process is live so wait reasons
-    // and the runtime menu follow the scheduler without a long delay.
+    queryKey: ["tasks"], queryFn: fetchTasks, refetchIntervalInBackground: false,
+    // Poll faster while a turn or background process is live. Runtime progress
+    // itself is published through SSE into its own store, so this stays a
+    // safety net; unchanged snapshots keep their reference and render nothing.
     refetchInterval: query => query.state.data?.some(task =>
-      task.status === "running" || task.status === "waiting" || task.runtime?.calls?.length || task.runtime?.processes?.length || task.runtime?.tasks?.length) ? 1000 : 3000,
+      task.status === "running" || task.status === "waiting") || anyRuntimeWork() ? 1000 : 3000,
   })
   const history = useQuery({ queryKey: ["sessions"], queryFn: api.sessions })
   // Polled like the tasks: another window saves conversations this one is not told of.
   const saved = useQuery({ queryKey: ["sessions", "all"], queryFn: api.allSessions, refetchInterval: 3000, refetchIntervalInBackground: false })
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.recentProjects })
-  const [selection, select] = useState<Task>()
+  const [selection, setSelection] = useState<Task>()
+  // Every selected task seeds the small runtime store; components that show
+  // runtime state subscribe there instead of from the shared task list.
+  const select = useCallback((next?: Task | ((prev: Task | undefined) => Task | undefined)) => {
+    if (typeof next === "function") {
+      setSelection(prev => {
+        const value = next(prev)
+        if (value) rememberTask(value)
+        return value
+      })
+      return
+    }
+    if (next) rememberTask(next)
+    setSelection(next)
+  }, [])
   const [changing, setChanging] = useState<string>()
   const [forking, setForking] = useState<string>()
   const selectionVersion = useRef(0)
@@ -877,20 +995,37 @@ function App() {
   const [settings, show] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("models")
   const extensions = useQuery({ queryKey: ["extensions"], queryFn: api.extensions })
-  const [toolMode, setToolMode] = useState<ToolMode>()
   const [problem, report] = useState("")
   const [worktreeNotice, setWorktreeNotice] = useState("")
   const [creatingProject, setCreatingProject] = useState(false)
   const [pending, expect] = useState<string>()
   const [opening, expectOpening] = useState(false)
+  // The sidebar receives handlers that stay identical across polls; the
+  // implementation behind them always reads this render's state.
+  const latest = useRef<AppHandlers | null>(null)
+  const actions = useMemo<AppHandlers>(() => ({
+    changeSession: (entry, action) => latest.current!.changeSession(entry, action),
+    batchSessions: (items, action) => latest.current!.batchSessions(items, action),
+    moveSession: (entry, project_id) => latest.current!.moveSession(entry, project_id),
+    forkCurrent: () => latest.current!.forkCurrent(),
+    forkEntry: entry => latest.current!.forkEntry(entry),
+    newTask: () => latest.current!.newTask(),
+    newProject: () => latest.current!.newProject(),
+    settings: section => latest.current!.settings(section),
+    switchProject: (path, newWindow, session, newChat) => latest.current!.switchProject(path, newWindow, session, newChat),
+    resume: entry => latest.current!.resume(entry),
+    navigate: delta => latest.current!.navigate(delta),
+    onSessionRenamed: (id, title) => latest.current!.onSessionRenamed(id, title),
+  }), [])
   const current = creatingProject ? undefined : tasks.data?.find(t => t.id === selection?.id) ?? selection
   const viewedSession = current?.session_id ?? null
   const hasDraft = useDraft(s => Object.values(s.drafts).some(Boolean)
     || Object.values(s.files).some(files => files.length > 0)
     || Object.values(s.images).some(images => images.length > 0))
   const dirty = usePanel(s => s.dirty)
-  const retain = Boolean(hasDraft || dirty || current?.runtime?.processes?.length || current?.runtime?.tasks?.length
-    || tasks.data?.some(task => task.runtime?.processes?.length || task.runtime?.tasks?.length))
+  // A boolean selector keeps the window from re-rendering as runtimes tick.
+  const backgroundRuntime = useTaskRuntimeStore(hasBackgroundRuntime)
+  const retain = Boolean(hasDraft || dirty || backgroundRuntime)
   useEffect(() => {
     void fetch("/desktop/active-session", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -908,6 +1043,33 @@ function App() {
   const availableTaskModel = taskModel && active?.providers?.some(p => p.enabled && taskModel.startsWith(p.name + "/"))
     ? taskModel : undefined
   const ws = useMemo(() => info?.workspace_id ? new Workspace(info.workspace_id) : undefined, [info?.workspace_id])
+  // One-click delivery of Office annotations to the Agent (Codex flow).
+  useEffect(() => {
+    registerOfficePromptSender(async prompt => {
+      try {
+        const activeTask = current && !creatingProject ? current : undefined
+        if (activeTask) {
+          const next = await api.send(activeTask.id, prompt, [], "steer")
+          select(next)
+          client.invalidateQueries({ queryKey: ["tasks"] })
+          return true
+        }
+        const chosenModel = current ? (availableTaskModel || active?.default_model) : (draftModel || active?.default_model)
+        if (!chosenModel || !ws) return false
+        const next = await api.start(prompt, chosenModel, [], active?.effort)
+        select(next)
+        client.invalidateQueries({ queryKey: ["tasks"] })
+        return true
+      } catch {
+        return false
+      }
+    })
+    return () => registerOfficePromptSender(undefined)
+  })
+  // P5: publish the workspace handle so artifact cards can verify/save snapshots.
+  useEffect(() => {
+    if (ws && usePanel.getState().ws?.id !== ws.id) usePanel.setState({ ws })
+  }, [ws])
   const tab = usePanel(s => s.tab)
   const [opened, setOpened] = useState(false)
   useEffect(() => {
@@ -942,6 +1104,28 @@ function App() {
       window.removeEventListener("harness:new-chat", openNewChat)
       window.removeEventListener("harness:projects-changed", projectsChanged)
       window.removeEventListener("harness:config-changed", configChanged)
+    }
+  }, [])
+  useEffect(() => {
+    // Background intervals pause while the window is hidden. Coming back to
+    // the foreground catches up on the shared lists at once instead of waiting
+    // for the next interval, while polling stays the fallback.
+    let last = 0
+    const sync = () => {
+      if (document.visibilityState !== "visible") return
+      const now = Date.now()
+      if (now - last < 500) return
+      last = now
+      void client.invalidateQueries({ queryKey: ["tasks"] })
+      void client.invalidateQueries({ queryKey: ["sessions", "all"] })
+      void client.invalidateQueries({ queryKey: ["projects"] })
+      void client.invalidateQueries({ queryKey: ["project-overview"] })
+    }
+    document.addEventListener("visibilitychange", sync)
+    window.addEventListener("focus", sync)
+    return () => {
+      document.removeEventListener("visibilitychange", sync)
+      window.removeEventListener("focus", sync)
     }
   }, [])
   useEffect(() => {
@@ -1012,6 +1196,11 @@ function App() {
               return true
             } })
         }
+        for (const changedPath of paths) {
+          if (!changedPath) continue
+          void client.invalidateQueries({ queryKey: ["sheet-preview", active.id, changedPath] })
+          window.dispatchEvent(new CustomEvent("harness:file-written", { detail: { workspaceId: active.id, path: changedPath } }))
+        }
         paths.clear()
       }
     })
@@ -1033,37 +1222,39 @@ function App() {
     return { conversations: groups, outsideChats: byCreation(outside) }
   }, [saved.data, projects.data, cwd])
   // Newest created first, so a running task's saves never reorder the list.
-  const savedHere = saved.data && saved.dataUpdatedAt > history.dataUpdatedAt && info?.cwd
+  const savedHere = useMemo(() => saved.data && saved.dataUpdatedAt > history.dataUpdatedAt && info?.cwd
     ? (saved.data as ProjectSession[]).filter(session => session.cwd === info.cwd)
-    : history.data as ProjectSession[] | undefined
-  const liveTasks = tasks.data ?? []
-  const localTasks = current && !liveTasks.some(t => t.id === current.id) ? [...liveTasks, current] : liveTasks
-  const bySession = new Map(localTasks.map(t => [t.session_id, t]))
-  const savedIds = new Set(savedHere?.map(s => s.id))
-  const entries: Entry[] = byCreation([
-    ...localTasks.filter(t => !savedIds.has(t.session_id)).map(task => ({
-      key: task.session_id, title: task.title, created: task.created, task, project_id: task.project_id, orchestrator: task.orchestrator,
-    })),
-    ...(savedHere ?? []).map(s => {
-      const task = bySession.get(s.id)
-      return { key: s.id, interrupted: s.interrupted, title: task?.title || s.title, created: s.created, archived: s.archived, task,
-        project_id: task ? task.project_id : s.project_id, orchestrator: task?.orchestrator ?? s.orchestrator }
-    }),
-  ])
-  const groups = groupProjects(entries)
+    : history.data as ProjectSession[] | undefined, [saved.data, saved.dataUpdatedAt, history.data, history.dataUpdatedAt, info?.cwd])
+  const liveTasks = useMemo(() => tasks.data ?? [], [tasks.data])
+  const localTasks = useMemo(() => current && !liveTasks.some(t => t.id === current.id) ? [...liveTasks, current] : liveTasks, [liveTasks, current])
+  const entries: Entry[] = useMemo(() => {
+    const bySession = new Map(localTasks.map(t => [t.session_id, t]))
+    const savedIds = new Set(savedHere?.map(s => s.id))
+    return byCreation([
+      ...localTasks.filter(t => !savedIds.has(t.session_id)).map(task => ({
+        key: task.session_id, title: task.title, created: task.created, task, project_id: task.project_id, orchestrator: task.orchestrator,
+      })),
+      ...(savedHere ?? []).map(s => {
+        const task = bySession.get(s.id)
+        return { key: s.id, interrupted: s.interrupted, title: task?.title || s.title, created: s.created, archived: s.archived, task,
+          project_id: task ? task.project_id : s.project_id, orchestrator: task?.orchestrator ?? s.orchestrator }
+      }),
+    ])
+  }, [localTasks, savedHere])
+  const groups = useMemo(() => groupProjects(entries), [entries])
   const group = current && groups.find(g => g.id === current.project_id && g.entries.some(item => item.key === current.session_id))
   const overview = useQuery({
-    queryKey: ["project-overview", cwd, group?.id], enabled: !!group,
+    queryKey: ["project-overview", cwd, group?.id], enabled: !!group, refetchIntervalInBackground: false,
     queryFn: () => api.liveProject(group!.id), refetchInterval: 2500,
   })
-  const project: ProjectView | undefined = group && current ? {
+  const project: ProjectView | undefined = useMemo(() => group && current ? {
     ...group, selected: current.session_id, threads: group.entries.filter(e => e !== group.main),
     live: new Map(overview.data?.map(t => [t.id, t])), error: overview.error?.message,
     open: entry => {
       if (innerWidth < 740 && usePanel.getState().tab === "summary") usePanel.setState({ tab: null })
-      void resume(entry)
+      void actions.resume(entry)
     },
-  } : undefined
+  } : undefined, [group, current, overview.data, overview.error, actions])
 
   async function forkSession({ key, task }: Entry, turn?: number) {
     if (forking || busy(task)) return
@@ -1139,7 +1330,7 @@ function App() {
     }
   }
 
-  async function batchSessions(projectId: string, items: Entry[], action: "archive" | "delete"): Promise<BatchResult> {
+  async function batchSessions(items: Entry[], action: "archive" | "delete"): Promise<BatchResult> {
     const result: BatchResult = { done: 0, skipped: 0, failed: [] }
     if (changing) return { ...result, failed: ["正在处理其他会话，请稍后重试"] }
     const version = selectionVersion.current
@@ -1261,35 +1452,50 @@ function App() {
   }
   function showSettings(section: SettingsSection = "models") { setSettingsSection(section); show(true) }
 
+  // Stable props let the sidebar skip commits when only transcript or run
+  // state changes elsewhere in the window.
+  latest.current = {
+    changeSession, batchSessions, moveSession, resume, navigate, switchProject,
+    settings: showSettings,
+    forkCurrent: () => { if (current) void forkSession({ key: current.session_id, title: current.title, task: current }) },
+    forkEntry: entry => { void forkSession(entry) },
+    newTask: () => { outsideProject ? void switchProject(null) : choose() },
+    newProject: () => {
+      selectionVersion.current++
+      expectOpening(false)
+      report("")
+      if (tab === "summary" || tab === "changes") usePanel.setState({ tab: null })
+      setCreatingProject(true)
+    },
+    onSessionRenamed: (id, title) => {
+      select(prev => prev?.session_id === id ? { ...prev, title } : prev)
+      setTrail(({ items, index }) => ({ items: items.map(item => item?.session_id === id ? { ...item, title } : item), index }))
+    },
+  }
+  const projectRows = useMemo(() => projects.isError ? [] : projects.data, [projects.isError, projects.data])
+  const projectPicker = useMemo(() => projects.isError ? undefined : projects.data, [projects.isError, projects.data])
+  const commands = useMemo(() => (info?.skills || []).map(skill => ({ value: "/" + skill.name, detail: skill.description, unavailable: skill.unavailable })), [info?.skills])
+
   return <main>
-    <Navigation cwd={cwd} projects={projects.isError ? [] : projects.data} entries={entries} outsideChats={outsideChats} conversations={conversations} current={current}
-      changeSession={changeSession} changing={changing} batchSessions={batchSessions} moveSession={moveSession} forkCurrent={() => { if (current) void forkSession({ key: current.session_id, title: current.title, task: current }) }} forkEntry={entry => { void forkSession(entry) }} forking={!!forking}
-      newTask={() => outsideProject ? void switchProject(null) : choose()} newProject={() => {
-        selectionVersion.current++
-        expectOpening(false)
-        report("")
-        if (tab === "summary" || tab === "changes") usePanel.setState({ tab: null })
-        setCreatingProject(true)
-      }} settings={showSettings}
-      hasWorkspace={!!ws} unavailable={projects.isError} switchProject={switchProject}
-      info={info} onSessionRenamed={(id, title) => {
-        select(prev => prev?.session_id === id ? { ...prev, title } : prev)
-        setTrail(({ items, index }) => ({ items: items.map(item => item?.session_id === id ? { ...item, title } : item), index }))
-      }}
-      navigate={navigate} back={trail.index > 0} forward={trail.index < trail.items.length - 1}
-      resume={resume} groups={groups} project={project} creatingProject={creatingProject}/>
+    <Navigation cwd={cwd} projects={projectRows} entries={entries} outsideChats={outsideChats} conversations={conversations} current={current}
+      changeSession={actions.changeSession} changing={changing} batchSessions={actions.batchSessions} moveSession={actions.moveSession} forkCurrent={actions.forkCurrent} forkEntry={actions.forkEntry} forking={!!forking}
+      newTask={actions.newTask} newProject={actions.newProject} settings={actions.settings}
+      hasWorkspace={!!ws} unavailable={projects.isError} switchProject={actions.switchProject}
+      info={info} onSessionRenamed={actions.onSessionRenamed}
+      navigate={actions.navigate} back={trail.index > 0} forward={trail.index < trail.items.length - 1}
+      resume={actions.resume} groups={groups} project={project} creatingProject={creatingProject}/>
     <article className="main-body">
       {(problem || fault) && <p className="error">{problem || String(fault)}</p>}
       {worktreeNotice && <p className="note worktree-report" role="status">{worktreeNotice}<button className="icon-button" aria-label="关闭工作树报告" title="关闭" onClick={() => setWorktreeNotice("")}><X size={14}/></button></p>}
       <Chat ws={ws} cwd={info?.cwd || ""} key={creatingProject ? "create-project" : current?.session_id ?? "new"} task={current} select={choose} model={current ? availableTaskModel || active?.default_model || "" : draftModel || ""}
-        models={active?.models || []} providers={active?.providers || []} modelDetails={active?.model_details || {}} commands={(info?.skills || []).map(skill => ({ value: "/" + skill.name, detail: skill.description, unavailable: skill.unavailable }))} defaultEffort={active?.effort || "high"} setModel={setModel}
-        toolMode={toolMode || extensions.data?.active.tool_mode || "standard"} setToolMode={setToolMode} fullAccess={!!extensions.data?.active.full_access} opening={opening} info={info} openSettings={showSettings} project={project}
+        models={active?.models || []} providers={active?.providers || []} modelDetails={active?.model_details || {}} commands={commands} defaultEffort={active?.effort || "high"} setModel={setModel}
+        opening={opening} info={info} openSettings={showSettings} project={project}
         forkAt={turn => { if (current) void forkSession({ key: current.session_id, title: current.title, task: current }, turn) }}
         creatingProject={creatingProject} subagents={extensions.data?.active.subagents} cancelProject={() => {
           setCreatingProject(false)
           if (selection && !tab && innerWidth >= (selection.project_id ? 740 : 1180)) usePanel.setState({ tab: "summary" })
         }}
-        projects={projects.isError ? undefined : projects.data} onProject={(path, newChat) => path === cwd && !newChat ? undefined : switchProject(path, false, undefined, !!newChat)}/>
+        projects={projectPicker} onProject={(path, newChat) => path === cwd && !newChat ? undefined : switchProject(path, false, undefined, !!newChat)}/>
       {settings && <SettingsDialog section={settingsSection} onSectionChange={setSettingsSection} info={info} onClose={() => show(false)} onModelSaved={(name, nextInfo) => {
         setModel(name)
         client.setQueryData(["info"], nextInfo)
@@ -1317,7 +1523,7 @@ function App() {
         refresh()
       }}/>}
     </article>
-    {ws && (opened || tab) && <Panel key={ws.id} ws={ws} project={project} task={current?.id} runtime={current?.runtime} selectTask={choose} draft={creatingProject ? PROJECT_DRAFT : current?.id} cwd={info?.cwd || ""} branch={current?.worktree?.branch}/>}
+    {ws && (opened || tab) && <Panel key={ws.id} ws={ws} project={project} task={current?.id} selectTask={choose} draft={creatingProject ? PROJECT_DRAFT : current?.id} cwd={info?.cwd || ""} branch={current?.worktree?.branch}/>}
   </main>
 }
 

@@ -1,15 +1,16 @@
 import { ProjectDecisions, ThreadLinks, type ProjectView } from "./Projects"
-import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowDown, Brain, ChevronDown, Infinity as Ongoing, ListTree, ShieldQuestion } from "lucide-react"
 import { api, type Task, type Workspace } from "@harness/sdk"
-import { conversationRows, toolTree, traceCounts, type Row, type Transcript } from "./transcript"
+import { toolTree, traceCounts, type Row, type Transcript } from "./transcript"
 import TurnChanges from "./TurnChanges"
 import { ArtifactCard } from "./workspace/Panel"
 import { usePanel } from "./workspace/state"
 import { browserLabel, Media, ToolActivity } from "./ToolActivity"
 import { waitReason } from "./runtime"
+import { useTaskRuntime } from "./taskRuntime"
 import { progressLabel } from "./capabilities/TaskActivity"
-import { deliveries } from "./deliveries"
+import { emptyTurnCache, groupTurns, type TurnView } from "./turns"
 import { useQuery } from "@tanstack/react-query"
 import Answer from "./Answer"
 import { CopyButton, MessageTime } from "./MessageActions"
@@ -81,10 +82,15 @@ const Thinking = memo(function Thinking({ text, streaming, elapsed }: { text: st
 
 type RenderRow = (row: Row, failuresOnly?: boolean, thought?: React.ReactNode) => React.ReactNode
 
-function Trace({ rows, live, render }: { rows: Row[]; live: boolean; render: RenderRow }) {
+// A finished turn keeps its rows and its render function, so a streaming reply
+// elsewhere never re-renders it. `running` and `waitingFor` are compared only:
+// the open body renders through `render`, which reads their current values.
+const Trace = memo(function Trace({ rows, live, render }: {
+  rows: Row[]; live: boolean; render: RenderRow; running: boolean; waitingFor?: string
+}) {
   const [open, setOpen] = useState(false)
   const [failuresOnly, filter] = useState(false)
-  const { calls, failures, pending, interrupted } = traceCounts(rows)
+  const { calls, failures, pending, interrupted } = useMemo(() => traceCounts(rows), [rows])
   // Without a turn running, a call that never got its result was cut off.
   const unfinished = live ? interrupted : interrupted + pending
   const last = rows.at(-1)
@@ -121,7 +127,9 @@ function Trace({ rows, live, render }: { rows: Row[]; live: boolean; render: Ren
     </div>
     {open && <div className="trace-body">{body}</div>}
   </div>
-}
+})
+
+const ThreadLinksCard = memo(ThreadLinks)
 
 function duration(seconds: number) {
   const minutes = Math.floor(seconds / 60)
@@ -131,11 +139,15 @@ function duration(seconds: number) {
 export function RunStatus({ task, phase, compacting }: { task: Task; phase: string; compacting: boolean }) {
   const [now, tick] = useState(() => Date.now())
   useEffect(() => {
-    const timer = setInterval(() => tick(Date.now()), 1000)
-    return () => clearInterval(timer)
+    // A hidden window has nothing to show; catch up when it becomes visible.
+    const update = () => { if (document.visibilityState === "visible") tick(Date.now()) }
+    const timer = setInterval(update, 1000)
+    document.addEventListener("visibilitychange", update)
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", update) }
   }, [])
+  const runtime = useTaskRuntime(task.id, task.runtime)
   const waiting = task.pending_questions || task.pending_permissions
-  const reason = waitReason(task.runtime)
+  const reason = waitReason(runtime)
   const label = waiting ? "等待确认" : compacting ? "正在压缩上下文" : reason || (task.status === "waiting" ? "等待中" : "处理中")
   const Tag = waiting ? "button" : "div"
   return <Tag className="run-status" title={waiting ? "定位待确认的操作" : reason || progressLabel(phase)}
@@ -153,12 +165,45 @@ type Props = {
   onFork?: (turn?: number) => void
 }
 
+type TurnProps = {
+  turn: TurnView
+  /** Key of the following turn, where this turn's last delivery cards belong. */
+  next?: string
+  ws?: Workspace
+  cwd: string
+  running: boolean
+  waitingFor?: string
+  project?: ProjectView
+  render: RenderRow
+}
+
+const Turn = memo(function Turn({ turn, next, ws, running, waitingFor, project, render }: TurnProps) {
+  return <>
+    {turn.items.map((item, index) => {
+      const following = turn.items[index + 1]
+      const boundary = !following || following.type === "user"
+      return <Fragment key={item.key}>
+        {item.type === "trace"
+          // Reset only this turn's disclosure when it finishes, even if it was opened while streaming.
+          ? <Fragment key={`trace-${item.key}-${item.live}`}>
+            <Trace rows={item.rows} live={item.live} render={render} running={running} waitingFor={waitingFor}/>
+            {project && <ThreadLinksCard rows={item.rows} project={project}/>}
+          </Fragment>
+          : render(item)}
+        {ws && boundary && turn.cards.get(following ? following.key : next ?? "end")
+          ?.map(path => <OriginalCard key={path} path={path} ws={ws}/>)}
+      </Fragment>
+    })}
+  </>
+})
+
 export default function Conversation({ log, id, running, cwd, ws, act, project, onFork }: Props) {
   const area = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const frame = useRef<number | null>(null)
   const written = useRef<number | null>(null)
+  const height = useRef(0)
   const [away, showAway] = useState(false)
   const [unread, showUnread] = useState(false)
   const awayRef = useRef(false)
@@ -184,7 +229,7 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
       const el = area.current
       if (!el || !el.isConnected || !follow.current) return
       const target = el.scrollHeight - el.clientHeight
-      if (target - el.scrollTop <= 0.5) return
+      if (Math.abs(target - el.scrollTop) <= 0.5) return
       el.scrollTop = target
       written.current = el.scrollTop
     })
@@ -223,7 +268,17 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
       return
     }
     written.current = null
-    follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28
+    const distance = el.scrollHeight - el.clientHeight - el.scrollTop
+    // Content that shrank under the reader (an answered decision, a block
+    // settling into plain text) can lift the scroll position away from the edge
+    // without the reader moving. That is not leaving: re-align on the next pass.
+    const shrank = height.current - el.scrollHeight
+    height.current = el.scrollHeight
+    if (follow.current && distance >= 28 && shrank > 0 && distance <= shrank + 28) {
+      requestScroll()
+      return
+    }
+    follow.current = distance < 28
     setAway(!follow.current)
     if (follow.current) setUnread(false)
   }
@@ -253,15 +308,23 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
     return () => document.removeEventListener("visibilitychange", visible)
   }, [])
 
-  function renderRow(row: Row, failuresOnly = false, thought?: React.ReactNode) {
+  // Rows are rendered from the newest props and state, so the render callback
+  // keeps one identity and memoized turns stay settled.
+  const waiting = last?.type === "permission" ? last.tool : undefined
+  const streamingRow = log.streaming ? last : undefined
+  const latest = useRef({ ws, id, running, cwd, project, act, waiting, streamingRow, onFork })
+  latest.current = { ws, id, running, cwd, project, act, waiting, streamingRow, onFork }
+  const fork = useCallback((turn?: number) => { latest.current.onFork?.(turn) }, [])
+  const renderRow = useCallback<RenderRow>((row, failuresOnly = false, thought) => {
+    const now = latest.current
     const key = row.key
     switch (row.type) {
-      case "turn_changes": return <TurnChanges key={key} ws={ws} task={id} turn={row.turn} files={row.files}/>
+      case "turn_changes": return <TurnChanges key={key} ws={now.ws} task={now.id} turn={row.turn} files={row.files}/>
       case "artifact.published": return <ArtifactCard key={key} item={row.artifact}/>
-      case "text": return <Answer key={key} text={row.text} streaming={log.streaming && row === last} at={row.at}
-        onFork={onFork && !running && row.forkTurn !== undefined ? () => onFork(row.forkTurn ?? undefined) : undefined}/>
+      case "text": return <Answer key={key} text={row.text} streaming={now.streamingRow === row} at={row.at}
+        forkAt={row.forkTurn} onFork={now.running || !now.onFork ? undefined : fork}/>
       case "thinking": return <Thinking key={key} text={row.text} streaming={row.streaming} elapsed={row.elapsed}/>
-      case "tools": return <ToolActivity key={key} steps={row.steps} running={running} cwd={cwd} failuresOnly={failuresOnly} thought={thought} waitingFor={last?.type === "permission" ? last.tool : undefined}/>
+      case "tools": return <ToolActivity key={key} steps={row.steps} running={now.running} cwd={now.cwd} failuresOnly={failuresOnly} thought={thought} waitingFor={now.waiting}/>
       case "user": return <div className="user" key={key}>
         <Media items={row.images}/><p>{row.text}</p>
         <div className="message-actions user-actions">
@@ -274,29 +337,32 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
         <ApprovalInput tool={row.tool} input={row.input}/>
         <div className="decision-actions">
           {row.tool === "browser" && <button onClick={() => usePanel.setState({ tab: "browser" })}>查看浏览器</button>}
-          <button className="primary" onClick={() => act(() => api.approve(id, row.id, "allow"))}>允许一次</button>
+          <button className="primary" onClick={() => now.act(() => api.approve(now.id, row.id, "allow"))}>允许一次</button>
           {row.suggestion && typeof row.tool === "string" && ["write", "edit"].includes(row.tool.toLowerCase()) &&
-            <button title={row.suggestion} onClick={() => act(() => api.approve(id, row.id, "always"))}>
+            <button title={row.suggestion} onClick={() => now.act(() => api.approve(now.id, row.id, "always"))}>
               {row.suggestion === "Write" ? "本次会话始终允许写入文件" : row.suggestion === "Edit" ? "本次会话始终允许编辑文件" : "本次会话允许 " + row.suggestion}
             </button>}
-          <button onClick={() => act(() => api.approve(id, row.id, "deny"))}>拒绝</button>
+          <button onClick={() => now.act(() => api.approve(now.id, row.id, "deny"))}>拒绝</button>
         </div>
       </div>
       case "user_question": return <form key={key} className="decision" onSubmit={e => {
         e.preventDefault()
         const answer = String(new FormData(e.currentTarget).get("reply"))
-        void act(() => api.answer(id, row.id, answer))
+        void now.act(() => api.answer(now.id, row.id, answer))
       }}><strong>{row.request.question}</strong>
-        <div className="decision-actions">{(row.request.options ?? []).map((o, index) => <button key={o.label} type="button" title={o.description} onClick={() => act(() => api.answer(id, row.id, index))}>{o.label}</button>)}</div>
+        <div className="decision-actions">{(row.request.options ?? []).map((o, index) => <button key={o.label} type="button" title={o.description} onClick={() => now.act(() => api.answer(now.id, row.id, index))}>{o.label}</button>)}</div>
         <div className="decision-actions"><input name="reply" placeholder="输入回答" required/><button className="primary">提交</button>
-          <button type="button" onClick={() => act(() => api.answer(id, row.id, ""))}>跳过</button></div>
+          <button type="button" onClick={() => now.act(() => api.answer(now.id, row.id, ""))}>跳过</button></div>
       </form>
       default: return <p key={key} className={row.type}>{row.text}</p>
     }
-  }
+  }, [fork])
 
-  const originals = deliveries(log.rows, running, cwd)
-  const items = conversationRows(log.rows, running)
+  // Only the turn whose rows changed is grouped again; every finished turn is
+  // reused as-is, so streaming history is never re-scanned or re-rendered.
+  const cache = useRef(emptyTurnCache())
+  const turns = useMemo(() => groupTurns(log.rows, running, log.streaming, cwd, cache.current),
+    [log.rows, running, log.streaming, cwd])
   // Scroll anchoring would shift the live edge between frame passes; follow
   // state decides the position instead.
   return <>
@@ -313,18 +379,8 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
         }
       }}>
       <div className="column" ref={content}>
-        {items.map((item, index) => <Fragment key={item.key}>
-          {item.type === "trace"
-          // Reset only this turn's disclosure when it finishes, even if it was opened while streaming.
-          ? <Fragment key={`trace-${item.key}-${item.live}`}>
-            <Trace rows={item.rows} live={item.live} render={renderRow}/>
-            {project && <ThreadLinks rows={item.rows} project={project}/>}
-          </Fragment>
-          : renderRow(item)}
-          {ws && (!items[index + 1] || items[index + 1].type === "user") &&
-            originals.get(items[index + 1]?.key ?? "end")
-              ?.map(path => <OriginalCard key={path} path={path} ws={ws}/>)}
-        </Fragment>)}
+        {turns.map((turn, index) => <Turn key={turn.key} turn={turn} next={turns[index + 1]?.key}
+          ws={ws} cwd={cwd} running={running} waitingFor={waiting} project={project} render={renderRow}/>)}
         {project && <ProjectDecisions project={project} act={act}/>}
       </div>
     </div>

@@ -70,51 +70,79 @@ export function rowKey(generation: number, index: number) { return `${generation
 export type Transcript = { rows: Row[]; streaming: boolean; next: number; generation: number }
 export const empty: Transcript = { rows: [], streaming: false, next: 0, generation: 0 }
 
-type Trace = { type: "trace"; key: string; rows: Row[]; live: boolean }
+export type Trace = { type: "trace"; key: string; rows: Row[]; live: boolean }
+export type Item = Row | Trace
 
-// Group only for display. A saved session has user boundaries but no "done"
-// events, and the last reply can span several consecutive text blocks.
-export function conversationRows(rows: Row[], running: boolean) {
-  const items: (Row | Trace)[] = []
-  let start = 0
-  // Only the server's numbers say where a conversation can be cut. A message
-  // sent mid-turn has none and may belong to the running prompt, so a reply
-  // gets its turn from the next numbered prompt rather than by counting.
-  let turn = -1
-  let reply = -1
-  const forkable = (forkTurn: number | null) => {
-    if (reply >= 0) items[reply] = { ...items[reply] as Row, forkTurn }
-    reply = -1
+export type TurnRange = {
+  /** First row of the turn, always a user row except before the first prompt. */
+  start: number
+  /** One past the turn's last row. */
+  end: number
+  /** Fork position offered by the turn's final reply; undefined when it cannot be forked. */
+  fork?: number | null
+  /** The last turn of a running transcript owns the live activity group. */
+  live: boolean
+}
+
+// Only the server's numbers say where a conversation can be cut. A message
+// sent mid-turn has none and may belong to the running prompt, so a reply
+// gets its turn from the next numbered prompt rather than by counting.
+export function turns(rows: Row[], running: boolean): TurnRange[] {
+  const starts = [0]
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index]
+    if (row.type === "user" && row.turn != null && index > starts[starts.length - 1]) starts.push(index)
   }
-  while (start < rows.length) {
+  const turns: TurnRange[] = []
+  let turn = -1
+  for (let index = 0; index < starts.length; index++) {
+    const start = starts[index]
+    if (start >= rows.length) break
+    const end = index + 1 < starts.length ? starts[index + 1] : rows.length
+    const first = rows[start]
+    const numbered = first.type === "user" && first.turn != null ? first.turn : null
+    // A failed prompt's retry reuses its number; nothing was completed.
+    if (numbered != null) turn = numbered
+    let fork: number | null | undefined
+    if (index + 1 === starts.length) fork = running ? undefined : null
+    else {
+      const next = rows[starts[index + 1]]
+      const nextTurn = next.type === "user" && next.turn != null ? next.turn : null
+      if (nextTurn != null && nextTurn > Math.max(turn, 0)) fork = nextTurn - 1
+    }
+    turns.push({ start, end, fork, live: running && end === rows.length })
+  }
+  return turns
+}
+
+// Display grouping for rows[start..end): rows between prompts form one turn,
+// with activity folded into a single trace group and reply once at its end.
+export function turnItems(rows: Row[], start: number, end: number, live: boolean): { items: Item[]; reply: number } {
+  const items: Item[] = []
+  let reply = -1
+  while (start < end) {
     const user = rows[start]
     if (user.type === "user") {
       start++
-      if (user.turn != null) {
-        // A failed prompt's retry reuses its number; nothing was completed.
-        if (user.turn > Math.max(turn, 0)) forkable(user.turn - 1)
-        reply = -1
-        turn = user.turn
-      }
       items.push(user)
     }
-    let end = start
+    let stop = start
     let lastAction = -1
     let lastText = -1
-    while (end < rows.length && rows[end].type !== "user") {
-      const row = rows[end]
-      if (row.type === "thinking" || row.type === "tools") lastAction = end
-      if (row.type === "text") lastText = end
-      end++
+    while (stop < end && rows[stop].type !== "user") {
+      const row = rows[stop]
+      if (row.type === "thinking" || row.type === "tools") lastAction = stop
+      if (row.type === "text") lastText = stop
+      stop++
     }
     // Work after the last text means that text was not the turn's reply.
     if (lastAction > lastText) reply = -1
-
     // Standalone command output and terminal notices (e.g. cancellation)
     // stay visible, as do warnings and pending decisions anywhere in the turn.
     let trace: Trace | undefined
+    const finished = live && stop === end
     const artifacts: Row[] = []
-    for (let i = start; i < end; i++) {
+    for (let i = start; i < stop; i++) {
       const item = rows[i]
       // A published artifact belongs to the turn that produced it and stays
       // at the bottom of that turn, after its final reply.
@@ -131,15 +159,28 @@ export function conversationRows(rows: Row[], running: boolean) {
         continue
       }
       if (!trace) {
-        trace = { type: "trace", key: item.key, rows: [], live: running && end === rows.length }
+        trace = { type: "trace", key: item.key, rows: [], live: finished }
         items.push(trace)
       }
       trace.rows.push(item)
     }
     items.push(...artifacts)
-    start = end
+    start = stop
   }
-  if (!running) forkable(null)
+  return { items, reply }
+}
+
+// Group only for display. A saved session has user boundaries but no "done"
+// events, and the last reply can span several consecutive text blocks.
+export function conversationRows(rows: Row[], running: boolean) {
+  const items: Item[] = []
+  for (const turn of turns(rows, running)) {
+    const grouped = turnItems(rows, turn.start, turn.end, turn.live)
+    for (let index = 0; index < grouped.items.length; index++) {
+      const item = grouped.items[index]
+      items.push(index === grouped.reply && turn.fork !== undefined ? { ...(item as Row), forkTurn: turn.fork } : item)
+    }
+  }
   return items
 }
 
