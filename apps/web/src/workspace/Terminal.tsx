@@ -7,7 +7,7 @@ import { resolveAppearance, useAppearance, type ResolvedAppearance } from "../ap
 
 const terminalThemes: Record<ResolvedAppearance, { background: string; foreground: string; cursor: string; selectionBackground: string }> = {
   dark: { background: "#191919", foreground: "#ececef", cursor: "#60afff", selectionBackground: "#ffffff2a" },
-  light: { background: "#ffffff", foreground: "#1a1c1f", cursor: "#066acb", selectionBackground: "#6699e055" },
+  light: { background: "#ffffff", foreground: "#0d0d0d", cursor: "#066acb", selectionBackground: "#6699e055" },
 }
 
 export default function Shell() {

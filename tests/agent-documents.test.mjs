@@ -146,7 +146,7 @@ test("agent doc_* tools share sessions, guard direct writes, record actor and fe
     model: "local/test",
     code_mode: false,
     providers: { local: { protocol: "anthropic", base_url: gatewayUrl, api_key: "fixture-only", models: { test: {} } } },
-    desktop: { tool_mode: "full", full_access: true, subagents: false },
+    desktop: { full_access: true, subagents: false },
   }
   const { home, start } = await desktop(t, "agent-documents", homeRoot)
   await mkdir(join(home, ".harness"), { recursive: true })

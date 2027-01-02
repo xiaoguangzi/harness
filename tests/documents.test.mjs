@@ -15,8 +15,10 @@ test("desktop proxy allowlist covers document routes without PATCH/PUT", () => {
   const docId = "a".repeat(32)
   assert.equal(allowedProxyRequest("GET", "/api/workspaces/ws1/documents", "documents"), true)
   assert.equal(allowedProxyRequest("GET", "/api/workspaces/ws1/documents/drafts", "documents/drafts"), true)
+  assert.equal(allowedProxyRequest("GET", "/api/workspaces/ws1/documents/inspect", "documents/inspect"), true)
+  assert.equal(allowedProxyRequest("GET", "/api/workspaces/ws1/documents/diagnose", "documents/diagnose"), true)
   assert.equal(allowedProxyRequest("GET", "/api/info", ""), true)
-  for (const action of ["ops", "save", "reload", "resolve", "discard", "close", "restore", "lease"]) {
+  for (const action of ["ops", "save", "reload", "resolve", "discard", "close", "restore", "lease", "inspect", "txn", "prepare", "commit", "reject", "undo", "backend"]) {
     assert.equal(allowedProxyRequest("POST", `/api/workspaces/ws1/documents/${docId}/${action}`, `documents/${docId}/${action}`), true, action)
   }
   assert.equal(allowedProxyRequest("PUT", `/api/workspaces/ws1/documents/${docId}/save`, `documents/${docId}/save`), false)
@@ -529,10 +531,12 @@ with zipfile.ZipFile("test.docx", "w") as z:
   const { page } = await start(project)
   await page.getByLabel("工作空间").click()
   await page.locator(".tree").getByText("test.docx", { exact: true }).first().click()
-  await page.locator(".office-mode-bar").getByText("编辑").click()
-  const field = page.locator(".office-fields textarea").first()
-  await field.waitFor()
-  await field.fill("自动保存 Office")
+  await page.getByRole("button", { name: "编辑", exact: true }).click()
+  const field = page.locator(".docx-prosemirror")
+  await field.waitFor({ timeout: 20000 })
+  await field.click()
+  await page.keyboard.press("End")
+  await page.keyboard.type(" 自动保存 Office")
   const xml = () => execFileSync("python3", ["-c", `
 import zipfile, sys
 with zipfile.ZipFile("test.docx") as z:
@@ -658,5 +662,166 @@ print(json.dumps(out))
   assert.ok(slide.includes("Second"), slide)
   assert.ok(slide.includes('algn="ctr"'), slide)
   assert.equal(slide.split("<a:p>").length - 1 + slide.split("<a:p ").length - 1, 2, slide)
+})
+
+test("P1 controlled document transactions over HTTP and restricted GenOffice engine", { timeout: 120000 }, async () => {
+  const { spawn } = await import("node:child_process")
+  const { createInterface } = await import("node:readline")
+  const { mkdtemp, rm } = await import("node:fs/promises")
+  const { tmpdir } = await import("node:os")
+  const { resolve } = await import("node:path")
+  const slides = createRequire(import.meta.url)("../crates/core/src/tools/office_author/kit/harness_office/slides.cjs")
+  const home = await mkdtemp(join(tmpdir(), "harness-p1-txn-"))
+  const project = join(home, "project")
+  await mkdir(project)
+  const title = (text, y = 60) => ({
+    type: "text", x: 80, y, w: 920, h: 104,
+    paragraphs: [{ runs: [{ text, font: "PingFang SC", sizePt: 36, color: "#123443" }] }],
+  })
+  // Everything lives on one slide with unique text so a stale selection is
+  // unambiguous (P2 diagnoses/locates by shape_id + creation_id on a page).
+  const built = await slides.createDeck({ pages: [{ background: "#FFFFFF", elements: [title("青禾图书馆"), title("副标题", 300)] }] })
+  await writeFile(join(project, "deck.pptx"), built.bytes)
+  const env = { ...process.env, HOME: home, PATH: process.env.PATH }
+  delete env.HARNESS_DESKTOP_PARENT_PID
+  const child = spawn(resolve("target/debug/harness"), ["--desktop"], { cwd: project, env, stdio: ["ignore", "pipe", "inherit"] })
+  const exited = new Promise(done => child.on("exit", done))
+  try {
+    const line = await new Promise(done => createInterface({ input: child.stdout }).once("line", done))
+    const { url, token, workspace_id } = JSON.parse(line)
+    const call = async (method, suffix, body) => {
+      const response = await fetch(url + "/api/workspaces/" + workspace_id + "/" + suffix, {
+        method, headers: { Origin: "app://harness", Authorization: "Bearer " + token, "X-Harness": "1", "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+      let parsed
+      try { parsed = await response.json() } catch { parsed = undefined }
+      return { status: response.status, body: parsed }
+    }
+
+    // Inspect works before a session is opened and exposes capabilities + read-only reason.
+    const inspect = await call("GET", "documents/inspect?path=deck.pptx")
+    assert.equal(inspect.status, 200, JSON.stringify(inspect.body))
+    assert.equal(inspect.body.backend, "rust")
+    assert.ok(inspect.body.capabilities.allowed_ops.includes("set_text"))
+    assert.ok(inspect.body.capabilities.unsupported_ops.some(item => item.op === "set_cell"))
+    assert.equal(inspect.body.read_only, false)
+    const readonly = await call("GET", "documents/inspect?path=macro.pptm")
+    assert.equal(readonly.status, 200, JSON.stringify(readonly.body))
+    assert.equal(readonly.body.read_only, true)
+    assert.equal(readonly.body.read_only_reason.code, "unsupported_format")
+
+    const opened = await call("GET", "documents?path=deck.pptx")
+    assert.equal(opened.status, 200, JSON.stringify(opened.body))
+    const docId = opened.body.doc_id
+    const base = opened.body.view_revision
+    const block = opened.body.blocks[0]
+    assert.ok(Number.isInteger(block.shape_id))
+
+    // Unsupported action is rejected explicitly against the capability table.
+    const unsupported = await call("POST", `documents/${docId}/ops`, {
+      ops: [{ op_id: "bad-cell", base_revision: base, kind: "set_cell", sheet: "Data", cell: "A1", value: "x" }],
+    })
+    assert.equal(unsupported.status, 400, JSON.stringify(unsupported.body))
+    assert.equal(unsupported.body.code, "unsupported")
+
+    // Prepare -> commit -> idempotent replay -> undo -> save -> reopen.
+    const agentActor = { type: "agent", task: 1, turn: "t1" }
+    const prepared = await call("POST", `documents/${docId}/prepare`, {
+      source: "agent", base_revision: base,
+      ops: [{ op_id: "ai-1", base_revision: base, actor: agentActor, kind: "set_shape_text", slide: 1, shape: block.shape, shape_id: block.shape_id, text: "AI 标题" }],
+    })
+    assert.equal(prepared.status, 200, JSON.stringify(prepared.body))
+    assert.equal(prepared.body.candidate.op_id, "ai-1")
+    assert.deepEqual(prepared.body.candidate.diff.parts.map(part => part.part), ["ppt/slides/slide1.xml"])
+    assert.equal(prepared.body.candidate.affected[0].before, "青禾图书馆")
+    assert.equal(prepared.body.candidate.affected[0].after, "AI 标题")
+    const committed = await call("POST", `documents/${docId}/commit`, { op_id: "ai-1" })
+    assert.equal(committed.status, 200, JSON.stringify(committed.body))
+    assert.equal(committed.body.replayed, false)
+    assert.equal(committed.body.snapshot.blocks[0].text, "AI 标题")
+    const afterCommit = committed.body.snapshot.view_revision
+    const replay = await call("POST", `documents/${docId}/commit`, { op_id: "ai-1" })
+    assert.equal(replay.status, 200, JSON.stringify(replay.body))
+    assert.equal(replay.body.replayed, true)
+    assert.equal(replay.body.snapshot.view_revision, afterCommit)
+
+    // A stale candidate (different base_revision) is rejected without touching the view.
+    const stale = await call("POST", `documents/${docId}/prepare`, {
+      base_revision: base,
+      ops: [{ op_id: "stale-1", base_revision: base, kind: "set_shape_text", slide: 1, shape: block.shape, shape_id: block.shape_id, text: "过期" }],
+    })
+    assert.equal(stale.status, 409, JSON.stringify(stale.body))
+    assert.equal(stale.body.code, "revision_mismatch")
+    assert.equal((await call("POST", `documents/${docId}/inspect`, {})).body.view_revision, afterCommit)
+
+    // Undo only reverts the AI version.
+    const undone = await call("POST", `documents/${docId}/undo`, {})
+    assert.equal(undone.status, 200, JSON.stringify(undone.body))
+    assert.equal(undone.body.snapshot.blocks[0].text, "青禾图书馆")
+    assert.equal(undone.body.result.source, "undo")
+    assert.equal((await call("POST", `documents/${docId}/undo`, {})).status, 400, "nothing left to undo")
+    assert.equal((await call("POST", `documents/${docId}/save`, {})).status, 200)
+    assert.equal((await call("POST", `documents/${docId}/close`, {})).status, 200)
+
+    // Reopen from disk: the undo result is what was saved.
+    const reopened = await call("GET", "documents?path=deck.pptx")
+    assert.equal(reopened.body.blocks[0].text, "青禾图书馆")
+
+    // Restricted Node engine on a fresh session: set_text through GenOffice
+    // dryRun/precheck + atomic + savePptx + reopen verification.
+    const nodeDoc = reopened.body.doc_id
+    const backend = await call("POST", `documents/${nodeDoc}/backend`, { backend: "node" })
+    assert.equal(backend.status, 200, JSON.stringify(backend.body))
+    const nodeInspect = await call("POST", `documents/${nodeDoc}/inspect`, {})
+    assert.equal(nodeInspect.body.backend, "node")
+    assert.deepEqual(nodeInspect.body.capabilities.allowed_ops, [
+      "set_text", "set_transform", "set_font", "reorder_element", "add_element",
+      "duplicate_slide", "delete_slide", "add_blank_slide", "move_slide",
+    ])
+    assert.equal(nodeInspect.body.engine.available, true, JSON.stringify(nodeInspect.body.engine))
+
+    // A Node session refuses the legacy /ops path and unsupported actions.
+    const legacyNode = await call("POST", `documents/${nodeDoc}/ops`, {
+      ops: [{ op_id: "legacy-node", base_revision: reopened.body.view_revision, kind: "set_shape_text", slide: 1, shape: block.shape, shape_id: block.shape_id, text: "legacy" }],
+    })
+    assert.equal(legacyNode.status, 400, JSON.stringify(legacyNode.body))
+    assert.equal(legacyNode.body.code, "unsupported")
+
+    const nodeBase = reopened.body.view_revision
+    const selection = { unit: "shape", slide: 1, shape: block.shape, shape_id: block.shape_id }
+    const outOfRange = await call("POST", `documents/${nodeDoc}/prepare`, {
+      source: "agent", base_revision: nodeBase, selection, expected_digest: "not-the-current-text", allowed_ops: ["set_text"],
+      actions: [{ op: "set_text", text: "越界", op_id: "node-bad" }],
+    })
+    assert.equal(outOfRange.status, 400, JSON.stringify(outOfRange.body))
+    assert.equal(outOfRange.body.code, "scope_out_of_range")
+    assert.equal((await call("POST", `documents/${nodeDoc}/inspect`, {})).body.pending.length, 0)
+
+    const nodePrepared = await call("POST", `documents/${nodeDoc}/prepare`, {
+      source: "agent", base_revision: nodeBase, selection, expected_digest: reopened.body.blocks[0].text, allowed_ops: ["set_text"],
+      actions: [{ op: "set_text", text: "Node 标题", op_id: "node-1" }],
+    })
+    assert.equal(nodePrepared.status, 200, JSON.stringify(nodePrepared.body))
+    assert.equal(nodePrepared.body.candidate.backend, "node")
+    assert.equal(nodePrepared.body.candidate.affected[0].before, "青禾图书馆")
+    assert.equal(nodePrepared.body.candidate.affected[0].after, "Node 标题")
+    // The generated candidate touches only slide1.xml.
+    assert.deepEqual(nodePrepared.body.candidate.diff.parts.map(part => part.part), ["ppt/slides/slide1.xml"])
+    const nodeCommit = await call("POST", `documents/${nodeDoc}/commit`, { op_id: "node-1" })
+    assert.equal(nodeCommit.status, 200, JSON.stringify(nodeCommit.body))
+    assert.equal(nodeCommit.body.snapshot.blocks[0].text, "Node 标题")
+    assert.equal(nodeCommit.body.snapshot.blocks[1].text, "副标题")
+    // Rejecting an unknown candidate is harmless; saving writes verified bytes to disk.
+    assert.equal((await call("POST", `documents/${nodeDoc}/reject`, { op_id: "missing" })).status, 200)
+    const nodeSaved = await call("POST", `documents/${nodeDoc}/save`, {})
+    assert.equal(nodeSaved.status, 200, JSON.stringify(nodeSaved.body))
+    const pages = await slides.preview(await readFile(join(project, "deck.pptx")))
+    assert.deepEqual(pages[0].nodes.map(node => node.layout?.text ?? node.runs.map(r => r.text).join("")), ["Node 标题", "副标题"])
+  } finally {
+    child.kill("SIGINT")
+    await exited
+    await rm(home, { recursive: true, force: true }).catch(() => {})
+  }
 })
 

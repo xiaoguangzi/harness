@@ -13,8 +13,14 @@ pub struct TableCellRef {
     pub col: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Block {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet_protected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_half_points: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<String>,
     pub id: usize,
     pub label: String,
     pub text: String,
@@ -39,6 +45,15 @@ pub struct Block {
     pub shape: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape_id: Option<u32>,
+    /// [x, y, cx, cy] in EMU. Local, top-level transforms only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_emu: Option<[i64; 4]>,
+    /// PPTX: stable object identity carried in a16:creationId (preferred over shape_id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_id: Option<String>,
+    /// PPTX: cNvPr ids of enclosing group shapes, outermost first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_path: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_ref: Option<TableCellRef>,
     /// DOCX: true when every text run in the paragraph is bold/italic/underlined.
@@ -63,16 +78,25 @@ pub(super) fn local_name<'a, 'input>(node: &roxmltree::Node<'a, 'input>) -> &'in
     node.tag_name().name()
 }
 
+pub(super) fn docx_paragraph(node: &roxmltree::Node<'_, '_>) -> bool {
+    local_name(node) == "p"
+        && !node
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| local_name(&ancestor) == "p")
+        && (node.descendants().any(|child| local_name(&child) == "t")
+            || node
+                .children()
+                .filter(|c| c.is_element())
+                .all(|c| local_name(&c) == "pPr"))
+}
+
 /// Stable document-order ids for docx paragraphs: existing w14:paraId wins;
 /// otherwise a content fingerprint (with a suffix for identical paragraphs).
-pub(super) fn docx_block_ids(doc: &roxmltree::Document<'_>) -> Vec<(usize, String)> {
+pub(crate) fn docx_block_ids(doc: &roxmltree::Document<'_>) -> Vec<(usize, String)> {
     let mut occurrences: HashMap<String, usize> = HashMap::new();
     let mut out = Vec::new();
-    for node in doc.descendants().filter(|node| {
-        local_name(node) == "p"
-            && !node.ancestors().skip(1).any(|ancestor| local_name(&ancestor) == "p")
-            && node.descendants().any(|child| local_name(&child) == "t")
-    }) {
+    for node in doc.descendants().filter(docx_paragraph) {
         let para_id = node
             .attributes()
             .find(|attr| attr.name() == "paraId")
@@ -125,7 +149,9 @@ fn sheet_names(src: &mut ArchiveReader<'_>, budget: &mut usize) -> HashMap<u32, 
     let names: Vec<String> = src.file_names().map(str::to_owned).collect();
     let mut map = HashMap::new();
     if !names.iter().any(|name| name == "xl/workbook.xml")
-        || !names.iter().any(|name| name == "xl/_rels/workbook.xml.rels")
+        || !names
+            .iter()
+            .any(|name| name == "xl/_rels/workbook.xml.rels")
     {
         return map;
     }
@@ -230,12 +256,16 @@ fn docx_run_color(run: roxmltree::Node<'_, '_>) -> Option<String> {
 }
 
 /// Uniform run formatting exposed to the editor (None field = not formatted on every run).
-fn docx_run_format(node: roxmltree::Node<'_, '_>) -> (Option<bool>, Option<bool>, Option<bool>, Option<String>) {
+fn docx_run_format(
+    node: roxmltree::Node<'_, '_>,
+) -> (Option<bool>, Option<bool>, Option<bool>, Option<String>) {
     let runs: Vec<_> = node
         .descendants()
         .filter(|candidate| {
             local_name(candidate) == "r"
-                && candidate.descendants().any(|child| local_name(&child) == "t")
+                && candidate
+                    .descendants()
+                    .any(|child| local_name(&child) == "t")
                 && candidate
                     .ancestors()
                     .skip(1)
@@ -247,7 +277,9 @@ fn docx_run_format(node: roxmltree::Node<'_, '_>) -> (Option<bool>, Option<bool>
         return (None, None, None, None);
     }
     let all = |name: &str| {
-        runs.iter().all(|run| docx_run_on(*run, name) == Some(true)).then_some(true)
+        runs.iter()
+            .all(|run| docx_run_on(*run, name) == Some(true))
+            .then_some(true)
     };
     let color = {
         let first = docx_run_color(runs[0]);
@@ -304,6 +336,23 @@ fn docx_table_ref(
     })
 }
 
+fn pptx_bounds(node: roxmltree::Node<'_, '_>) -> Option<[i64; 4]> {
+    let shape = node.ancestors().find(|n| local_name(n) == "sp")?;
+    if local_name(&shape.parent_element()?) != "spTree" {
+        return None;
+    }
+    let props = shape.children().find(|n| local_name(n) == "spPr")?;
+    let xfrm = props.children().find(|n| local_name(n) == "xfrm")?;
+    let off = xfrm.children().find(|n| local_name(n) == "off")?;
+    let ext = xfrm.children().find(|n| local_name(n) == "ext")?;
+    Some([
+        off.attribute("x")?.parse().ok()?,
+        off.attribute("y")?.parse().ok()?,
+        ext.attribute("cx")?.parse().ok()?,
+        ext.attribute("cy")?.parse().ok()?,
+    ])
+}
+
 fn pptx_shape(node: roxmltree::Node<'_, '_>) -> (Option<String>, Option<u32>) {
     let Some(shape) = node.ancestors().find(|ancestor| {
         matches!(
@@ -319,9 +368,46 @@ fn pptx_shape(node: roxmltree::Node<'_, '_>) -> (Option<String>, Option<u32>) {
     else {
         return (None, None);
     };
-    let id = props.attribute("id").and_then(|value| value.parse::<u32>().ok());
+    let id = props
+        .attribute("id")
+        .and_then(|value| value.parse::<u32>().ok());
     let name = props.attribute("name").map(str::to_owned);
     (name, id)
+}
+
+/// Stable object identity: a16:creationId lives inside cNvPr/extLst.
+pub(super) fn pptx_creation_id(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    let shape = node.ancestors().find(|ancestor| {
+        matches!(
+            local_name(ancestor),
+            "sp" | "cxnSp" | "graphicFrame" | "pic"
+        )
+    })?;
+    let props = shape
+        .descendants()
+        .find(|candidate| local_name(candidate) == "cNvPr")?;
+    props
+        .descendants()
+        .find(|candidate| local_name(candidate) == "creationId")
+        .and_then(|candidate| candidate.attribute("id"))
+        .map(str::to_owned)
+}
+
+/// cNvPr ids of enclosing group shapes (outermost first), empty for top-level objects.
+pub(super) fn pptx_group_path(node: roxmltree::Node<'_, '_>) -> Vec<u32> {
+    let mut path: Vec<u32> = node
+        .ancestors()
+        .filter(|ancestor| local_name(ancestor) == "grpSp")
+        .filter_map(|group| {
+            group
+                .descendants()
+                .find(|candidate| local_name(candidate) == "cNvPr")
+                .and_then(|props| props.attribute("id"))
+                .and_then(|value| value.parse::<u32>().ok())
+        })
+        .collect();
+    path.reverse();
+    path
 }
 
 // Discover and patch in the same traversal so block IDs always refer to the displayed XML.
@@ -402,7 +488,21 @@ pub fn process(bytes: &[u8], path: &str, edits: &[Edit]) -> Result<(Vec<u8>, Vec
         };
         let mut ops = Vec::new();
         let sheet = ext == "xlsx";
-        let protected = sheet && doc.descendants().any(|n| local_name(&n) == "sheetProtection");
+        let protected = sheet
+            && doc
+                .descendants()
+                .any(|n| local_name(&n) == "sheetProtection");
+        // Keep an empty worksheet addressable without fabricating a cell value.
+        if sheet && !doc.descendants().any(|n| local_name(&n) == "c") {
+            anyhow::ensure!(blocks.len() < 50000, "工作表过多");
+            blocks.push(Block {
+                id: blocks.len(),
+                sheet: sheet_names.get(&(num as u32)).cloned(),
+                sheet_index: Some(num as u32),
+                sheet_protected: protected,
+                ..Block::default()
+            });
+        }
         for node in doc
             .descendants()
             .filter(|n| local_name(n) == if sheet { "c" } else { "p" })
@@ -459,7 +559,7 @@ pub fn process(bytes: &[u8], path: &str, edits: &[Edit]) -> Result<(Vec<u8>, Vec
                                 .all(|c| local_name(&c) == "rPr" || local_name(&c) == "t"))
                 });
                 runs.extend(node.descendants().filter(|n| local_name(n) == "t"));
-                if runs.is_empty() {
+                if runs.is_empty() && (ext != "docx" || !docx_paragraph(&node)) {
                     continue;
                 }
                 let label = if ext == "pptx" {
@@ -506,6 +606,27 @@ pub fn process(bytes: &[u8], path: &str, edits: &[Edit]) -> Result<(Vec<u8>, Vec
                     };
                     ops.push((node.range(), new));
                 } else {
+                    if runs.is_empty() {
+                        let raw = &xml[node.range()];
+                        let tag = raw[1..]
+                            .split([' ', '/', '>', '\t', '\n', '\r'])
+                            .next()
+                            .unwrap();
+                        let prefix = tag.strip_suffix('p').context("无效段落")?;
+                        let run = format!(
+                            "<{prefix}r><{prefix}t xml:space=\"preserve\">{}</{prefix}t></{prefix}r>",
+                            escape(value)
+                        );
+                        if raw.ends_with("/>") {
+                            ops.push((
+                                node.range().end - 2..node.range().end,
+                                format!(">{run}</{tag}>"),
+                            ));
+                        } else {
+                            let pos = node.range().start + raw.rfind("</").context("无效段落")?;
+                            ops.push((pos..pos, run));
+                        }
+                    }
                     let mut rest = value;
                     for (i, t) in runs.iter().enumerate() {
                         let split = if i + 1 == runs.len() {
@@ -563,7 +684,24 @@ pub fn process(bytes: &[u8], path: &str, edits: &[Edit]) -> Result<(Vec<u8>, Vec
             } else {
                 (None, None, None, None)
             };
+            let property = |name: &str| {
+                node.descendants()
+                    .find(|n| local_name(n) == name)
+                    .and_then(|n| n.attributes().find(|a| a.name() == "val"))
+                    .map(|a| a.value())
+            };
             blocks.push(Block {
+                sheet_protected: protected,
+                font_size_half_points: if ext == "docx" {
+                    property("sz").and_then(|v| v.parse().ok())
+                } else {
+                    None
+                },
+                alignment: if ext == "docx" {
+                    property("jc").map(str::to_owned)
+                } else {
+                    None
+                },
                 id,
                 label,
                 text,
@@ -575,9 +713,29 @@ pub fn process(bytes: &[u8], path: &str, edits: &[Edit]) -> Result<(Vec<u8>, Vec
                 sheet_index,
                 cell,
                 formula,
-                slide: if ext == "pptx" { Some(num as u32) } else { None },
+                slide: if ext == "pptx" {
+                    Some(num as u32)
+                } else {
+                    None
+                },
                 shape,
                 shape_id,
+                bounds_emu: if ext == "pptx" {
+                    pptx_bounds(node)
+                } else {
+                    None
+                },
+                creation_id: if ext == "pptx" {
+                    pptx_creation_id(node)
+                } else {
+                    None
+                },
+                group_path: if ext == "pptx" {
+                    let path = pptx_group_path(node);
+                    (!path.is_empty()).then_some(path)
+                } else {
+                    None
+                },
                 table_ref,
                 bold,
                 italic,

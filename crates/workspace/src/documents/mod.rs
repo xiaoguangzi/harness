@@ -2,11 +2,58 @@
 //! agent tools. Sessions live per workspace, serialize per document, and keep
 //! the last disk baseline separate from the staged view.
 
+pub mod capabilities;
+pub mod docx_validate;
 pub mod drafts;
 pub mod leases;
 pub mod office;
 pub mod office_ops;
 pub mod oplog;
+pub mod p5;
+pub mod ppt_validate;
+pub mod rollout;
+pub use p5::{RollbackOutcome, RollbackRecord};
+pub mod txn;
+pub mod xlsx_validate;
+
+pub use capabilities::{
+    Capabilities, EffectiveSwitches, ReadOnlyReason, UnsupportedOp, WriteBackend,
+    capabilities as backend_capabilities,
+};
+pub use rollout::{Capability as OfficeCapability, OfficeSwitches, SwitchState};
+pub use txn::{
+    CandidateDiff, CandidateSummary, CommitResult, EngineStatus, HistoryEntry, InspectResult,
+    NodeEngine, NodeEngineRequest, NodeOpOutcome, PreparedResult, Selection, SelectionOp,
+    TxnRequest,
+};
+
+/// Version-bound diagnosis input: the session view for `revision`, the disk
+/// baseline (for pre-existing vs introduced classification) and whether the
+/// requested revision is stale.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DiagnosticView {
+    pub bytes: Vec<u8>,
+    pub base: Option<Vec<u8>>,
+    pub revision: String,
+    pub disk_revision: String,
+    pub stale: bool,
+    pub requested_revision: Option<String>,
+}
+
+/// XLSX grid view source (bytes + revision binding).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct XlsxViewSource {
+    pub bytes: Vec<u8>,
+    pub revision: String,
+    pub disk_revision: String,
+    pub base_revision: String,
+    pub stale: bool,
+    pub requested_revision: Option<String>,
+}
+#[cfg(test)]
+mod p1_tests;
+#[cfg(test)]
+mod p2_office_tests;
 #[cfg(test)]
 mod p4_tests;
 pub mod zip_guard;
@@ -32,7 +79,7 @@ pub const MAX_EDITOR_TRACKED_PATHS: usize = 512;
 pub const MAX_EDITOR_BASELINE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EDITOR_FILE_BASELINE: usize = 2 * 1024 * 1024;
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -59,9 +106,9 @@ impl DocumentFormat {
             "docx" => Ok(Self::Docx),
             "xlsx" => Ok(Self::Xlsx),
             "pptx" => Ok(Self::Pptx),
-            "docm" | "xlsm" | "pptm" | "odt" | "ods" | "odp" => Err(DocError::UnsupportedFormat(
-                format!("{ext} 仅支持只读预览"),
-            )),
+            "docm" | "xlsm" | "pptm" | "odt" | "ods" | "odp" => {
+                Err(DocError::UnsupportedFormat(format!("{ext} 仅支持只读预览")))
+            }
             _ => Ok(Self::Text),
         }
     }
@@ -143,13 +190,99 @@ pub enum Underline {
     Style(String),
 }
 
+/// XLSX (P3): a single cell style delta. Only present keys are written; the
+/// restricted Node engine rejects unknown keys. Field names are camelCase to
+/// match the SDK/UI.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CellStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strikethrough: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal_alignment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_top: Option<CellBorder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_bottom: Option<CellBorder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_left: Option<CellBorder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_right: Option<CellBorder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CellBorder {
+    pub style: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl CellStyle {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// XLSX (P3): one cell change inside an `apply_cells` batch. `value`,
+/// `formula` and `blank` are mutually exclusive content edits (`writeValue`
+/// in the gateway); a style-only edit carries just `style`/`style_reset` and
+/// is written with `writeValue=false` so the stored content is untouched.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CellEdit {
+    /// A1 address (display coordinate). Converted to 0-based row/column once.
+    pub cell: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<CellValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blank: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<CellStyle>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub style_reset: bool,
+    /// Optional per-edit target sheet (overrides the op-level sheet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<SheetRef>,
+}
+
+impl CellEdit {
+    pub fn writes_value(&self) -> bool {
+        self.value.is_some() || self.formula.is_some() || self.blank
+    }
+    pub fn has_style(&self) -> bool {
+        self.style.as_ref().is_some_and(|style| !style.is_empty()) || self.style_reset
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DocOpKind {
     /// Whole-document replacement for Text documents.
-    ReplaceText { text: String },
+    ReplaceText {
+        text: String,
+    },
     /// Existing Office block edits (docx/xlsx/pptx).
-    ReplaceOfficeBlocks { edits: Vec<OfficeEdit> },
+    ReplaceOfficeBlocks {
+        edits: Vec<OfficeEdit>,
+    },
     /// XLSX: set a cell to a string (inlineStr), number or boolean.
     SetCell {
         sheet: SheetRef,
@@ -161,6 +294,12 @@ pub enum DocOpKind {
         sheet: SheetRef,
         cell: String,
         formula: String,
+    },
+    /// XLSX (P3): apply a batch of cell edits (values, formulas, clears and
+    /// style-only changes) as one transaction (region paste/fill/clear/style).
+    ApplyCells {
+        sheet: SheetRef,
+        edits: Vec<CellEdit>,
     },
     /// DOCX: insert a paragraph after/before a stable paragraph block id.
     InsertParagraph {
@@ -174,9 +313,14 @@ pub enum DocOpKind {
     },
     /// DOCX: delete a paragraph (alias delete_block). Never deletes sectPr.
     #[serde(rename = "delete_paragraph", alias = "delete_block")]
-    DeleteParagraph { block_id: String },
+    DeleteParagraph {
+        block_id: String,
+    },
     /// DOCX: set/update pStyle on a paragraph.
-    SetParagraphStyle { block_id: String, style: String },
+    SetParagraphStyle {
+        block_id: String,
+        style: String,
+    },
     /// DOCX: apply basic run formatting (b/i/u/color) to text runs in a paragraph.
     SetRunFormat {
         block_id: String,
@@ -189,6 +333,95 @@ pub enum DocOpKind {
         #[serde(default)]
         color: Option<String>,
     },
+    /// DOCX (Node engine): replace a character range in a paragraph, checked
+    /// against expected_text and applied with a complete SaveBlock plan.
+    DocxReplaceRange {
+        block_id: String,
+        start: u64,
+        end: u64,
+        #[serde(default)]
+        expected: Option<String>,
+        replacement: String,
+        #[serde(default)]
+        bold: Option<bool>,
+        #[serde(default)]
+        italic: Option<bool>,
+        #[serde(default)]
+        underline: Option<bool>,
+        #[serde(default)]
+        color: Option<String>,
+    },
+    /// DOCX (Node engine): apply run formatting to a character range only.
+    DocxFormatRange {
+        block_id: String,
+        start: u64,
+        end: u64,
+        #[serde(default)]
+        expected: Option<String>,
+        #[serde(default)]
+        bold: Option<bool>,
+        #[serde(default)]
+        italic: Option<bool>,
+        #[serde(default)]
+        underline: Option<bool>,
+        #[serde(default)]
+        color: Option<String>,
+    },
+    /// DOCX (Node engine): replace a paragraph's full rich run list.
+    DocxSetRuns {
+        block_id: String,
+        runs: Vec<serde_json::Value>,
+        #[serde(default)]
+        style: Option<String>,
+        #[serde(default)]
+        paragraph_type: Option<String>,
+        #[serde(default)]
+        list: Option<serde_json::Value>,
+    },
+    /// DOCX (Node engine): merge a paragraph into its preceding paragraph
+    /// (Backspace at the start of a paragraph).
+    DocxMergeParagraphs {
+        into_block_id: String,
+        block_id: String,
+    },
+    /// DOCX (Node engine): change an image's display size (width/height px).
+    DocxImageSize {
+        block_id: String,
+        width_px: f64,
+        height_px: f64,
+    },
+    /// DOCX (Node engine): split a paragraph at a UTF-16 character offset
+    /// (Enter inside a paragraph).
+    DocxSplitParagraph {
+        block_id: String,
+        at: u64,
+        #[serde(default)]
+        expected: Option<String>,
+    },
+    /// DOCX (Node engine): replace one table cell's rich paragraphs (all other
+    /// cells and the table skeleton stay byte-exact).
+    DocxTableCellRuns {
+        block_id: String,
+        row: usize,
+        col: usize,
+        paras: Vec<Vec<serde_json::Value>>,
+    },
+    /// DOCX (Node engine): table row/column structural edits on the original
+    /// table XML (only the targeted table changes).
+    DocxTableRows {
+        block_id: String,
+        action: String,
+        index: usize,
+        count: usize,
+        table: usize,
+    },
+    /// DOCX (Node engine): change/add/remove a paragraph's list definition.
+    DocxParagraphList {
+        block_id: String,
+        list_kind: Option<String>,
+        num_id: Option<String>,
+        ilvl: u8,
+    },
     /// DOCX: replace a table cell's text (0-based table/row/col).
     SetTableCell {
         table: usize,
@@ -196,14 +429,94 @@ pub enum DocOpKind {
         col: usize,
         text: String,
     },
-    /// PPTX: replace a shape's text (slide = 1-based slide number; shape name or id).
+    /// PPTX: move and resize a top-level object in English Metric Units.
+    SetShapeBounds {
+        slide: u32,
+        shape_id: u32,
+        x: i64,
+        y: i64,
+        cx: i64,
+        cy: i64,
+    },
     SetShapeText {
         slide: u32,
         #[serde(default)]
         shape: Option<String>,
         #[serde(default)]
         shape_id: Option<u32>,
+        #[serde(default)]
+        creation_id: Option<String>,
         text: String,
+    },
+    /// PPTX (Node engine): replace text with explicit rich-text paragraphs
+    /// (runs with bold/italic/underline/fontSize/fontFamily/color). Uses the
+    /// same `set_text` protocol op as SetShapeText.
+    SetShapeRuns {
+        slide: u32,
+        #[serde(default)]
+        shape: Option<String>,
+        #[serde(default)]
+        shape_id: Option<u32>,
+        #[serde(default)]
+        creation_id: Option<String>,
+        paragraphs: Vec<serde_json::Value>,
+    },
+    /// PPTX (Node engine): set the whole object transform (and optional rotation).
+    SetTransform {
+        slide: u32,
+        shape: Option<String>,
+        shape_id: Option<u32>,
+        creation_id: Option<String>,
+        x: i64,
+        y: i64,
+        cx: i64,
+        cy: i64,
+        rot_deg: Option<f64>,
+    },
+    /// PPTX (Node engine): apply run font attributes to every run in a shape.
+    SetFont {
+        slide: u32,
+        shape: Option<String>,
+        shape_id: Option<u32>,
+        creation_id: Option<String>,
+        font_size_pt: Option<f64>,
+        bold: Option<bool>,
+        italic: Option<bool>,
+        underline: Option<bool>,
+        color: Option<String>,
+        font_family: Option<String>,
+    },
+    /// PPTX (Node engine): change z-order of an object: front|back|forward|backward.
+    ReorderElement {
+        slide: u32,
+        shape: Option<String>,
+        shape_id: Option<u32>,
+        creation_id: Option<String>,
+        dir: String,
+    },
+    /// PPTX (Node engine): insert a new object into a slide (`element` is the
+    /// allow-listed kind: textbox|rect|roundRect|ellipse|picture).
+    AddElement {
+        slide: u32,
+        offset: [i64; 4],
+        element: String,
+        paragraphs: Option<Vec<serde_json::Value>>,
+        fill: Option<String>,
+        src: Option<String>,
+    },
+    /// PPTX (Node engine): structural slide operations.
+    DuplicateSlide {
+        slide: u32,
+    },
+    DeleteSlide {
+        slide: u32,
+    },
+    AddBlankSlide {
+        slide: u32,
+    },
+    MoveSlide {
+        slide: u32,
+        to: u32,
     },
 }
 
@@ -266,6 +579,13 @@ pub struct DocumentSnapshot {
     pub conflict_copy: Option<String>,
     #[serde(default)]
     pub size: usize,
+    #[serde(default)]
+    pub backend: capabilities::WriteBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_reason: Option<capabilities::ReadOnlyReason>,
+    /// P5 effective rollout summary for this session's format/backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switches: Option<capabilities::EffectiveSwitches>,
 }
 
 #[derive(Debug)]
@@ -276,6 +596,9 @@ pub enum DocError {
     Unsupported(String),
     ReadOnly(String),
     TooLarge(String),
+    InputRejected(String),
+    ScopeOutOfRange(String),
+    CandidateExpired(String),
     Conflict(ConflictInfo),
     RevisionMismatch {
         doc_id: String,
@@ -305,6 +628,9 @@ impl DocError {
             Self::Unsupported(_) => "unsupported",
             Self::ReadOnly(_) => "read_only",
             Self::TooLarge(_) => "too_large",
+            Self::InputRejected(_) => "input_rejected",
+            Self::ScopeOutOfRange(_) => "scope_out_of_range",
+            Self::CandidateExpired(_) => "candidate_expired",
             Self::Conflict(_) => "conflict",
             Self::RevisionMismatch { .. } => "revision_mismatch",
             Self::LeaseConflict { .. } => "lease_conflict",
@@ -319,7 +645,10 @@ impl DocError {
             Self::InvalidInput(_)
             | Self::UnsupportedFormat(_)
             | Self::Unsupported(_)
-            | Self::ReadOnly(_) => 400,
+            | Self::ReadOnly(_)
+            | Self::InputRejected(_)
+            | Self::ScopeOutOfRange(_)
+            | Self::CandidateExpired(_) => 400,
             Self::TooLarge(_) => 413,
             Self::NotFound(_) => 404,
             Self::Conflict(_)
@@ -339,6 +668,9 @@ impl DocError {
             | Self::Unsupported(m)
             | Self::ReadOnly(m)
             | Self::TooLarge(m)
+            | Self::InputRejected(m)
+            | Self::ScopeOutOfRange(m)
+            | Self::CandidateExpired(m)
             | Self::Internal(m) => m.clone(),
             Self::Conflict(_) => "磁盘文件已更新，请重新加载后再保存".into(),
             Self::RevisionMismatch { .. } => "编辑所基于的版本已变化，请重新加载文档".into(),
@@ -357,7 +689,11 @@ impl DocError {
                 body["base_revision"] = serde_json::json!(info.base_revision);
                 body["disk_revision"] = serde_json::json!(info.disk_revision);
             }
-            Self::RevisionMismatch { doc_id, expected, actual } => {
+            Self::RevisionMismatch {
+                doc_id,
+                expected,
+                actual,
+            } => {
                 body["doc_id"] = serde_json::json!(doc_id);
                 body["base_revision"] = serde_json::json!(actual);
                 body["view_revision"] = serde_json::json!(expected);
@@ -395,7 +731,11 @@ fn map_read_error(error: &anyhow::Error, path: &str) -> DocError {
     }
 }
 
-fn validate_bytes(format: DocumentFormat, path: &str, bytes: &[u8]) -> Result<(), DocError> {
+pub(crate) fn validate_bytes(
+    format: DocumentFormat,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(), DocError> {
     if bytes.len() > MAX_BYTES {
         return Err(DocError::TooLarge("文件不能超过 32 MiB".into()));
     }
@@ -415,6 +755,13 @@ fn validate_bytes(format: DocumentFormat, path: &str, bytes: &[u8]) -> Result<()
 }
 
 fn validate_view_for_write(session: &DocumentSession) -> Result<(), DocError> {
+    if let Some(reason) = session
+        .switches
+        .read_block_reason(session.format)
+        .or_else(|| session.effective_switches().read_only_reason.clone())
+    {
+        return Err(DocError::ReadOnly(reason.message));
+    }
     if session.view.len() > MAX_BYTES {
         return Err(DocError::TooLarge("文件不能超过 32 MiB".into()));
     }
@@ -465,6 +812,10 @@ fn apply_kind(
             })?;
             Ok(next)
         }
+        DocOpKind::ApplyCells { .. } => Err(DocError::Unsupported(
+            "apply_cells 仅支持受限 Node 引擎（xlsx-gateway），Rust 后端不支持批量单元格事务"
+                .into(),
+        )),
         kind => {
             if !format.is_office() {
                 return Err(DocError::InvalidInput(
@@ -526,6 +877,25 @@ pub struct DocumentSession {
     base: Vec<u8>,
     /// Op ids already applied or committed in this session (idempotent replay).
     seen_ops: HashSet<String>,
+    /// One write backend per session: UI and Agent share it.
+    pub backend: capabilities::WriteBackend,
+    /// Prepared candidates awaiting commit.
+    pub pending: Vec<txn::PendingCandidate>,
+    /// Candidate bytes keyed by candidate digest (cleaned on commit/reject/expiry).
+    pub candidates_bytes: HashMap<String, Vec<u8>>,
+    /// Verified snapshots keyed by revision digest (version history + undo).
+    pub snapshots: HashMap<String, Vec<u8>>,
+    pub versions: Vec<txn::VersionRecord>,
+    pub redo_stack: Vec<String>,
+    pub version_counter: u64,
+    pub current_version: Option<String>,
+    pub committed_results: HashMap<String, CandidateSummary>,
+    /// P5 rollout switches (env is re-read on every check, so a clone is
+    /// always current; only the config file path is carried).
+    switches: rollout::OfficeSwitches,
+    /// Whether the restricted Node runtime reported available when the
+    /// session was created/refreshed (for accurate default-backend status).
+    node_runtime_available: bool,
 }
 
 impl DocumentSession {
@@ -538,6 +908,8 @@ impl DocumentSession {
         let format = DocumentFormat::from_path(&path)?;
         validate_bytes(format, &path, &bytes)?;
         let revision = files::digest(&bytes);
+        let switches = rollout::OfficeSwitches::from_env();
+        let (backend, _) = switches.default_backend(format, false);
         Ok(Self {
             workspace_id,
             doc_id,
@@ -553,7 +925,30 @@ impl DocumentSession {
             view: bytes.clone(),
             base: bytes,
             seen_ops: HashSet::new(),
+            backend,
+            pending: Vec::new(),
+            candidates_bytes: HashMap::new(),
+            snapshots: HashMap::new(),
+            versions: Vec::new(),
+            redo_stack: Vec::new(),
+            version_counter: 0,
+            current_version: None,
+            committed_results: HashMap::new(),
+            switches,
+            node_runtime_available: true,
         })
+    }
+
+    /// Default write backend for a brand-new session given the rollout
+    /// switches and runtime availability. Node is selected only when
+    /// writeback is explicitly enabled (not internal trial) and the runtime is
+    /// present; otherwise legacy Rust.
+    pub(crate) fn initial_backend(
+        switches: &rollout::OfficeSwitches,
+        format: DocumentFormat,
+        node_runtime_available: bool,
+    ) -> capabilities::WriteBackend {
+        switches.default_backend(format, node_runtime_available).0
     }
 
     fn prune_owner(&mut self, now: u64) {
@@ -586,17 +981,94 @@ impl DocumentSession {
         self.dirty = false;
         self.staged_ops.clear();
         self.seen_ops.clear();
+        self.pending.clear();
+        self.candidates_bytes.clear();
+        self.snapshots.clear();
+        self.versions.clear();
+        self.redo_stack.clear();
+        self.version_counter = 0;
+        self.current_version = None;
+        self.committed_results.clear();
         self.conflict = None;
         self.save_state = SaveState::Clean;
         Ok(())
     }
 
+    /// Keeps at most MAX_HISTORY_VERSIONS versions and the snapshots they and
+    /// pending candidates still reference (plus the base for repair).
+    fn prune_versions(&mut self) {
+        if self.versions.len() > txn::MAX_HISTORY_VERSIONS {
+            let excess = self.versions.len() - txn::MAX_HISTORY_VERSIONS;
+            self.versions.drain(..excess);
+        }
+        let mut keep: HashSet<String> = HashSet::new();
+        for pending in &self.pending {
+            keep.insert(pending.candidate_digest.clone());
+        }
+        for record in &self.versions {
+            keep.insert(record.digest.clone());
+            if let Some(parent) = &record.parent {
+                keep.insert(parent.clone());
+            }
+        }
+        keep.insert(self.view_revision.clone());
+        keep.insert(self.disk_revision.clone());
+        self.snapshots.retain(|digest, _| keep.contains(digest));
+    }
+
+    fn read_only_reason(&self) -> Option<capabilities::ReadOnlyReason> {
+        if self.format.is_office() {
+            return None;
+        }
+        std::str::from_utf8(&self.view)
+            .is_err()
+            .then(|| capabilities::ReadOnlyReason::new("not_utf8", "非 UTF-8 文本，只读"))
+    }
+
     fn snapshot(&self, client_id: Option<&str>, now: u64) -> DocumentSnapshot {
-        let owner = self
-            .owner
-            .clone()
-            .filter(|owner| owner.expires_at > now);
-        let read_only = matches!((client_id, &owner), (Some(client), Some(owner)) if owner.client_id != client);
+        let effective = self.effective_switches();
+        self.snapshot_with_switches(client_id, now, Some(effective))
+    }
+
+    /// Effective P5 rollout summary for this session. `trial` is true when the
+    /// session has explicitly locked to the restricted Node backend.
+    pub(crate) fn effective_switches(&self) -> capabilities::EffectiveSwitches {
+        self.effective_switches_with_runtime(self.node_runtime_available)
+    }
+
+    pub(crate) fn effective_switches_with_runtime(
+        &self,
+        node_runtime_available: bool,
+    ) -> capabilities::EffectiveSwitches {
+        capabilities::EffectiveSwitches::from_switches_with_runtime(
+            self.format,
+            self.backend == capabilities::WriteBackend::Node,
+            &self.switches,
+            node_runtime_available,
+        )
+    }
+
+    /// Build a snapshot with the P5 rollout/read-only overlay. A disabled
+    /// edit switch (or read switch) forces `read_only`, and the effective
+    /// switch summary rides along on the snapshot.
+    fn snapshot_with_switches(
+        &self,
+        client_id: Option<&str>,
+        now: u64,
+        switches: Option<capabilities::EffectiveSwitches>,
+    ) -> DocumentSnapshot {
+        let owner = self.owner.clone().filter(|owner| owner.expires_at > now);
+        let lease_read_only =
+            matches!((client_id, &owner), (Some(client), Some(owner)) if owner.client_id != client);
+        let switch_reason = switches.as_ref().and_then(|item| {
+            self.switches
+                .read_block_reason(self.format)
+                .or_else(|| item.read_only_reason.clone())
+        });
+        // Read-only rollout (edit disabled) blocks writes without blocking
+        // read-only viewing; a disabled read switch is a separate gate applied
+        // by callers before serving bytes.
+        let read_only = lease_read_only || switch_reason.is_some();
         let text = match self.format {
             DocumentFormat::Text => std::str::from_utf8(&self.view).ok().map(str::to_owned),
             _ => None,
@@ -624,6 +1096,9 @@ impl DocumentSession {
             blocks,
             conflict_copy: None,
             size: self.view.len(),
+            backend: self.backend,
+            read_only_reason: switch_reason.or_else(|| self.read_only_reason()),
+            switches,
         }
     }
 }
@@ -659,12 +1134,19 @@ pub struct DocumentStore {
     oplog: Option<oplog::OpLogStore>,
     leases: Option<leases::LeaseStore>,
     notifier: Option<DocumentNotifier>,
+    engine: Option<Arc<dyn txn::NodeEngine>>,
+    /// P5 per-format rollout switches (env + config file, re-read per check).
+    switches: OfficeSwitches,
+    /// P5 rollback log (newest last): backend transitions, draft pinning,
+    /// recovery copies. Persisted when configured with `with_rollbacks`.
+    rollbacks: Mutex<p5::RollbackLog>,
     #[cfg(test)]
     save_write_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 impl DocumentStore {
     pub fn new(files: Arc<Files>) -> Self {
+        let rollbacks = p5::RollbackLog::new(files.id.clone());
         Self {
             workspace_id: files.id.clone(),
             files,
@@ -674,9 +1156,40 @@ impl DocumentStore {
             oplog: None,
             leases: None,
             notifier: None,
+            engine: None,
+            switches: OfficeSwitches::from_env(),
+            rollbacks: Mutex::new(rollbacks),
             #[cfg(test)]
             save_write_hook: Mutex::new(None),
         }
+    }
+
+    /// Persist the P5 rollback log under the given directory (one JSON per
+    /// workspace; older P1–P4 installs simply start with an empty log).
+    pub fn with_rollbacks(mut self, root: PathBuf) -> Self {
+        let log = p5::RollbackLog::new(self.workspace_id.clone()).with_root(root);
+        self.rollbacks = Mutex::new(log);
+        self
+    }
+
+    /// Configure the P5 rollout switch store (config file path). Without this
+    /// the store reads env overrides plus ~/.harness/office-capabilities.json.
+    pub fn with_switches(mut self, switches: OfficeSwitches) -> Self {
+        self.switches = switches;
+        self
+    }
+
+    /// Whether the restricted Node engine reports a usable runtime. Used by
+    /// the rollout default-backend decision (enabled writeback degrades to the
+    /// legacy Rust path when the runtime is missing).
+    pub fn node_available(&self) -> bool {
+        self.engine
+            .as_deref()
+            .is_some_and(|engine| engine.status().available)
+    }
+
+    pub fn switches(&self) -> &OfficeSwitches {
+        &self.switches
     }
 
     /// Enable recovery draft persistence under the given workspace draft directory.
@@ -704,6 +1217,10 @@ impl DocumentStore {
     pub fn with_notifier(mut self, notifier: DocumentNotifier) -> Self {
         self.notifier = Some(notifier);
         self
+    }
+
+    pub fn node_engine(&self) -> Option<&dyn txn::NodeEngine> {
+        self.engine.as_deref()
     }
 
     pub fn workspace_id(&self) -> &str {
@@ -778,7 +1295,9 @@ impl DocumentStore {
     /// newly created files).
     pub fn record_editor_change(&self, path: &str, prior: Option<Vec<u8>>) {
         let mut prior = prior.filter(|bytes| bytes.len() <= MAX_EDITOR_FILE_BASELINE);
-        let Ok(mut edits) = self.edits.lock() else { return };
+        let Ok(mut edits) = self.edits.lock() else {
+            return;
+        };
         if edits.entries.contains_key(path) {
             return;
         }
@@ -859,10 +1378,7 @@ impl DocumentStore {
         if let Some(store) = &self.leases {
             store.read(&session.doc_id, now)
         } else {
-            session
-                .owner
-                .clone()
-                .filter(|owner| owner.expires_at > now)
+            session.owner.clone().filter(|owner| owner.expires_at > now)
         }
     }
 
@@ -985,7 +1501,9 @@ impl DocumentStore {
     }
 
     fn notify(&self, kind: &str, session: &DocumentSession, origin: &str) {
-        let Some(notifier) = &self.notifier else { return };
+        let Some(notifier) = &self.notifier else {
+            return;
+        };
         notifier(DocumentNotice {
             kind: kind.to_owned(),
             doc_id: session.doc_id.clone(),
@@ -1006,7 +1524,14 @@ impl DocumentStore {
 
     fn sync_draft(&self, session: &DocumentSession) {
         let Some(store) = &self.drafts else { return };
-        if session.dirty && !session.staged_ops.is_empty() {
+        let has_pending = !session.pending.is_empty();
+        if (session.dirty && !session.staged_ops.is_empty()) || has_pending {
+            let mut snapshots: Vec<(String, Vec<u8>)> = session
+                .snapshots
+                .iter()
+                .map(|(digest, bytes)| (digest.clone(), bytes.clone()))
+                .collect();
+            snapshots.sort_by(|a, b| a.0.cmp(&b.0));
             let draft = drafts::Draft {
                 doc_id: session.doc_id.clone(),
                 path: session.path.clone(),
@@ -1016,6 +1541,9 @@ impl DocumentStore {
                 updated_at: now_ms(),
                 ops: session.staged_ops.clone(),
                 base: session.base.clone(),
+                view: (session.dirty || has_pending).then(|| session.view.clone()),
+                snapshots,
+                txn: self.txn_state(session),
             };
             let _ = store.save(&draft);
         } else {
@@ -1117,15 +1645,54 @@ impl DocumentStore {
         if derived.as_str() != doc_id {
             return Err(DocError::NotFound("草稿不属于当前工作区".into()));
         }
-        validate_bytes(format, &draft.path, &draft.base)?;
+        // Recovery never touches the original file on disk. When a draft
+        // baseline/view cannot be verified or parsed, keep the original and
+        // write the unreadable bytes to a sibling recovery copy first.
+        let recovery = |bytes: &[u8], why: &str| -> DocError {
+            match p5::write_recovery_copy(&self.files, &draft.path, bytes, now_ms()) {
+                Ok(copy) => {
+                    DocError::InvalidInput(format!("{why}；原件未改动，恢复副本已写入 {copy}"))
+                }
+                Err(error) => DocError::InvalidInput(format!(
+                    "{why}；原件未改动，但恢复副本写入失败: {}",
+                    error.message()
+                )),
+            }
+        };
         if files::digest(&draft.base) != draft.base_revision {
-            return Err(DocError::InvalidInput("草稿基线校验失败".into()));
+            return Err(recovery(&draft.base, "草稿基线摘要校验失败"));
         }
-        let mut view = draft.base.clone();
-        for op in &draft.ops {
-            view = apply_kind(format, &draft.path, view, &op.kind)?;
+        if let Err(error) = validate_bytes(format, &draft.path, &draft.base) {
+            return Err(recovery(
+                &draft.base,
+                &format!("草稿基线无法读取: {}", error.message()),
+            ));
         }
-        validate_bytes(format, &draft.path, &view)?;
+        // Recovery prefers the verified snapshot bytes; only legacy drafts
+        // without a stored view re-run the ops.
+        let view = if let Some(stored) = draft.view.clone() {
+            if files::digest(&stored) != draft.view_revision {
+                return Err(recovery(&stored, "草稿快照摘要校验失败"));
+            }
+            stored
+        } else {
+            let mut view = draft.base.clone();
+            for op in &draft.ops {
+                view = apply_kind(format, &draft.path, view, &op.kind).map_err(|error| {
+                    recovery(
+                        &draft.base,
+                        &format!("草稿操作日志无法恢复: {}", error.message()),
+                    )
+                })?;
+            }
+            view
+        };
+        if let Err(error) = validate_bytes(format, &draft.path, &view) {
+            return Err(recovery(
+                &view,
+                &format!("草稿视图无法读取: {}", error.message()),
+            ));
+        }
         let view_revision = files::digest(&view);
         let disk_current = match self.files.read(&draft.path, MAX_BYTES) {
             Ok(bytes) => files::digest(&bytes),
@@ -1144,6 +1711,17 @@ impl DocumentStore {
         };
         let mut seen_ops = self.seen_op_ids(doc_id);
         seen_ops.extend(draft.ops.iter().map(|op| op.op_id.clone()));
+        let snapshots: HashMap<String, Vec<u8>> = draft.snapshots.iter().cloned().collect();
+        let candidates_bytes: HashMap<String, Vec<u8>> = draft
+            .txn
+            .pending
+            .iter()
+            .filter_map(|pending| {
+                snapshots
+                    .get(&pending.candidate_digest)
+                    .map(|bytes| (pending.candidate_digest.clone(), bytes.clone()))
+            })
+            .collect();
         let restored = DocumentSession {
             workspace_id: self.workspace_id.clone(),
             doc_id: doc_id.to_owned(),
@@ -1163,6 +1741,20 @@ impl DocumentStore {
             view,
             base: draft.base.clone(),
             seen_ops,
+            backend: draft
+                .txn
+                .backend
+                .unwrap_or(capabilities::WriteBackend::Rust),
+            pending: draft.txn.pending.clone(),
+            candidates_bytes,
+            snapshots,
+            versions: draft.txn.versions.clone(),
+            redo_stack: draft.txn.redo_stack.clone(),
+            version_counter: draft.txn.version_counter,
+            current_version: draft.txn.current_version.clone(),
+            committed_results: HashMap::new(),
+            switches: self.switches.clone(),
+            node_runtime_available: self.node_available(),
         };
         let existing = self
             .sessions
@@ -1216,8 +1808,189 @@ impl DocumentStore {
         Ok(session.path.clone())
     }
 
+    /// Version-bound PPTX diagnosis input. With an open session this is the
+    /// session view (never the stale disk copy); without one it reads the file.
+    /// A revision mismatch is reported as `stale` with an empty request match,
+    /// so an old report can never be applied to a newer version.
+    pub fn diagnostic_view(
+        &self,
+        doc_id: Option<&str>,
+        path: &str,
+        revision: &str,
+    ) -> Result<DiagnosticView, DocError> {
+        if !self.switches.audit_allowed(DocumentFormat::Pptx) {
+            let switch = self
+                .switches
+                .state(DocumentFormat::Pptx, rollout::Capability::Audit);
+            return Err(DocError::ReadOnly(format!(
+                "PPTX 诊断/校核已被开关停用（{}）",
+                switch.reason
+            )));
+        }
+        let session_id = match doc_id {
+            Some(id) => Some(id.to_owned()),
+            None => DocumentId::derive(self.workspace_id(), path)
+                .ok()
+                .map(|id| id.0),
+        };
+        let handle = session_id.as_deref().and_then(|id| self.handle(id).ok());
+        if let Some(handle) = handle {
+            let session = Self::lock_session(&handle)?;
+            if session.format != DocumentFormat::Pptx {
+                return Err(DocError::InvalidInput("仅 PPTX 支持演示文稿诊断".into()));
+            }
+            let requested = (!revision.is_empty()).then(|| revision.to_owned());
+            let stale = requested
+                .as_deref()
+                .is_some_and(|value| value != session.view_revision);
+            return Ok(DiagnosticView {
+                bytes: session.view.clone(),
+                base: Some(session.base.clone()),
+                revision: session.view_revision.clone(),
+                disk_revision: session.disk_revision.clone(),
+                stale,
+                requested_revision: requested,
+            });
+        }
+        let path = normalize_path(path)?;
+        let bytes = self
+            .files
+            .read(&path, MAX_BYTES)
+            .map_err(|e| map_read_error(&e, &path))?;
+        let revision_now = files::digest(&bytes);
+        let requested = (!revision.is_empty()).then(|| revision.to_owned());
+        let stale = requested
+            .as_deref()
+            .is_some_and(|value| value != revision_now);
+        Ok(DiagnosticView {
+            bytes,
+            base: None,
+            revision: revision_now.clone(),
+            disk_revision: revision_now,
+            stale,
+            requested_revision: requested,
+        })
+    }
+
+    /// Read-only XLSX view source for the grid: the current session view (or
+    /// disk bytes when no session is open), plus the revision it represents
+    /// and whether the caller's requested revision is stale.
+    pub fn xlsx_view_source(
+        &self,
+        doc_id: Option<&str>,
+        path: &str,
+        revision: &str,
+    ) -> Result<XlsxViewSource, DocError> {
+        self.view_source_for(DocumentFormat::Xlsx, doc_id, path, revision)
+    }
+
+    /// Read-only view source (bytes + revision) for a session/disk document of
+    /// the expected Office format. Used by the XLSX grid and DOCX Word view.
+    pub fn view_source_for(
+        &self,
+        format: DocumentFormat,
+        doc_id: Option<&str>,
+        path: &str,
+        revision: &str,
+    ) -> Result<XlsxViewSource, DocError> {
+        let label = match format {
+            DocumentFormat::Xlsx => "XLSX",
+            DocumentFormat::Docx => "DOCX",
+            _ => "Office",
+        };
+        if !self.switches.preview_allowed(format) {
+            let switch = self.switches.state(format, rollout::Capability::Preview);
+            return Err(DocError::ReadOnly(format!(
+                "{} 预览已被开关停用（{}）",
+                switch.format, switch.reason
+            )));
+        }
+        let session_id = match doc_id {
+            Some(id) => Some(id.to_owned()),
+            None => DocumentId::derive(self.workspace_id(), path)
+                .ok()
+                .map(|id| id.0),
+        };
+        let handle = session_id.as_deref().and_then(|id| self.handle(id).ok());
+        if let Some(handle) = handle {
+            let session = Self::lock_session(&handle)?;
+            if session.format != format {
+                return Err(DocError::InvalidInput(format!("仅 {label} 支持该只读视图")));
+            }
+            let requested = (!revision.is_empty()).then(|| revision.to_owned());
+            let stale = requested
+                .as_deref()
+                .is_some_and(|value| value != session.view_revision);
+            return Ok(XlsxViewSource {
+                bytes: session.view.clone(),
+                revision: session.view_revision.clone(),
+                disk_revision: session.disk_revision.clone(),
+                base_revision: session.disk_revision.clone(),
+                stale,
+                requested_revision: requested,
+            });
+        }
+        let path = normalize_path(path)?;
+        if DocumentFormat::from_path(&path)? != format {
+            return Err(DocError::InvalidInput(format!("仅 {label} 支持该只读视图")));
+        }
+        let bytes = self
+            .files
+            .read(&path, MAX_BYTES)
+            .map_err(|e| map_read_error(&e, &path))?;
+        let revision_now = files::digest(&bytes);
+        let requested = (!revision.is_empty()).then(|| revision.to_owned());
+        let stale = requested
+            .as_deref()
+            .is_some_and(|value| value != revision_now);
+        Ok(XlsxViewSource {
+            bytes,
+            revision: revision_now.clone(),
+            disk_revision: revision_now.clone(),
+            base_revision: revision_now,
+            stale,
+            requested_revision: requested,
+        })
+    }
+
     /// Read-only snapshot of an open session's current view (no disk sync).
-    pub fn snapshot(&self, doc_id: &str, client_id: Option<&str>) -> Result<DocumentSnapshot, DocError> {
+    pub fn presentation_view(&self, path: &str, revision: &str) -> Result<Vec<u8>, DocError> {
+        if !self.switches.preview_allowed(DocumentFormat::Pptx) {
+            let switch = self
+                .switches
+                .state(DocumentFormat::Pptx, rollout::Capability::Preview);
+            return Err(DocError::ReadOnly(format!(
+                "PPTX 预览已被开关停用（{}）",
+                switch.reason
+            )));
+        }
+        let id = DocumentId::derive(self.workspace_id(), path)?;
+        let handle = self.handle(id.as_str())?;
+        let session = Self::lock_session(&handle)?;
+        if session.format != DocumentFormat::Pptx || session.view_revision != revision {
+            return Err(DocError::InvalidInput("演示文稿版本已变化".into()));
+        }
+        Ok(session.view.clone())
+    }
+
+    /// Read-only bytes of an open session when its in-memory view matches
+    /// `revision`; returns `None` if no session is open or the revision moved.
+    pub fn session_bytes_for_revision(&self, path: &str, revision: &str) -> Option<Vec<u8>> {
+        let id = DocumentId::derive(self.workspace_id(), path).ok()?;
+        let handle = self.handle(id.as_str()).ok()?;
+        let session = Self::lock_session(&handle).ok()?;
+        if session.view_revision == revision && !session.view.is_empty() {
+            Some(session.view.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn snapshot(
+        &self,
+        doc_id: &str,
+        client_id: Option<&str>,
+    ) -> Result<DocumentSnapshot, DocError> {
         let handle = self.handle(doc_id)?;
         let mut session = Self::lock_session(&handle)?;
         let now = now_ms();
@@ -1252,6 +2025,13 @@ impl DocumentStore {
     pub fn open(&self, path: &str, client_id: Option<&str>) -> Result<DocumentSnapshot, DocError> {
         let path = normalize_path(path)?;
         let doc_id = DocumentId::derive(&self.workspace_id, &path)?;
+        let format = DocumentFormat::from_path(&path)?;
+        if let Some(reason) = self.switches.read_block_reason(format) {
+            return Err(DocError::ReadOnly(format!(
+                "{}（{}）",
+                reason.message, reason.code
+            )));
+        }
         let existing = self
             .sessions
             .lock()
@@ -1290,6 +2070,10 @@ impl DocumentStore {
             path.clone(),
             bytes,
         )?;
+        session.switches = self.switches.clone();
+        session.backend =
+            DocumentSession::initial_backend(&self.switches, format, self.node_available());
+        session.node_runtime_available = self.node_available();
         session.seen_ops = self.seen_op_ids(doc_id.as_str());
         let handle = Self::new_handle(session);
         {
@@ -1328,6 +2112,14 @@ impl DocumentStore {
         let handle = self.handle(doc_id)?;
         let mut session = Self::lock_session(&handle)?;
         let now = now_ms();
+        if let Some(reason) = session.effective_switches().read_only_reason {
+            return Err(DocError::ReadOnly(reason.message));
+        }
+        if let Some((false, Some(reason))) =
+            Some(self.switches.legacy_write_allowed(session.format))
+        {
+            return Err(DocError::ReadOnly(reason));
+        }
         let lease = self.check_owner(&session, client_id, now)?;
         let mut view = session.view.clone();
         let mut view_revision = session.view_revision.clone();
@@ -1356,6 +2148,31 @@ impl DocumentStore {
             if op.timestamp == 0 {
                 op.timestamp = now;
             }
+            // The legacy apply path is the Rust backend only; a Node session
+            // must write through the controlled transaction protocol so the
+            // capability table and candidate validation are enforced.
+            let op_name = txn::op_kind_name(&op.kind);
+            // The capability table is the shared contract for the Node backend.
+            // The legacy Rust path keeps its historical error codes (an op that
+            // does not apply to a format is invalid_input there, not unsupported).
+            // Capability contract: an op the table does not allow for this
+            // format/backend is rejected explicitly. Text files and
+            // replace_text keep the historical invalid_input from apply_kind.
+            let legacy_code = session.backend == capabilities::WriteBackend::Rust
+                && (session.format == DocumentFormat::Text || op_name == "replace_text");
+            if !legacy_code
+                && let Err(reason) = capabilities::support(session.format, session.backend, op_name)
+            {
+                return Err(DocError::Unsupported(format!(
+                    "后端 {} 不支持 {op_name}: {reason}",
+                    session.backend.as_str()
+                )));
+            }
+            if session.backend == capabilities::WriteBackend::Node {
+                return Err(DocError::Unsupported(format!(
+                    "该会话写入后端为受限 Node 引擎，请通过受控事务接口提交（当前动作 {op_name}）"
+                )));
+            }
             // Validation + transformation on local copies only.
             view = apply_kind(session.format, &session.path, view, &op.kind)?;
             view_revision = files::digest(&view);
@@ -1366,6 +2183,8 @@ impl DocumentStore {
         // Commit point: no fallible work below this line.
         self.commit_owner(&mut session, lease, client_id.is_some());
         if !new_ops.is_empty() || !session.dirty {
+            let prior_view = session.view.clone();
+            let prior_revision = session.view_revision.clone();
             session.view = view;
             session.view_revision = view_revision;
             session.staged_ops = staged;
@@ -1380,6 +2199,70 @@ impl DocumentStore {
             } else {
                 SaveState::Clean
             };
+            // Record manual edits as their own version so undo_last_ai can
+            // never revert a hand edit that followed an AI change.
+            if !new_ops.is_empty() {
+                let new_view = session.view.clone();
+                let new_revision = session.view_revision.clone();
+                session.snapshots.insert(prior_revision.clone(), prior_view);
+                session
+                    .snapshots
+                    .insert(new_revision.clone(), new_view.clone());
+                session.version_counter += 1;
+                let version = format!("v{}", session.version_counter);
+                let last = new_ops.last().cloned();
+                session.versions.push(txn::VersionRecord {
+                    version: version.clone(),
+                    parent: Some(prior_revision.clone()),
+                    op_id: last.as_ref().map(|op| op.op_id.clone()),
+                    timestamp: now,
+                    source: "manual".into(),
+                    actor: last.as_ref().map(|op| op.actor.clone()),
+                    summary: last
+                        .as_ref()
+                        .map(|op| oplog::summarize(&op.kind))
+                        .unwrap_or_else(|| "手动编辑".into()),
+                    undone: false,
+                    redo_of: None,
+                    digest: new_revision.clone(),
+                });
+                session.current_version = Some(version);
+                session.redo_stack.clear();
+                let summary = txn::CandidateSummary {
+                    op_id: new_ops
+                        .last()
+                        .map(|op| op.op_id.clone())
+                        .unwrap_or_default(),
+                    base_revision: prior_revision,
+                    candidate_revision: new_revision.clone(),
+                    candidate_digest: new_revision,
+                    expires_at: 0,
+                    created_at: now,
+                    source: "manual".into(),
+                    actor: new_ops
+                        .last()
+                        .map(|op| op.actor.clone())
+                        .unwrap_or_default(),
+                    backend: session.backend,
+                    ops: new_ops.clone(),
+                    selection: None,
+                    allowed_ops: Vec::new(),
+                    affected: Vec::new(),
+                    diff: txn::CandidateDiff::default(),
+                    scope: None,
+                    expired: false,
+                    replay: false,
+                    formulas: None,
+                    engine: None,
+                    cells: None,
+                };
+                for op in &new_ops {
+                    session
+                        .committed_results
+                        .insert(op.op_id.clone(), summary.clone());
+                }
+                session.prune_versions();
+            }
             self.sync_draft(&session);
             if !new_ops.is_empty() {
                 self.persist_ops(&session.doc_id, &session.path, &new_ops);
@@ -1534,30 +2417,28 @@ impl DocumentStore {
         let now = now_ms();
         self.refresh_owner(&mut session, now);
         match action {
-            LeaseAction::Acquire | LeaseAction::Renew => {
-                match self.active_owner(&session, now) {
-                    Some(owner) if owner.client_id == client_id => {
-                        let renewed = OwnerLease {
-                            client_id: client_id.to_owned(),
-                            expires_at: now + OWNER_LEASE_TTL_MS,
-                        };
-                        self.commit_owner(&mut session, Some(renewed), true);
-                    }
-                    Some(owner) => {
-                        return Err(DocError::LeaseConflict {
-                            doc_id: session.doc_id.clone(),
-                            owner,
-                        });
-                    }
-                    None => {
-                        let lease = OwnerLease {
-                            client_id: client_id.to_owned(),
-                            expires_at: now + OWNER_LEASE_TTL_MS,
-                        };
-                        self.commit_owner(&mut session, Some(lease), true);
-                    }
+            LeaseAction::Acquire | LeaseAction::Renew => match self.active_owner(&session, now) {
+                Some(owner) if owner.client_id == client_id => {
+                    let renewed = OwnerLease {
+                        client_id: client_id.to_owned(),
+                        expires_at: now + OWNER_LEASE_TTL_MS,
+                    };
+                    self.commit_owner(&mut session, Some(renewed), true);
                 }
-            }
+                Some(owner) => {
+                    return Err(DocError::LeaseConflict {
+                        doc_id: session.doc_id.clone(),
+                        owner,
+                    });
+                }
+                None => {
+                    let lease = OwnerLease {
+                        client_id: client_id.to_owned(),
+                        expires_at: now + OWNER_LEASE_TTL_MS,
+                    };
+                    self.commit_owner(&mut session, Some(lease), true);
+                }
+            },
             LeaseAction::Release => self.release_owner_lease(&mut session, client_id),
             LeaseAction::Takeover => {
                 let lease = OwnerLease {
@@ -1726,15 +2607,12 @@ impl DocumentStore {
                     }
                     Err(error) if files::is_exists(&error) => continue,
                     Err(error) => {
-                        return Err(DocError::Internal(format!(
-                            "无法创建冲突副本: {error}"
-                        )))
+                        return Err(DocError::Internal(format!("无法创建冲突副本: {error}")));
                     }
                 }
             }
-            let backup = backup.ok_or_else(|| {
-                DocError::Internal("无法创建冲突副本: 同名副本过多".into())
-            })?;
+            let backup = backup
+                .ok_or_else(|| DocError::Internal("无法创建冲突副本: 同名副本过多".into()))?;
             conflict_copy = Some(backup);
             Some(files::digest(&disk))
         } else {
@@ -1742,9 +2620,9 @@ impl DocumentStore {
         };
         let prior_edit = (session.base.len() <= 2 * 1024 * 1024).then(|| session.base.clone());
         let write_path = session.path.clone();
-        let write_result = self
-            .files
-            .write(&write_path, &session.view, expected_revision.as_deref());
+        let write_result =
+            self.files
+                .write(&write_path, &session.view, expected_revision.as_deref());
         match write_result {
             Ok(()) => {
                 let revision = files::digest(&session.view);
@@ -1813,9 +2691,7 @@ impl DocumentStore {
         let now = now_ms();
         self.ensure_owner(&mut session, client_id, now)?;
         if target == session.path {
-            return Err(DocError::InvalidInput(
-                "另存路径不能与当前文件相同".into(),
-            ));
+            return Err(DocError::InvalidInput("另存路径不能与当前文件相同".into()));
         }
         validate_view_for_write(&session)?;
         match self.files.write(&target, &session.view, None) {
@@ -1839,12 +2715,19 @@ impl DocumentStore {
         self.drop_draft(&old_doc_id);
         let new_doc_id = DocumentId::derive(&self.workspace_id, &target)?;
         self.drop_draft(new_doc_id.as_str());
-        let fresh = DocumentSession::new(
+        let mut fresh = DocumentSession::new(
             self.workspace_id.clone(),
             new_doc_id.as_str().to_owned(),
             target.clone(),
             bytes,
         )?;
+        fresh.switches = self.switches.clone();
+        fresh.node_runtime_available = self.node_available();
+        fresh.backend = DocumentSession::initial_backend(
+            &self.switches,
+            DocumentFormat::from_path(&target)?,
+            self.node_available(),
+        );
         let handle = Self::new_handle(fresh);
         {
             let mut map = self
@@ -1916,6 +2799,527 @@ impl DocumentStore {
         self.drop_draft(doc_id.as_str());
         self.drop_oplog(doc_id.as_str());
         self.remove_lease_file(doc_id.as_str());
+    }
+
+    // ---------- P5: rollout switches, publication status, rollback ----------
+
+    /// Effective per-format switch matrix (admin read-only view).
+    pub fn switches_matrix(&self) -> rollout::EffectiveMatrix {
+        self.switches.matrix()
+    }
+
+    /// Full Office rollout status: switch matrix, per-format effective
+    /// switches + reasons, Node runtime availability, rollback log and
+    /// upgrade/downgrade compatibility notes.
+    pub fn office_status(&self) -> serde_json::Value {
+        let matrix = self.switches.matrix();
+        let node_available = self.node_available();
+        let mut formats = serde_json::Map::new();
+        for (name, format) in [
+            ("pptx", DocumentFormat::Pptx),
+            ("xlsx", DocumentFormat::Xlsx),
+            ("docx", DocumentFormat::Docx),
+        ] {
+            let effective = capabilities::EffectiveSwitches::from_switches_with_runtime(
+                format,
+                false,
+                &self.switches,
+                node_available,
+            );
+            formats.insert(name.into(), serde_json::json!(effective));
+        }
+        let node_reason = if node_available {
+            None
+        } else {
+            txn::engine_status_pub(self.engine.as_deref()).reason
+        };
+        serde_json::json!({
+            "schema": "harness-office-status/1",
+            "node_runtime_available": node_available,
+            "node_runtime_reason": node_reason,
+            "formats": formats,
+            "matrix": matrix,
+            "rollbacks": self.rollback_records(),
+            "compatibility": p5::compatibility_note(),
+        })
+    }
+
+    /// Persist a switch override into the config file (or remove it).
+    /// Environment variables still win and are reported in `source`.
+    pub fn set_switch(
+        &self,
+        format: &str,
+        capability: &str,
+        state: Option<SwitchState>,
+        remove: bool,
+    ) -> Result<serde_json::Value, DocError> {
+        let updated = self
+            .switches
+            .set_config(format, capability, state, remove)?;
+        Ok(serde_json::json!({
+            "updated": updated,
+            "status": self.office_status(),
+        }))
+    }
+
+    pub fn rollback_records(&self) -> Vec<p5::RollbackRecord> {
+        self.rollbacks
+            .lock()
+            .map(|log| log.records())
+            .unwrap_or_default()
+    }
+
+    fn push_rollback(&self, record: p5::RollbackRecord) {
+        if let Ok(mut log) = self.rollbacks.lock() {
+            log.push(record);
+        }
+    }
+
+    /// Pin the current session draft (verified bytes + txn state) before a
+    /// rollback/switch so the work can always be recovered. Even a clean
+    /// session gets a verified draft pinned during the transition.
+    fn pin_session_draft(&self, session: &DocumentSession) -> Option<String> {
+        let store = self.drafts.as_ref()?;
+        let snapshots: Vec<(String, Vec<u8>)> = session
+            .snapshots
+            .iter()
+            .map(|(digest, bytes)| (digest.clone(), bytes.clone()))
+            .collect();
+        let draft = drafts::Draft {
+            doc_id: session.doc_id.clone(),
+            path: session.path.clone(),
+            format: session.format,
+            base_revision: session.disk_revision.clone(),
+            view_revision: session.view_revision.clone(),
+            updated_at: now_ms(),
+            ops: session.staged_ops.clone(),
+            base: session.base.clone(),
+            view: Some(session.view.clone()),
+            snapshots,
+            txn: self.txn_state(session),
+        };
+        store.save(&draft).ok().map(|_| session.doc_id.clone())
+    }
+
+    /// Roll back a single open session to the legacy Rust write backend.
+    ///
+    /// * Active sessions (unsaved edits or pending candidates) are never
+    ///   switched: the current draft is pinned and the call reports
+    ///   `refused_active` so the user can save/discard and retry.
+    /// * The current draft is pinned first; the view bytes are verified for
+    ///   readability; an unreadable snapshot leaves the original untouched and
+    ///   writes a sibling recovery copy.
+    /// * The session is then reopened from the readable disk bytes on the
+    ///   legacy backend (version history kept), never overwriting the original.
+    pub fn rollback_session(
+        &self,
+        doc_id: &str,
+        client_id: Option<&str>,
+    ) -> Result<p5::RollbackOutcome, DocError> {
+        let handle = self.handle(doc_id)?;
+        let mut session = Self::lock_session(&handle)?;
+        let now = now_ms();
+        let mut outcome = p5::RollbackOutcome::new(
+            p5::RollbackAction::LegacyBackend,
+            "当前已是旧 Rust 写入后端，无需回滚",
+        );
+        outcome.doc_id = Some(session.doc_id.clone());
+        outcome.path = Some(session.path.clone());
+        outcome.format = Some(rollout::format_name(session.format).into());
+        if session.backend == capabilities::WriteBackend::Rust {
+            outcome.ok = true;
+            outcome.recovery_hint = "当前会话使用旧 Rust 写入后端；无需回滚。".into();
+            outcome.snapshot = Some(session.snapshot(client_id, now));
+            return Ok(outcome);
+        }
+        let format = session.format;
+        let path = session.path.clone();
+        let active = session.dirty || !session.staged_ops.is_empty() || !session.pending.is_empty();
+        if active {
+            let pinned = self.pin_session_draft(&session);
+            // syncing a clean-but-pending session also writes the draft.
+            self.sync_draft(&session);
+            let reason = if session.dirty || !session.staged_ops.is_empty() {
+                "会话有未保存的修改，禁止在活跃会话中切换写入器；请先保存或放弃修改后重试"
+            } else {
+                "会话有待确认的候选修改，禁止在活跃会话中切换写入器；请先接受或拒绝候选后重试"
+            };
+            outcome.message = reason.into();
+            outcome.recovery_hint = format!(
+                "已固化当前草稿{}；未切换写入后端（仍为受限 Node 引擎），原件未改动。",
+                pinned
+                    .as_ref()
+                    .map(|id| format!("（草稿 {id}）"))
+                    .unwrap_or_default()
+            );
+            let record = p5::RollbackRecord {
+                id: format!("rb-{}", now),
+                timestamp: now,
+                action: p5::RollbackAction::LegacyBackend,
+                format: rollout::format_name(format).into(),
+                path: Some(path),
+                doc_id: Some(session.doc_id.clone()),
+                from_backend: Some(capabilities::WriteBackend::Node),
+                to_backend: Some(capabilities::WriteBackend::Node),
+                revision: Some(session.view_revision.clone()),
+                pinned_draft: pinned,
+                recovery_copy: None,
+                reopened: false,
+                reason: reason.into(),
+                refused_active: true,
+            };
+            outcome.record = Some(record.clone());
+            drop(session);
+            self.push_rollback(record);
+            return Ok(outcome);
+        }
+        // Verify the current session view before switching/reopening.
+        let view_ok = files::digest(&session.view) == session.view_revision
+            && validate_bytes(format, &session.path, &session.view).is_ok();
+        if !view_ok {
+            let copy = p5::write_recovery_copy(&self.files, &session.path, &session.view, now).ok();
+            let recovery_copy = copy.clone();
+            let message = format!(
+                "当前会话快照无法恢复/校验，未切换写入后端；原件已保留{}",
+                copy.as_ref()
+                    .map(|path| format!("，已写入恢复副本 {path}"))
+                    .unwrap_or_else(|| "，恢复副本写入失败".into())
+            );
+            outcome.message = message.clone();
+            outcome.recovery_copy = recovery_copy.clone();
+            outcome.recovery_hint = message.clone();
+            let record = p5::RollbackRecord {
+                id: format!("rb-{}", now),
+                timestamp: now,
+                action: p5::RollbackAction::LegacyBackend,
+                format: rollout::format_name(format).into(),
+                path: Some(session.path.clone()),
+                doc_id: Some(session.doc_id.clone()),
+                from_backend: Some(capabilities::WriteBackend::Node),
+                to_backend: Some(capabilities::WriteBackend::Node),
+                revision: Some(session.view_revision.clone()),
+                pinned_draft: None,
+                recovery_copy: recovery_copy.clone(),
+                reopened: false,
+                reason: message,
+                refused_active: false,
+            };
+            outcome.record = Some(record.clone());
+            drop(session);
+            self.push_rollback(record);
+            return Ok(outcome);
+        }
+        // The legacy Rust backend must be allowed by switches and capabilities.
+        if let Err(reason) = self.switches.backend_transition(
+            format,
+            capabilities::WriteBackend::Node,
+            capabilities::WriteBackend::Rust,
+            false,
+        ) {
+            outcome.message = reason.clone();
+            outcome.recovery_hint = format!("{reason}；未切换写入后端，原件未改动。");
+            let record = p5::RollbackRecord {
+                id: format!("rb-{}", now),
+                timestamp: now,
+                action: p5::RollbackAction::LegacyBackend,
+                format: rollout::format_name(format).into(),
+                path: Some(session.path.clone()),
+                doc_id: Some(session.doc_id.clone()),
+                from_backend: Some(capabilities::WriteBackend::Node),
+                to_backend: Some(capabilities::WriteBackend::Node),
+                revision: Some(session.view_revision.clone()),
+                pinned_draft: None,
+                recovery_copy: None,
+                reopened: false,
+                reason,
+                refused_active: false,
+            };
+            outcome.record = Some(record.clone());
+            drop(session);
+            self.push_rollback(record);
+            return Ok(outcome);
+        }
+        let caps = capabilities::capabilities_with(
+            format,
+            capabilities::WriteBackend::Rust,
+            Some(&self.switches),
+            false,
+        );
+        if caps.allowed_ops.is_empty() {
+            let reason = caps
+                .unsupported_ops
+                .first()
+                .map(|item| item.reason.clone())
+                .unwrap_or_else(|| "旧 Rust 写入后端不可用".into());
+            outcome.message = reason.clone();
+            outcome.recovery_hint = format!("{reason}；未切换写入后端，原件未改动。");
+            return Ok(outcome);
+        }
+        // Pin the draft before switching, then reopen from verified disk bytes.
+        let pinned = self.pin_session_draft(&session);
+        let disk_bytes = match self.files.read(&session.path, MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let reason = format!(
+                    "重开会话失败（无法读取原件）: {}；原件未改动，草稿{}",
+                    error,
+                    pinned
+                        .as_ref()
+                        .map(|id| format!("已固化（{id}）"))
+                        .unwrap_or_else(|| "未能固化".into())
+                );
+                outcome.message = reason.clone();
+                outcome.pinned_draft = pinned;
+                outcome.recovery_hint = reason;
+                return Ok(outcome);
+            }
+        };
+        if let Err(error) = validate_bytes(format, &session.path, &disk_bytes) {
+            let copy = p5::write_recovery_copy(&self.files, &session.path, &session.view, now).ok();
+            let reason = format!(
+                "重开会话失败（原件无法读取）: {}；原件未改动{}，草稿{}",
+                error.message(),
+                copy.as_ref()
+                    .map(|path| format!("，恢复副本 {path}"))
+                    .unwrap_or_default(),
+                pinned
+                    .as_ref()
+                    .map(|id| format!("已固化（{id}）"))
+                    .unwrap_or_else(|| "未能固化".into())
+            );
+            outcome.message = reason.clone();
+            outcome.pinned_draft = pinned;
+            outcome.recovery_copy = copy;
+            outcome.recovery_hint = reason;
+            return Ok(outcome);
+        }
+        let old_revision = session.view_revision.clone();
+        let disk_revision = files::digest(&disk_bytes);
+        let owner = session.owner.clone();
+        let mut fresh = DocumentSession::new(
+            self.workspace_id.clone(),
+            session.doc_id.clone(),
+            session.path.clone(),
+            disk_bytes,
+        )?;
+        fresh.switches = self.switches.clone();
+        fresh.node_runtime_available = self.node_available();
+        fresh.backend = capabilities::WriteBackend::Rust;
+        fresh.versions = std::mem::take(&mut session.versions);
+        fresh.snapshots = std::mem::take(&mut session.snapshots);
+        fresh.version_counter = session.version_counter;
+        fresh.current_version = session.current_version.clone();
+        fresh.redo_stack = std::mem::take(&mut session.redo_stack);
+        fresh.seen_ops = self.seen_op_ids(&session.doc_id);
+        fresh.owner = owner;
+        *session = fresh;
+        // Reopen notification; the draft remains pinned for recovery if the
+        // user closes before deciding, and is cleared by the next clean save.
+        self.notify("document_reopened", &session, "rollback");
+        let snapshot = session.snapshot(client_id, now);
+        outcome.ok = true;
+        outcome.message = format!(
+            "已回滚到旧 Rust 写入后端并重新打开会话（{} → {}）",
+            old_revision, disk_revision
+        );
+        outcome.recovery_hint = format!(
+            "会话已使用旧 Rust 写入后端重开；切换前草稿{}；可继续只读查看或编辑保存。",
+            pinned
+                .as_ref()
+                .map(|id| format!("已固化（{id}）"))
+                .unwrap_or_else(|| "未能固化".into())
+        );
+        outcome.pinned_draft = pinned.clone();
+        outcome.snapshot = Some(snapshot);
+        let record = p5::RollbackRecord {
+            id: format!("rb-{}", now),
+            timestamp: now,
+            action: p5::RollbackAction::LegacyBackend,
+            format: rollout::format_name(format).into(),
+            path: Some(session.path.clone()),
+            doc_id: Some(session.doc_id.clone()),
+            from_backend: Some(capabilities::WriteBackend::Node),
+            to_backend: Some(capabilities::WriteBackend::Rust),
+            revision: Some(disk_revision),
+            pinned_draft: pinned,
+            recovery_copy: None,
+            reopened: true,
+            reason: "用户/管理员回滚到旧 Rust 写入后端".into(),
+            refused_active: false,
+        };
+        outcome.record = Some(record.clone());
+        drop(session);
+        self.push_rollback(record);
+        Ok(outcome)
+    }
+
+    /// Format-level rollback: disable the restricted Node writeback for the
+    /// format in the config file, then roll back every open session of that
+    /// format to the legacy Rust backend (active sessions are refused with
+    /// their drafts pinned). Returns per-session outcomes and recovery hints.
+    pub fn rollback_format(
+        &self,
+        format_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<p5::RollbackOutcome, DocError> {
+        let format_name = format_name.trim().to_ascii_lowercase();
+        let format = match format_name.as_str() {
+            "pptx" => DocumentFormat::Pptx,
+            "xlsx" => DocumentFormat::Xlsx,
+            "docx" => DocumentFormat::Docx,
+            other => {
+                return Err(DocError::InvalidInput(format!(
+                    "未知格式: {other}（可用 pptx/xlsx/docx）"
+                )));
+            }
+        };
+        let mut outcome = p5::RollbackOutcome::new(
+            p5::RollbackAction::DisableNodeWriteback,
+            format!("已按格式 {format_name} 回滚到旧 Rust 写入后端"),
+        );
+        outcome.format = Some(format_name.clone());
+        // Persist writeback=disabled for the format (env overrides still win
+        // and are reported below).
+        let config_result = self.switches.set_config(
+            &format_name,
+            rollout::Capability::Writeback.as_str(),
+            Some(SwitchState::Disabled),
+            false,
+        );
+        let mut config_note = String::new();
+        match &config_result {
+            Ok(updated) => {
+                if updated.state != SwitchState::Disabled {
+                    config_note = format!(
+                        "配置已写入，但环境变量仍覆盖为 {}（{}）",
+                        updated.label, updated.reason
+                    );
+                }
+            }
+            Err(error) => {
+                config_note = format!("配置写入失败: {}", error.message());
+            }
+        }
+        let doc_ids: Vec<String> = match self.sessions.lock() {
+            Ok(map) => map
+                .values()
+                .filter_map(|handle| {
+                    handle
+                        .session
+                        .lock()
+                        .ok()
+                        .map(|session| (session.doc_id.clone(), session.format))
+                })
+                .filter(|(_, session_format)| *session_format == format)
+                .map(|(doc_id, _)| doc_id)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut all_ok = config_result.is_ok() && config_note.is_empty();
+        for doc_id in doc_ids {
+            match self.rollback_session(&doc_id, client_id) {
+                Ok(session_outcome) => {
+                    if !session_outcome.ok {
+                        all_ok = false;
+                    }
+                    let record = session_outcome.record.as_ref();
+                    let session_summary = p5::RollbackSessionOutcome {
+                        doc_id: doc_id.clone(),
+                        path: session_outcome.path.clone().unwrap_or_default(),
+                        backend_before: record
+                            .and_then(|record| record.from_backend)
+                            .unwrap_or(capabilities::WriteBackend::Rust),
+                        backend_after: record
+                            .and_then(|record| record.to_backend)
+                            .unwrap_or(capabilities::WriteBackend::Rust),
+                        reopened: record.is_some_and(|record| record.reopened),
+                        refused_active: record.is_some_and(|record| record.refused_active),
+                        pinned_draft: session_outcome.pinned_draft.clone(),
+                        recovery_copy: session_outcome.recovery_copy.clone(),
+                        message: session_outcome.message.clone(),
+                    };
+                    outcome.sessions.push(session_summary);
+                    if outcome.recovery_copy.is_none() {
+                        outcome.recovery_copy = session_outcome.recovery_copy.clone();
+                    }
+                }
+                Err(error) => {
+                    all_ok = false;
+                    outcome.sessions.push(p5::RollbackSessionOutcome {
+                        doc_id,
+                        path: String::new(),
+                        backend_before: capabilities::WriteBackend::Node,
+                        backend_after: capabilities::WriteBackend::Node,
+                        reopened: false,
+                        refused_active: false,
+                        pinned_draft: None,
+                        recovery_copy: None,
+                        message: error.message(),
+                    });
+                }
+            }
+        }
+        outcome.ok = all_ok;
+        if !config_note.is_empty() {
+            outcome.message = format!("{}；{config_note}", outcome.message);
+        }
+        let refused = outcome
+            .sessions
+            .iter()
+            .filter(|item| item.refused_active)
+            .count();
+        let reopened = outcome.sessions.iter().filter(|item| item.reopened).count();
+        let unchanged = outcome
+            .sessions
+            .iter()
+            .filter(|item| {
+                item.backend_before == capabilities::WriteBackend::Rust
+                    && item.backend_after == capabilities::WriteBackend::Rust
+            })
+            .count();
+        outcome.message = format!(
+            "{}（重开 {} 个会话，已是旧 Rust {} 个，活跃拒绝 {} 个）{}",
+            outcome.message,
+            reopened,
+            unchanged,
+            refused,
+            if config_note.is_empty() {
+                String::new()
+            } else {
+                format!("；{config_note}")
+            }
+        );
+        outcome.recovery_hint = if refused > 0 {
+            format!(
+                "有 {refused} 个活跃会话未切换（草稿已固化）；请先在对应会话保存或放弃修改后再次回滚。原件未改动。"
+            )
+        } else if reopened > 0 {
+            "会话已用旧 Rust 写入后端重开；原写入后端会话的草稿已固化，版本历史保留。".into()
+        } else {
+            format!("{format_name} 写回已切换为停用（保留旧 Rust 路径）；当前没有需要重开的会话。")
+        };
+        let record = p5::RollbackRecord {
+            id: format!("rb-format-{}-{}", format_name, now_ms()),
+            timestamp: now_ms(),
+            action: p5::RollbackAction::DisableNodeWriteback,
+            format: format_name,
+            path: None,
+            doc_id: None,
+            from_backend: Some(capabilities::WriteBackend::Node),
+            to_backend: Some(capabilities::WriteBackend::Rust),
+            revision: None,
+            pinned_draft: outcome
+                .sessions
+                .iter()
+                .find_map(|item| item.pinned_draft.clone()),
+            recovery_copy: outcome.recovery_copy.clone(),
+            reopened: reopened > 0,
+            reason: outcome.message.clone(),
+            refused_active: refused > 0,
+        };
+        outcome.record = Some(record.clone());
+        self.push_rollback(record);
+        Ok(outcome)
     }
 }
 
@@ -2012,7 +3416,7 @@ mod tests {
             op_id: id.into(),
             base_revision: base.into(),
             actor: Actor::default(),
-                timestamp: 0,
+            timestamp: 0,
             kind: DocOpKind::ReplaceText { text: text.into() },
         };
         let stale = store
@@ -2064,8 +3468,10 @@ mod tests {
                     op_id: "o1".into(),
                     base_revision: opened.view_revision.clone(),
                     actor: Actor::default(),
-                timestamp: 0,
-                    kind: DocOpKind::ReplaceText { text: "draft".into() },
+                    timestamp: 0,
+                    kind: DocOpKind::ReplaceText {
+                        text: "draft".into(),
+                    },
                 }],
                 None,
             )
@@ -2106,8 +3512,10 @@ mod tests {
                     op_id: "o1".into(),
                     base_revision: opened.view_revision.clone(),
                     actor: Actor::default(),
-                timestamp: 0,
-                    kind: DocOpKind::ReplaceText { text: "draft".into() },
+                    timestamp: 0,
+                    kind: DocOpKind::ReplaceText {
+                        text: "draft".into(),
+                    },
                 }],
                 None,
             )
@@ -2130,8 +3538,10 @@ mod tests {
                     op_id: "o1".into(),
                     base_revision: opened.view_revision.clone(),
                     actor: Actor::default(),
-                timestamp: 0,
-                    kind: DocOpKind::ReplaceText { text: "draft".into() },
+                    timestamp: 0,
+                    kind: DocOpKind::ReplaceText {
+                        text: "draft".into(),
+                    },
                 }],
                 None,
             )
@@ -2161,8 +3571,10 @@ mod tests {
                     op_id: "o1".into(),
                     base_revision: opened.view_revision.clone(),
                     actor: Actor::default(),
-                timestamp: 0,
-                    kind: DocOpKind::ReplaceText { text: "copy".into() },
+                    timestamp: 0,
+                    kind: DocOpKind::ReplaceText {
+                        text: "copy".into(),
+                    },
                 }],
                 None,
             )
@@ -2212,7 +3624,7 @@ mod tests {
                     op_id: "o1".into(),
                     base_revision: a.view_revision.clone(),
                     actor: Actor::default(),
-                timestamp: 0,
+                    timestamp: 0,
                     kind: DocOpKind::ReplaceText { text: "x".into() },
                 }],
                 Some("b"),
@@ -2220,7 +3632,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "lease_conflict");
         let handle = store.handle(&a.doc_id).unwrap();
-        DocumentStore::lock_session(&handle).unwrap().owner.as_mut().unwrap().expires_at = 0;
+        DocumentStore::lock_session(&handle)
+            .unwrap()
+            .owner
+            .as_mut()
+            .unwrap()
+            .expires_at = 0;
         let b = store.open("note.txt", Some("b")).unwrap();
         assert_eq!(b.owner.as_ref().unwrap().client_id, "b");
         assert!(!b.read_only);
@@ -2239,13 +3656,17 @@ mod tests {
                     op_id: "o1".into(),
                     base_revision: opened.view_revision.clone(),
                     actor: Actor::default(),
-                timestamp: 0,
-                    kind: DocOpKind::ReplaceText { text: "draft".into() },
+                    timestamp: 0,
+                    kind: DocOpKind::ReplaceText {
+                        text: "draft".into(),
+                    },
                 }],
                 None,
             )
             .unwrap();
-        let err = store.ensure_move_allowed("note.txt", "moved.txt").unwrap_err();
+        let err = store
+            .ensure_move_allowed("note.txt", "moved.txt")
+            .unwrap_err();
         assert_eq!(err.status(), 409);
         assert_eq!(err.code(), "unsaved_changes");
         let err = store.ensure_delete_allowed("note.txt").unwrap_err();
@@ -2265,7 +3686,13 @@ mod tests {
         assert!(store.path_of(&moved.doc_id).is_err());
     }
 
-    fn apply_text(store: &DocumentStore, doc_id: &str, base: &str, op_id: &str, text: &str) -> DocumentSnapshot {
+    fn apply_text(
+        store: &DocumentStore,
+        doc_id: &str,
+        base: &str,
+        op_id: &str,
+        text: &str,
+    ) -> DocumentSnapshot {
         store
             .apply(
                 doc_id,
@@ -2273,7 +3700,7 @@ mod tests {
                     op_id: op_id.into(),
                     base_revision: base.into(),
                     actor: Actor::default(),
-                timestamp: 0,
+                    timestamp: 0,
                     kind: DocOpKind::ReplaceText { text: text.into() },
                 }],
                 None,
@@ -2288,14 +3715,23 @@ mod tests {
         let drafts_root = dir.path().join("drafts");
         let store = DocumentStore::new(files.clone()).with_drafts(drafts_root.clone());
         let opened = store.open("note.txt", None).unwrap();
-        apply_text(&store, &opened.doc_id, &opened.view_revision, "o1", "draft text");
+        apply_text(
+            &store,
+            &opened.doc_id,
+            &opened.view_revision,
+            "o1",
+            "draft text",
+        );
         let draft_file = drafts_root.join(format!("{}.draft", opened.doc_id));
         assert!(draft_file.exists());
         assert_eq!(
             std::fs::metadata(&draft_file).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(store.drafts().is_empty(), "open session drafts are not recovery prompts");
+        assert!(
+            store.drafts().is_empty(),
+            "open session drafts are not recovery prompts"
+        );
 
         // Simulate a restart with a fresh store over the same workspace/draft root.
         let restarted = DocumentStore::new(files.clone()).with_drafts(drafts_root.clone());
@@ -2314,7 +3750,13 @@ mod tests {
 
         // Disk changes while the app is down: restore enters Conflict and keeps ops.
         let opened = restarted.open("note.txt", None).unwrap();
-        apply_text(&restarted, &opened.doc_id, &opened.view_revision, "o2", "local edit");
+        apply_text(
+            &restarted,
+            &opened.doc_id,
+            &opened.view_revision,
+            "o2",
+            "local edit",
+        );
         std::fs::write(dir.path().join("note.txt"), "external edit").unwrap();
         let third = DocumentStore::new(files.clone()).with_drafts(drafts_root.clone());
         let listed = third.drafts();
@@ -2328,7 +3770,9 @@ mod tests {
         );
         assert_eq!(restored.staged_ops.len(), 1);
         assert_eq!(restored.text.as_deref(), Some("local edit"));
-        let saved = third.resolve(&opened.doc_id, ResolveAction::Overwrite, None).unwrap();
+        let saved = third
+            .resolve(&opened.doc_id, ResolveAction::Overwrite, None)
+            .unwrap();
         assert!(!saved.dirty);
         assert!(saved.conflict_copy.is_some());
         assert_eq!(read(&dir.path().join("note.txt")), "local edit");
@@ -2391,22 +3835,30 @@ mod tests {
         let (_dir, _files, store) = store();
         let opened = store.open("note.txt", Some("a")).unwrap();
         assert_eq!(opened.owner.as_ref().unwrap().client_id, "a");
-        let renewed = store.lease(&opened.doc_id, "a", LeaseAction::Renew).unwrap();
+        let renewed = store
+            .lease(&opened.doc_id, "a", LeaseAction::Renew)
+            .unwrap();
         assert_eq!(renewed.owner.as_ref().unwrap().client_id, "a");
         let err = store
             .lease(&opened.doc_id, "b", LeaseAction::Acquire)
             .unwrap_err();
         assert_eq!(err.code(), "lease_conflict");
         assert_eq!(err.status(), 409);
-        let taken = store.lease(&opened.doc_id, "b", LeaseAction::Takeover).unwrap();
+        let taken = store
+            .lease(&opened.doc_id, "b", LeaseAction::Takeover)
+            .unwrap();
         assert_eq!(taken.owner.as_ref().unwrap().client_id, "b");
         assert!(!taken.read_only);
         // old owner is now read-only
         let old = store.open("note.txt", Some("a")).unwrap();
         assert!(old.read_only);
-        let released = store.lease(&opened.doc_id, "b", LeaseAction::Release).unwrap();
+        let released = store
+            .lease(&opened.doc_id, "b", LeaseAction::Release)
+            .unwrap();
         assert!(released.owner.is_none());
-        let acquired = store.lease(&opened.doc_id, "a", LeaseAction::Acquire).unwrap();
+        let acquired = store
+            .lease(&opened.doc_id, "a", LeaseAction::Acquire)
+            .unwrap();
         assert_eq!(acquired.owner.as_ref().unwrap().client_id, "a");
     }
 
@@ -2470,7 +3922,13 @@ mod tests {
         let (dir, files, _) = store();
         let store = Arc::new(DocumentStore::new(files.clone()));
         let opened = store.open("note.txt", None).unwrap();
-        apply_text(&store, &opened.doc_id, &opened.view_revision, "base", "base");
+        apply_text(
+            &store,
+            &opened.doc_id,
+            &opened.view_revision,
+            "base",
+            "base",
+        );
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         let hook_entered = entered.clone();
@@ -2550,9 +4008,12 @@ mod office_session_tests {
                     op_id: "d1".into(),
                     base_revision: docx.view_revision.clone(),
                     actor: Actor::default(),
-                timestamp: 0,
+                    timestamp: 0,
                     kind: DocOpKind::ReplaceOfficeBlocks {
-                        edits: vec![OfficeEdit { id: 0, text: "中文 & <new>".into() }],
+                        edits: vec![OfficeEdit {
+                            id: 0,
+                            text: "中文 & <new>".into(),
+                        }],
                     },
                 }],
                 None,
@@ -2573,11 +4034,17 @@ mod office_session_tests {
                     op_id: "x1".into(),
                     base_revision: xlsx.view_revision.clone(),
                     actor: Actor::default(),
-                timestamp: 0,
+                    timestamp: 0,
                     kind: DocOpKind::ReplaceOfficeBlocks {
                         edits: vec![
-                            OfficeEdit { id: 0, text: "new".into() },
-                            OfficeEdit { id: 1, text: "13.5".into() },
+                            OfficeEdit {
+                                id: 0,
+                                text: "new".into(),
+                            },
+                            OfficeEdit {
+                                id: 1,
+                                text: "13.5".into(),
+                            },
                         ],
                     },
                 }],
@@ -2586,21 +4053,23 @@ mod office_session_tests {
             .unwrap();
         assert!(applied.dirty);
         let saved = store.save(&xlsx.doc_id, None, None).unwrap();
-        assert_eq!(saved.disk_revision, files::digest(&std::fs::read(dir.path().join("test.xlsx")).unwrap()));
+        assert_eq!(
+            saved.disk_revision,
+            files::digest(&std::fs::read(dir.path().join("test.xlsx")).unwrap())
+        );
 
         // Reload and discard resolve paths.
-        let staged = store
-            .apply(
-                &xlsx.doc_id,
-                vec![DocOp {
-                    op_id: "x2".into(),
-                    base_revision: saved.view_revision.clone(),
-                    actor: Actor::default(),
+        let staged = store.apply(
+            &xlsx.doc_id,
+            vec![DocOp {
+                op_id: "x2".into(),
+                base_revision: saved.view_revision.clone(),
+                actor: Actor::default(),
                 timestamp: 0,
-                    kind: DocOpKind::ReplaceText { text: "bad".into() },
-                }],
-                None,
-            );
+                kind: DocOpKind::ReplaceText { text: "bad".into() },
+            }],
+            None,
+        );
         assert_eq!(staged.unwrap_err().code(), "invalid_input");
         let reloaded = store
             .resolve(&xlsx.doc_id, ResolveAction::Reload, None)
@@ -2652,7 +4121,10 @@ mod p2_tests {
         assert!(snapshot.staged_ops[0].timestamp > 0);
         let saved = store.save(&opened.doc_id, None, None).unwrap();
         assert!(!saved.dirty);
-        assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "v1");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+            "v1"
+        );
 
         // Replaying an already-committed op_id is a no-op even with a stale base.
         let replay = store
@@ -2664,7 +4136,10 @@ mod p2_tests {
             .unwrap();
         assert_eq!(replay.view_revision, saved.view_revision);
         assert!(replay.staged_ops.is_empty());
-        assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "v1");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+            "v1"
+        );
     }
 
     #[test]
@@ -2680,17 +4155,29 @@ mod p2_tests {
         let snapshot = store
             .apply(
                 &opened.doc_id,
-                vec![text_op("op-a", &opened.view_revision, "draft", actor.clone())],
+                vec![text_op(
+                    "op-a",
+                    &opened.view_revision,
+                    "draft",
+                    actor.clone(),
+                )],
                 None,
             )
             .unwrap();
-        let draft_file = dir.path().join("drafts").join(format!("{}.draft", opened.doc_id));
+        let draft_file = dir
+            .path()
+            .join("drafts")
+            .join(format!("{}.draft", opened.doc_id));
         assert!(draft_file.exists());
-        let restarted = DocumentStore::new(Arc::new(Files::open(dir.path()).unwrap())).with_drafts(dir.path().join("drafts"));
+        let restarted = DocumentStore::new(Arc::new(Files::open(dir.path()).unwrap()))
+            .with_drafts(dir.path().join("drafts"));
         let restored = restarted.restore_draft(&opened.doc_id, None).unwrap();
         assert_eq!(restored.staged_ops.len(), 1);
         assert_eq!(restored.staged_ops[0].actor, actor);
-        assert_eq!(restored.staged_ops[0].timestamp, snapshot.staged_ops[0].timestamp);
+        assert_eq!(
+            restored.staged_ops[0].timestamp,
+            snapshot.staged_ops[0].timestamp
+        );
         assert!(restored.staged_ops[0].timestamp > 0);
     }
 
@@ -2701,18 +4188,33 @@ mod p2_tests {
         assert!(store.check_direct_write(&absolute).is_ok());
         let opened = store.open("note.txt", None).unwrap();
         let error = store.check_direct_write(&absolute).unwrap_err();
-        assert!(error.contains("doc_read") && error.contains("doc_apply"), "{error}");
-        assert!(store.check_direct_write(std::path::Path::new("note.txt")).is_err());
+        assert!(
+            error.contains("doc_read") && error.contains("doc_apply"),
+            "{error}"
+        );
+        assert!(
+            store
+                .check_direct_write(std::path::Path::new("note.txt"))
+                .is_err()
+        );
 
         let dirty = store
             .apply(
                 &opened.doc_id,
-                vec![text_op("op-dirty", &opened.view_revision, "changed", Actor::default())],
+                vec![text_op(
+                    "op-dirty",
+                    &opened.view_revision,
+                    "changed",
+                    Actor::default(),
+                )],
                 None,
             )
             .unwrap();
         assert!(dirty.dirty);
-        assert_eq!(store.close(&opened.doc_id).unwrap_err().code(), "unsaved_changes");
+        assert_eq!(
+            store.close(&opened.doc_id).unwrap_err().code(),
+            "unsaved_changes"
+        );
         store.discard(&opened.doc_id, None).unwrap();
         store.close(&opened.doc_id).unwrap();
         assert!(store.check_direct_write(&absolute).is_ok());
@@ -2726,29 +4228,48 @@ mod p2_tests {
         store
             .apply(
                 &opened.doc_id,
-                vec![text_op("op-e", &opened.view_revision, "new body", Actor::default())],
+                vec![text_op(
+                    "op-e",
+                    &opened.view_revision,
+                    "new body",
+                    Actor::default(),
+                )],
                 None,
             )
             .unwrap();
         assert!(store.editor_changes().is_empty());
         let saved = store.save(&opened.doc_id, None, None).unwrap();
         assert_eq!(store.editor_changes(), vec!["note.txt".to_string()]);
-        assert_eq!(store.editor_original("note.txt").as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(
+            store.editor_original("note.txt").as_deref(),
+            Some(b"hello".as_slice())
+        );
         let other = store.open("note.txt", None).unwrap();
         assert_eq!(other.view_revision, saved.view_revision);
         store
             .apply(
                 &other.doc_id,
-                vec![text_op("op-e2", &other.view_revision, "third", Actor::default())],
+                vec![text_op(
+                    "op-e2",
+                    &other.view_revision,
+                    "third",
+                    Actor::default(),
+                )],
                 None,
             )
             .unwrap();
         store.save(&other.doc_id, None, None).unwrap();
         // The first original baseline is kept even after a second save.
-        assert_eq!(store.editor_original("note.txt").as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(
+            store.editor_original("note.txt").as_deref(),
+            Some(b"hello".as_slice())
+        );
         let _ = dir;
     }
 }
 
 #[cfg(test)]
 mod p3_tests;
+
+#[cfg(test)]
+mod p3_excel_tests;

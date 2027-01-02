@@ -1,16 +1,24 @@
 import { create } from "zustand"
 import {
-  DocumentError,
-  type DocumentBlock,
+  DocumentError, type DocumentCellEdit,
   type DocumentCellValue,
+  type DocumentParagraph,
+  type PptDiagnosis,
   type DocumentConflict,
   type DocumentFormat,
   type DocumentOp,
+  type DocumentSelection,
   type DocumentSheet,
+  type DocumentCommit,
+  type DocumentInspect,
+  type DocumentPrepared,
   type DocumentSnapshot,
-  type DraftSummary,
+  type DocumentTxnRequest,
+  type DocxView,
+  type DraftSummary, type OfficeRollbackOutcome, type WriteBackend,
   type Workspace,
   type WorkspaceEvent,
+  type XlsxWorkbookView
 } from "@harness/sdk"
 import { setLeaveHandler, usePanel } from "./state"
 
@@ -47,7 +55,15 @@ export type RichOp =
   | { kind: "set_paragraph_style"; block_id: string; style: string }
   | { kind: "set_run_format"; block_id: string; bold?: boolean; italic?: boolean; underline?: boolean; color?: string }
   | { kind: "set_table_cell"; table: number; row: number; col: number; text: string }
-  | { kind: "set_shape_text"; slide: number; shape?: string; shape_id?: number; text: string }
+  | { kind: "set_shape_bounds"; slide: number; shape_id: number; x: number; y: number; cx: number; cy: number }
+  | { kind: "set_shape_text"; slide: number; shape?: string; shape_id?: number; creation_id?: string; text: string }
+  | { kind: "set_shape_runs"; slide: number; shape?: string; shape_id?: number; creation_id?: string; paragraphs: DocumentParagraph[] }
+  | { kind: "set_transform"; slide: number; shape?: string; shape_id?: number; creation_id?: string; x: number; y: number; cx: number; cy: number; rot_deg?: number }
+  | { kind: "set_font"; slide: number; shape?: string; shape_id?: number; creation_id?: string; font_size_pt?: number; bold?: boolean; italic?: boolean; underline?: boolean; color?: string; font_family?: string }
+  | { kind: "reorder_element"; slide: number; shape?: string; shape_id?: number; creation_id?: string; dir: "front" | "back" | "forward" | "backward" }
+  | { kind: "add_element"; slide: number; offset: [number, number, number, number]; element: "textbox" | "rect" | "roundRect" | "ellipse" | "picture"; paragraphs?: DocumentParagraph[]; fill?: string; src?: string }
+  | { kind: "duplicate_slide" | "delete_slide" | "add_blank_slide"; slide: number }
+  | { kind: "move_slide"; slide: number; to: number }
 
 export type PendingRichOp = {
   /** Stable UI key: one pending op per field/cell/cell-group. */
@@ -58,9 +74,6 @@ export type PendingRichOp = {
   draftValue?: string
 }
 
-export type CellInputType = "auto" | "string" | "number" | "boolean"
-export type CellInputMode = "value" | "formula"
-
 export type DocEntry = {
   ws: Workspace
   path: string
@@ -68,17 +81,11 @@ export type DocEntry = {
   format?: DocumentFormat
   snapshot?: DocumentSnapshot
   text?: string
-  /** Legacy Office block edits keyed by numeric block id (pptx fallback / compat). */
-  edits: Record<number, string>
-  /** DOCX paragraph text drafts keyed by stable block_id (safe across structural ops). */
-  docEdits: Record<string, string>
   /** Semantic ops waiting for the debounced serial queue. */
   pendingOps: PendingRichOp[]
   /** Rich-editor field drafts (per-document, survive tab/sheet/slide switches). */
   drafts: Record<string, string>
   fieldErrors: Record<string, string>
-  cellTypes: Record<string, CellInputType>
-  cellModes: Record<string, CellInputMode>
   dirty: boolean
   saving: boolean
   conflict: DocumentConflict | null
@@ -91,6 +98,22 @@ export type DocEntry = {
   loaded: boolean
   autoRetry: number
   lastSavedAt?: number
+  /** Shared capability / pending-candidate / history view from /documents/inspect. */
+  inspect?: DocumentInspect
+  /** Version-bound PPTX diagnosis (with the revision it was computed for). */
+  diagnosis?: PptDiagnosis
+  diagnosisKey?: string
+  diagnosisError?: string
+  /** P3 XLSX: read-only workbook view bound to the revision it was read at. */
+  xlsxView?: XlsxWorkbookView
+  xlsxViewRevision?: string
+  xlsxViewError?: string
+  /** P3 XLSX: last committed transaction (cell diff + formula states). */
+  lastCommit?: DocumentCommit
+  /** P4 DOCX: read-only Word view bound to the revision it was read at. */
+  docxView?: DocxView
+  docxViewRevision?: string
+  docxViewError?: string
 }
 
 type DocStore = {
@@ -125,18 +148,6 @@ export const useDocuments = create<DocStore>(set => ({
   },
 }))
 
-export function blockText(snapshot: DocumentSnapshot | undefined, id: number): string {
-  return snapshot?.blocks?.find(block => block.id === id)?.text ?? ""
-}
-
-export function displayBlocks(entry: DocEntry | undefined): DocumentBlock[] {
-  if (!entry?.snapshot?.blocks) return []
-  return entry.snapshot.blocks.map(block => ({
-    ...block,
-    text: (block.block_id !== undefined ? entry.docEdits[block.block_id] : undefined) ?? entry.edits[block.id] ?? block.text,
-  }))
-}
-
 /** Human-readable Chinese message for a DocumentError code from /documents routes. */
 export function describeDocumentError(error: unknown): string {
   if (error instanceof DocumentError) {
@@ -153,6 +164,9 @@ export function describeDocumentError(error: unknown): string {
       case "revision_mismatch": return "文档版本已变化，请重新加载后再试"
       case "lease_conflict": return "文档正由另一个窗口编辑（只读）"
       case "unsaved_changes": return detail ? `有未保存的修改：${detail}` : "文档有未保存的修改"
+      case "scope_out_of_range": return detail ? `超出选区范围：${detail}` : "操作超出选区范围"
+      case "candidate_expired": return detail ? `候选已过期：${detail}` : "候选已过期，请重新生成"
+      case "input_rejected": return detail ? `输入被拒绝：${detail}` : "输入被拒绝"
       default: return detail || `请求失败（${error.status}）`
     }
   }
@@ -161,7 +175,7 @@ export function describeDocumentError(error: unknown): string {
 
 function isSemanticRejection(error: unknown): boolean {
   if (!(error instanceof DocumentError)) return false
-  return ["invalid_input", "unsupported", "read_only", "unsupported_format", "too_large", "not_found", "exists"].includes(error.code ?? "")
+  return ["invalid_input", "unsupported", "read_only", "unsupported_format", "too_large", "not_found", "exists", "input_rejected", "scope_out_of_range", "candidate_expired"].includes(error.code ?? "")
 }
 
 function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -176,12 +190,7 @@ function hasPendingWork(entry: DocEntry): boolean {
   if ((entry.format ?? entry.snapshot.format) === "text") {
     return (entry.text ?? "") !== (entry.snapshot.text ?? "")
   }
-  if (entry.pendingOps.length) return true
-  if (Object.entries(entry.edits).some(([id, text]) => text !== blockText(entry.snapshot, Number(id)))) return true
-  return Object.entries(entry.docEdits).some(([blockId, text]) => {
-    const block = entry.snapshot?.blocks?.find(item => item.block_id === blockId)
-    return block !== undefined && text !== block.text
-  })
+  return entry.pendingOps.length > 0
 }
 
 export function hasLocalChanges(entry: DocEntry): boolean {
@@ -208,15 +217,6 @@ function recompute(entry: DocEntry): DocEntry {
     dirty: pending || serverDirty,
     readOnly: entry.readOnly,
   }
-}
-
-export function docStatus(entry: DocEntry | undefined): "clean" | "dirty" | "saving" | "conflict" | "error" | "saved" {
-  if (!entry) return "clean"
-  if (entry.saving) return "saving"
-  if (entry.conflict) return "conflict"
-  if (entry.error) return "error"
-  if (entry.dirty) return "dirty"
-  return entry.lastSavedAt ? "saved" : "clean"
 }
 
 // ---------- timers and serial per-document queue ----------
@@ -327,13 +327,9 @@ function applyFullSnapshot(path: string, snapshot: DocumentSnapshot) {
     format: snapshot.format,
     snapshot,
     text: snapshot.format === "text" ? snapshot.text ?? "" : undefined,
-    edits: {},
-    docEdits: {},
     pendingOps: [],
     drafts: {},
     fieldErrors: {},
-    cellTypes: {},
-    cellModes: {},
     conflict: snapshot.conflict ?? null,
     readOnly: snapshot.read_only,
     error: "",
@@ -351,13 +347,9 @@ function makeEntry(ws: Workspace, path: string, snapshot: DocumentSnapshot, edit
     format: snapshot.format,
     snapshot,
     text: snapshot.format === "text" ? snapshot.text ?? "" : undefined,
-    edits: {},
-    docEdits: {},
     pendingOps: [],
     drafts: {},
     fieldErrors: {},
-    cellTypes: {},
-    cellModes: {},
     dirty: !!snapshot.dirty,
     saving: false,
     conflict: snapshot.conflict ?? null,
@@ -437,12 +429,39 @@ export function endEdit(path: string) {
   }
 }
 
-export function releaseLease(path: string) {
-  clearTimer(path, "lease")
+/** Leave Office edit mode cleanly: flush + save any local changes, then close
+ *  the server session so the Agent's `office` write guard is not blocked and
+ *  disk reflects the saved document for high-fidelity preview. */
+const officeFlushers = new Map<string, () => Promise<boolean | void>>()
+export function registerOfficeFlusher(path: string, fn: (() => Promise<boolean | void>) | undefined) {
+  if (fn) officeFlushers.set(path, fn)
+  else officeFlushers.delete(path)
+}
+
+export async function finishOfficeEdit(ws: Workspace, path: string): Promise<{ ok: boolean; error?: string }> {
   const entry = useDocuments.getState().docs[path]
-  if (entry?.docId) {
-    void entry.ws.leaseDocument(entry.docId, clientId(), "release").catch(() => undefined)
+  if (!entry?.docId) return { ok: true }
+  try {
+    const flushed = await officeFlushers.get(path)?.()
+    if (flushed === false) return { ok: false, error: useDocuments.getState().docs[path]?.error || "部分修改尚未同步，请重试保存" }
+  } catch { /* surfaced below */ }
+  try {
+    await flushApply(path)
+  } catch { /* best effort */ }
+  const latest = useDocuments.getState().docs[path]
+  if (latest?.dirty || latest?.snapshot?.dirty || hasLocalChanges(latest)) {
+    const saved = await saveDocument(path)
+    if (!saved.ok) return { ok: false, error: saved.error ?? "保存失败，请先处理未保存的修改" }
   }
+  try {
+    await entry.ws.closeDocument(entry.docId).catch(() => undefined)
+    await entry.ws.leaseDocument(entry.docId, clientId(), "release").catch(() => undefined)
+  } finally {
+    clearDocTimers(path)
+    removeEntry(path)
+    notifyWritten(ws.id, path)
+  }
+  return { ok: true }
 }
 
 // ---------- open / local edits ----------
@@ -484,11 +503,8 @@ export async function beginEdit(ws: Workspace, path: string): Promise<DocEntry> 
       }
     }
   }
+  void refreshInspect(path)
   return useDocuments.getState().docs[path] ?? entry
-}
-
-export function requestEdit(path: string) {
-  patchEntry(path, { editRequested: true })
 }
 
 export function clearEditRequested(path: string) {
@@ -496,11 +512,12 @@ export function clearEditRequested(path: string) {
 }
 
 function touch(path: string) {
+  if (useDocuments.getState().docs[path]?.composing) return
   scheduleApply(path)
   scheduleAutoSave(path)
 }
 
-export function editText(ws: Workspace, path: string, text: string) {
+export function editText(path: string, text: string) {
   const entry = useDocuments.getState().docs[path]
   if (!entry) return
   if (entry.readOnly) return
@@ -508,43 +525,7 @@ export function editText(ws: Workspace, path: string, text: string) {
   touch(path)
 }
 
-export function editOfficeBlock(ws: Workspace, path: string, id: number, text: string) {
-  const entry = useDocuments.getState().docs[path]
-  if (!entry || entry.readOnly) return
-  const edits = { ...entry.edits }
-  if (text === blockText(entry.snapshot, id)) delete edits[id]
-  else edits[id] = text
-  patchEntry(path, { edits, error: "" })
-  touch(path)
-}
-
-/** Edit a DOCX paragraph's text by stable block_id (sent as replace_office_blocks). */
-export function editDocParagraph(ws: Workspace, path: string, blockId: string, text: string) {
-  const entry = useDocuments.getState().docs[path]
-  if (!entry || entry.readOnly) return
-  const docEdits = { ...entry.docEdits }
-  const block = entry.snapshot?.blocks?.find(item => item.block_id === blockId)
-  if (text === (block?.text ?? "")) delete docEdits[blockId]
-  else docEdits[blockId] = text
-  patchEntry(path, { docEdits, error: "", fieldErrors: omitKey(entry.fieldErrors, "docx:text:" + blockId) })
-  touch(path)
-}
-
 // ---------- rich editor staging (semantic ops + drafts) ----------
-
-export function setRichDraft(path: string, draftKey: string, value: string | null) {
-  const entry = useDocuments.getState().docs[path]
-  if (!entry) return
-  const drafts = value === null ? omitKey(entry.drafts, draftKey) : { ...entry.drafts, [draftKey]: value }
-  patchEntry(path, { drafts })
-}
-
-export function setRichMeta(path: string, meta: {
-  cellTypes?: Record<string, CellInputType>
-  cellModes?: Record<string, CellInputMode>
-}) {
-  patchEntry(path, meta)
-}
 
 /**
  * Stage (or replace) a semantic op by UI key. The op is flushed by the serial
@@ -573,43 +554,6 @@ export function stageRichOp(
     error: "",
   })
   touch(path)
-}
-
-/** Client-side validation failed: keep the draft, drop the op, show the reason. */
-export function rejectRichEdit(
-  path: string,
-  key: string,
-  draftKey: string | null,
-  draftValue: string | null,
-  message: string,
-) {
-  const entry = useDocuments.getState().docs[path]
-  if (!entry) return
-  const drafts = draftKey === null || draftValue === null
-    ? entry.drafts
-    : { ...entry.drafts, [draftKey]: draftValue }
-  patchEntry(path, {
-    drafts,
-    pendingOps: entry.pendingOps.filter(item => item.key !== key),
-    fieldErrors: { ...entry.fieldErrors, [key]: message },
-  })
-}
-
-/** Remove pending op / draft / field error when input returns to the snapshot value. */
-export function clearRichEdit(path: string, key: string, draftKey?: string) {
-  const entry = useDocuments.getState().docs[path]
-  if (!entry) return
-  patchEntry(path, {
-    pendingOps: entry.pendingOps.filter(item => item.key !== key),
-    drafts: draftKey ? omitKey(entry.drafts, draftKey) : entry.drafts,
-    fieldErrors: omitKey(entry.fieldErrors, key),
-  })
-}
-
-export function clearFieldError(path: string, key: string) {
-  const entry = useDocuments.getState().docs[path]
-  if (!entry) return
-  patchEntry(path, { fieldErrors: omitKey(entry.fieldErrors, key) })
 }
 
 export function setComposing(path: string, composing: boolean) {
@@ -655,10 +599,6 @@ function scheduleAutoSave(path: string) {
   }, delay)
 }
 
-export function invalidateAutoSave(path: string) {
-  clearTimer(path, "save")
-}
-
 // ---------- apply / save ----------
 
 export function flushApply(path: string) {
@@ -681,11 +621,15 @@ async function flushApplyInternal(path: string): Promise<DocEntry | undefined> {
     const op = {
       ...pending.op,
       op_id: crypto.randomUUID(),
-      base_revision: "",
+      base_revision: latest.snapshot?.format === "pptx" ? latest.snapshot.view_revision : "",
       actor: { type: "user" as const },
     } as DocumentOp
     try {
-      const next = await ws.applyOps(docId, [op], clientId())
+      // A Node-backend session writes through the controlled transaction
+      // protocol (shared with the agent) instead of the legacy Rust path.
+      const next = latest.snapshot?.backend === "node"
+        ? (await ws.documentTransaction(docId, { ops: [op], client_id: clientId() })).snapshot
+        : await ws.applyOps(docId, [op], clientId())
       const now = useDocuments.getState().docs[path]
       if (!now) return undefined
       let pendingOps = now.pendingOps
@@ -695,6 +639,11 @@ async function flushApplyInternal(path: string): Promise<DocEntry | undefined> {
         if (pending.draftKey !== undefined && pending.draftValue !== undefined && drafts[pending.draftKey] === pending.draftValue) {
           drafts = omitKey(drafts, pending.draftKey)
         }
+      } else if (pending.draftKey !== undefined && pending.draftValue !== undefined && drafts[pending.draftKey] === pending.draftValue) {
+        // A press and release that started from a draft (e.g. dragging a draft
+        // text shape) leaves the draft value identical to the snapshot: clear
+        // it once the operation succeeds, otherwise the shape stays editable.
+        drafts = omitKey(drafts, pending.draftKey)
       }
       patchEntry(path, {
         docId: next.doc_id,
@@ -725,56 +674,20 @@ async function flushApplyInternal(path: string): Promise<DocEntry | undefined> {
       return useDocuments.getState().docs[path]
     }
   }
-  // 2. Text / legacy block text edits.
+  // 2. Plain text edits.
   const entry = useDocuments.getState().docs[path]
   if (!entry?.snapshot) return entry
   const snapshot = entry.snapshot
   const format = entry.format ?? snapshot.format
-  let op: DocumentOp | undefined
-  let sentEdits: { id: number; text: string }[] = []
-  let sentDocEdits: [string, string][] = []
-  if (format === "text") {
-    const text = entry.text ?? ""
-    if (text === (snapshot.text ?? "")) return entry
-    op = {
-      op_id: crypto.randomUUID(),
-      base_revision: snapshot.view_revision,
-      actor: { type: "user" },
-      kind: "replace_text",
-      text,
-    }
-  } else {
-    const edits = Object.entries(entry.edits)
-      .filter(([id, text]) => text !== blockText(snapshot, Number(id)))
-      .map(([id, text]) => ({ id: Number(id), text }))
-    let docEdits = entry.docEdits
-    const missingErrors: Record<string, string> = {}
-    if (format === "docx") {
-      for (const [blockId, text] of Object.entries(entry.docEdits)) {
-        const block = snapshot.blocks?.find(item => item.block_id === blockId)
-        if (!block) {
-          docEdits = omitKey(docEdits, blockId)
-          missingErrors["docx:text:" + blockId] = "段落已不存在或标识已变化，请重新加载后再编辑"
-          continue
-        }
-        if (text !== block.text) {
-          edits.push({ id: block.id, text })
-          sentDocEdits.push([blockId, text])
-        }
-      }
-    }
-    if (Object.keys(missingErrors).length) {
-      patchEntry(path, { docEdits, fieldErrors: { ...entry.fieldErrors, ...missingErrors } })
-    }
-    if (!edits.length) return useDocuments.getState().docs[path]
-    sentEdits = edits
-    op = {
-      op_id: crypto.randomUUID(),
-      base_revision: snapshot.view_revision,
-      actor: { type: "user" },
-      kind: "replace_office_blocks",
-      edits,
-    }
+  if (format !== "text") return entry
+  const text = entry.text ?? ""
+  if (text === (snapshot.text ?? "")) return entry
+  const op: DocumentOp = {
+    op_id: crypto.randomUUID(),
+    base_revision: snapshot.view_revision,
+    actor: { type: "user" },
+    kind: "replace_text",
+    text,
   }
   try {
     const next = await ws.applyOps(docId, [op], clientId())
@@ -788,29 +701,6 @@ async function flushApplyInternal(path: string): Promise<DocEntry | undefined> {
       readOnly: next.read_only,
       loaded: true,
       error: "",
-    }
-    if (next.format === "text") {
-      changes.text = current.text
-    } else {
-      const remaining: Record<number, string> = {}
-      const sent = new Map<number, string>()
-      for (const edit of sentEdits) sent.set(edit.id, edit.text)
-      for (const [id, value] of Object.entries(current.edits)) {
-        const idn = Number(id)
-        if (sent.get(idn) === value) {
-          if (value !== blockText(next, idn)) remaining[idn] = value
-        } else {
-          remaining[idn] = value
-        }
-      }
-      changes.edits = remaining
-      if (sentDocEdits.length) {
-        const docEdits = { ...current.docEdits }
-        for (const [blockId, value] of sentDocEdits) {
-          if (docEdits[blockId] === value) delete docEdits[blockId]
-        }
-        changes.docEdits = docEdits
-      }
     }
     const updated = patchEntry(path, changes)
     if (updated && hasPendingWork(updated)) scheduleApply(path)
@@ -828,7 +718,6 @@ function errorMessage(error: unknown): string {
 function handleDocumentError(path: string, error: unknown, retryAuto: boolean) {
   const entry = useDocuments.getState().docs[path]
   if (!entry) return
-  const message = errorMessage(error)
   const code = error instanceof DocumentError ? error.code : undefined
   if (code === "conflict") {
     clearTimer(path, "save")
@@ -904,7 +793,7 @@ async function saveInternal(path: string, manual: boolean, retryAuto: boolean): 
     return { ok: false, error: reason }
   }
   if (!current.dirty && !current.snapshot?.dirty && !current.conflict) {
-    patchEntry(path, { saving: false, autoRetry: 0, error: "" })
+    patchEntry(path, { saving: false, autoRetry: 0, error: "", lastSavedAt: manual ? Date.now() : current.lastSavedAt })
     return { ok: true, snapshot: current.snapshot }
   }
   patchEntry(path, { saving: true, error: "" })
@@ -930,19 +819,6 @@ async function saveInternal(path: string, manual: boolean, retryAuto: boolean): 
     if (snapshot.format === "text") {
       const local = latest?.text
       changes.text = local !== undefined && local !== (snapshot.text ?? "") ? local : snapshot.text ?? ""
-    } else {
-      const remaining: Record<number, string> = {}
-      for (const [id, value] of Object.entries(latest?.edits ?? {})) {
-        const idn = Number(id)
-        if (value !== blockText(snapshot, idn)) remaining[idn] = value
-      }
-      changes.edits = remaining
-      const docEdits: Record<string, string> = {}
-      for (const [blockId, value] of Object.entries(latest?.docEdits ?? {})) {
-        const block = snapshot.blocks?.find(item => item.block_id === blockId)
-        if (block && value !== block.text) docEdits[blockId] = value
-      }
-      changes.docEdits = docEdits
     }
     patchEntry(path, changes)
     removeDraftFromList(current.docId)
@@ -972,7 +848,12 @@ export async function autoSave(path: string): Promise<void> {
 }
 
 export function saveDocument(path: string): Promise<{ ok: boolean; snapshot?: DocumentSnapshot; error?: string }> {
-  return enqueue(path, () => saveInternal(path, true, false))
+  return enqueue(path, async () => {
+    // Flush editor-local debounced edits (e.g. Word continuous typing) before saving.
+    const flushed = await officeFlushers.get(path)?.()
+    if (flushed === false) return { ok: false, error: useDocuments.getState().docs[path]?.error || "修改尚未同步，请重试保存" }
+    return saveInternal(path, true, false)
+  })
 }
 
 // ---------- reload / discard / conflict resolution ----------
@@ -1067,6 +948,195 @@ export function resolveConflict(
       return { ok: false, error: errorMessage(error) }
     }
   })
+}
+
+// ---------- P1: capability inspect, controlled transactions, AI candidate ----------
+
+export async function refreshInspect(path: string): Promise<DocumentInspect | undefined> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId) return undefined
+  try {
+    const inspect = await entry.ws.inspectDocumentSession(entry.docId, clientId())
+    // P5: a switch-disabled format is read-only even if the lease is held by
+    // this window; reflect the backend reason in the entry so editors disable.
+    const switchReason = inspect.switches?.read_only_reason?.message
+    const switchReadOnly = !!switchReason
+    patchEntry(path, {
+      inspect,
+      readOnly: entry.readOnly ? true : switchReadOnly,
+      ...(switchReadOnly && inspect.switches?.read_only_reason
+        ? { snapshot: entry.snapshot ? { ...entry.snapshot, read_only: true, read_only_reason: inspect.switches.read_only_reason, switches: inspect.switches } : entry.snapshot }
+        : {}),
+    })
+    return inspect
+  } catch (error) {
+    patchEntry(path, { error: describeDocumentError(error) })
+    return undefined
+  }
+}
+
+/** P5: roll this session back to the legacy Rust write backend. */
+export async function rollbackDocument(path: string): Promise<{ ok: boolean; outcome?: OfficeRollbackOutcome; error?: string }> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId) return { ok: false, error: "文档未打开" }
+  try {
+    const outcome = await entry.ws.rollbackDocument(entry.docId, clientId())
+    if (outcome.snapshot) {
+      applyFullSnapshot(path, outcome.snapshot)
+      const current = useDocuments.getState().docs[path]
+      if (current?.snapshot) patchEntry(path, { snapshot: { ...current.snapshot }, readOnly: outcome.snapshot.read_only })
+    }
+    if (outcome.ok && outcome.record?.reopened) {
+      patchEntry(path, { error: "", notice: outcome.recovery_hint })
+    }
+    void refreshInspect(path)
+    return { ok: outcome.ok, outcome }
+  } catch (error) {
+    const message = describeDocumentError(error)
+    patchEntry(path, { error: message })
+    return { ok: false, error: message }
+  }
+}
+
+/** P5: format-level rollback (admin/operator action). Disables Node writeback
+ *  for the format and rolls back its open sessions to the old Rust writer. */
+export async function rollbackFormat(ws: Workspace, format: string): Promise<{ ok: boolean; outcome?: OfficeRollbackOutcome; error?: string }> {
+  try {
+    const outcome = await ws.rollbackFormat(format, clientId())
+    for (const session of outcome.sessions) {
+      const doc = Object.values(useDocuments.getState().docs).find(item => item.docId === session.doc_id)
+      if (!doc) continue
+      if (session.reopened) {
+        void refreshInspect(doc.path)
+      }
+    }
+    return { ok: outcome.ok, outcome }
+  } catch (error) {
+    return { ok: false, error: describeDocumentError(error) }
+  }
+}
+
+/** Version-bound PPTX diagnosis. The report is cached with the revision it
+ *  was computed for; a newer view revision replaces it, and a stale response is
+ *  discarded instead of overwriting the current report. */
+export async function refreshDiagnosis(path: string, options: { fonts?: string[] } = {}): Promise<PptDiagnosis | undefined> {
+  const entry = useDocuments.getState().docs[path]
+  const revision = entry?.snapshot?.view_revision
+  if (!entry?.docId || !entry.snapshot || entry.format !== "pptx" || !revision) return undefined
+  const key = revision + ":" + (options.fonts?.join(",") ?? "")
+  try {
+    const report = await entry.ws.diagnoseDocument({ docId: entry.docId, path, revision, fonts: options.fonts })
+    const now = useDocuments.getState().docs[path]
+    // Never let an older report overwrite a newer revision.
+    if (!now || now.snapshot?.view_revision !== revision) return undefined
+    for (let i = 0; i < 3; i++) {
+      const latest = useDocuments.getState().docs[path]
+      if (!latest || latest.snapshot?.view_revision !== revision) return undefined
+      patchEntry(path, {
+        diagnosis: report,
+        diagnosisKey: key,
+        diagnosisError: report.stale ? "诊断结果已过期（版本已变化）" : "",
+      })
+      return report
+    }
+    return report
+  } catch (error) {
+    patchEntry(path, { diagnosisError: describeDocumentError(error) })
+    return undefined
+  }
+}
+
+/** IME guard: a composition in progress must never be handed to AI. */
+export function canSendSelectionToAi(path: string): { ok: boolean; reason?: string } {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry) return { ok: false, reason: "文档未打开" }
+  if (entry.composing) return { ok: false, reason: "输入法组合中，请先确认输入再交给 AI" }
+  return { ok: true }
+}
+
+function applyCommit(path: string, commit: DocumentCommit) {
+  const current = useDocuments.getState().docs[path]
+  if (!current) return
+  patchEntry(path, {
+    snapshot: commit.snapshot,
+    conflict: commit.snapshot.conflict ?? null,
+    readOnly: commit.snapshot.read_only,
+    error: "",
+  })
+}
+
+export async function acceptCandidate(path: string, opId: string): Promise<{ ok: boolean; error?: string }> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId || !opId) return { ok: false, error: "没有待确认的候选" }
+  try {
+    const commit = await entry.ws.commitDocumentCandidate(entry.docId, opId, clientId())
+    applyCommit(path, commit)
+    void refreshInspect(path)
+    return { ok: true }
+  } catch (error) {
+    patchEntry(path, { error: describeDocumentError(error) })
+    void refreshInspect(path)
+    return { ok: false, error: describeDocumentError(error) }
+  }
+}
+
+export async function rejectCandidate(path: string, opId: string): Promise<void> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId || !opId) return
+  try {
+    const inspect = await entry.ws.rejectDocumentCandidate(entry.docId, opId)
+    patchEntry(path, { inspect, error: "" })
+  } catch (error) {
+    patchEntry(path, { error: describeDocumentError(error) })
+  }
+}
+
+/** Undo the last AI change (creates a new version; refuses after manual edits). */
+export async function undoAi(path: string): Promise<{ ok: boolean; error?: string }> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId) return { ok: false, error: "文档未打开" }
+  try {
+    const commit = await entry.ws.undoDocumentAi(entry.docId, clientId())
+    applyCommit(path, commit)
+    void refreshInspect(path)
+    return { ok: true }
+  } catch (error) {
+    const message = describeDocumentError(error)
+    patchEntry(path, { error: message })
+    return { ok: false, error: message }
+  }
+}
+
+/** Silently switch a clean session to the Node rich-write backend so Word
+ *  continuous editing and Excel/PPT rich ops work out of the box (no debug
+ *  switch bar shown to the user). */
+export async function ensureNodeBackend(path: string): Promise<boolean> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId) return false
+  if (entry.inspect?.backend === "node" || entry.snapshot?.backend === "node") return true
+  if (entry.inspect && entry.inspect.switches?.node_write_selectable === false) return false
+  try {
+    await setDocumentBackend(path, "node")
+    await refreshInspect(path)
+    return useDocuments.getState().docs[path]?.inspect?.backend === "node"
+  } catch {
+    return false
+  }
+}
+
+export async function setDocumentBackend(path: string, backend: WriteBackend): Promise<{ ok: boolean; error?: string }> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId) return { ok: false, error: "文档未打开" }
+  try {
+    const snapshot = await entry.ws.setDocumentBackend(entry.docId, backend, clientId())
+    patchEntry(path, { snapshot, error: "" })
+    void refreshInspect(path)
+    return { ok: true }
+  } catch (error) {
+    const message = describeDocumentError(error)
+    patchEntry(path, { error: message })
+    return { ok: false, error: message }
+  }
 }
 
 export async function cancelEdit(path: string): Promise<void> {
@@ -1211,4 +1281,249 @@ export function handleWorkspaceEvent(ws: Workspace, event: WorkspaceEvent) {
 
 /** The conflict message shown next to the editor (kept compatible with old UI text). */
 export const EXTERNAL_CHANGE_TEXT = "文件已被其他程序修改"
-export const CONFLICT_TEXT = "磁盘文件已更新，请重新加载后再保存"
+
+// ---------- P3 Excel: view, region transactions, undo ----------
+
+/** Read-only workbook view for the Excel grid, bound to a view revision. */
+export async function refreshXlsxView(ws: Workspace, path: string): Promise<XlsxWorkbookView | undefined> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry) return undefined
+  const revision = entry.snapshot?.view_revision
+  try {
+    const view = await ws.xlsxView({ docId: entry.docId, path, revision })
+    if (view.stale) return undefined
+    // A newer revision replaced the one we asked for: never show this view.
+    const now = useDocuments.getState().docs[path]
+    if (now?.snapshot?.view_revision !== revision) return undefined
+    patchEntry(path, { xlsxView: view, xlsxViewRevision: revision ?? "" })
+    return view
+  } catch (error) {
+    patchEntry(path, { xlsxViewError: describeDocumentError(error) })
+    return undefined
+  }
+}
+
+/** Run one cell-edit batch as a single version through the session's write
+ *  backend (restricted Node xlsx-gateway for XLSX). The batch is one
+ *  transaction: any precheck/validation/engine failure leaves the view
+ *  untouched (no partial success). */
+/** Selection scope for a region batch (sheet + bounding A1 range). The
+ *  server re-validates every edited cell against it. */
+function selectionForEdits(sheet: DocumentSheet, edits: DocumentCellEdit[]): DocumentSelection | undefined {
+  if (!edits.length) return undefined
+  let r1 = Number.MAX_SAFE_INTEGER, c1 = Number.MAX_SAFE_INTEGER
+  let r2 = 0, c2 = 0
+  for (const edit of edits) {
+    const m = /^\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})$/.exec(edit.cell.trim())
+    if (!m) return undefined
+    let col = 0
+    for (const ch of m[1].toUpperCase()) col = col * 26 + ch.charCodeAt(0) - 64
+    const row = Number(m[2])
+    if (col < 1 || col > 16_384 || row < 1 || row > 1_048_576) return undefined
+    r1 = Math.min(r1, row); c1 = Math.min(c1, col)
+    r2 = Math.max(r2, row); c2 = Math.max(c2, col)
+  }
+  const a1 = (row: number, col: number) => {
+    let name = ""
+    let c = col
+    while (c > 0) {
+      const rem = (c - 1) % 26
+      name = String.fromCharCode(65 + rem) + name
+      c = Math.floor((c - 1) / 26)
+    }
+    return name + row
+  }
+  const range = r1 === r2 && c1 === c2 ? a1(r1, c1) : `${a1(r1, c1)}:${a1(r2, c2)}`
+  return { unit: "range", sheet, range }
+}
+
+export async function applyCellBatch(
+  path: string,
+  sheet: DocumentSheet,
+  edits: DocumentCellEdit[],
+): Promise<{ ok: boolean; error?: string }> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId || !entry.snapshot) return { ok: false, error: "文档未打开" }
+  if (entry.readOnly) return { ok: false, error: "文档为只读" }
+  const base = entry.snapshot.view_revision
+  const selection = selectionForEdits(sheet, edits)
+  if (!selection) return { ok: false, error: "无效的单元格地址" }
+  try {
+    const commit = await entry.ws.documentTransaction(entry.docId, {
+      client_id: clientId(),
+      base_revision: base,
+      source: "user",
+      selection,
+      allowed_ops: ["apply_cells"],
+      ops: [{
+        op_id: crypto.randomUUID(),
+        base_revision: base,
+        actor: { type: "user" },
+        kind: "apply_cells",
+        sheet,
+        edits,
+      }],
+    })
+    const current = useDocuments.getState().docs[path]
+    if (!current) return { ok: false, error: "文档未打开" }
+    patchEntry(path, {
+      snapshot: commit.snapshot,
+      conflict: commit.snapshot.conflict ?? null,
+      readOnly: commit.snapshot.read_only,
+      error: "",
+      lastCommit: commit,
+    })
+    void refreshInspect(path)
+    scheduleAutoSave(path)
+    return { ok: true }
+  } catch (error) {
+    const message = describeDocumentError(error)
+    patchEntry(path, { error: message })
+    void refreshInspect(path)
+    return { ok: false, error: message }
+  }
+}
+
+/** Undo the most recent version (a manual region batch or an AI change) as a
+ *  new version. Only ever reverts the latest transaction. */
+export async function undoLastChange(path: string): Promise<{ ok: boolean; error?: string }> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId) return { ok: false, error: "文档未打开" }
+  try {
+    const commit = await entry.ws.undoLastChange(entry.docId, clientId())
+    applyCommit(path, commit)
+    void refreshInspect(path)
+    return { ok: true }
+  } catch (error) {
+    const message = describeDocumentError(error)
+    patchEntry(path, { error: message })
+    return { ok: false, error: message }
+  }
+}
+
+
+// ---------- P4 Word: docx view, node transactions, fixed AI actions ----------
+
+/** Read-only Word view for the continuous editor, bound to a view revision. */
+export async function refreshDocxView(ws: Workspace, path: string): Promise<DocxView | undefined> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry) return undefined
+  const revision = entry.snapshot?.view_revision
+  try {
+    const view = await ws.docxView({ docId: entry.docId, path, revision })
+    if (view.stale) return undefined
+    const now = useDocuments.getState().docs[path]
+    if (now?.snapshot?.view_revision !== revision) return undefined
+    patchEntry(path, { docxView: view, docxViewRevision: revision ?? "", docxViewError: undefined })
+    return view
+  } catch (error) {
+    patchEntry(path, { docxViewError: describeDocumentError(error) })
+    return undefined
+  }
+}
+
+/** Selection handed from the Word editor to the conversation composer. */
+export type DocxSelectionTag = {
+  path: string; docId?: string; revision?: string; blockId: string; docxIndex: number
+  start: number; end: number; expectedText: string; preview: string
+  /** UI-only context tag id; never auto-sent by itself (only the composer does). */
+  tagId?: string
+}
+
+export function makeDocxSelectionTag(path: string, entry: Pick<DocEntry, "docId" | "snapshot">, selection: {
+  blockId: string; docxIndex: number; revision: string; start: number; end: number; expectedText: string
+}): DocxSelectionTag {
+  const previewText = selection.expectedText.replace(/\s+/g, " ").trim()
+  return {
+    path,
+    docId: entry.docId,
+    revision: selection.revision,
+    blockId: selection.blockId,
+    docxIndex: selection.docxIndex,
+    start: selection.start,
+    end: selection.end,
+    expectedText: selection.expectedText,
+    preview: previewText.length > 80 ? previewText.slice(0, 77) + "…" : previewText,
+    tagId: crypto.randomUUID(),
+  }
+}
+
+/** One DOCX action through the shared prepare and commit protocol. */
+export async function applyDocxAction(
+  path: string,
+  action: DocumentTxnRequest["actions"] extends (infer A)[] | undefined ? A : never,
+  options: { selection?: DocumentSelection; expectedDigest?: string; allowedOps?: string[] } = {},
+): Promise<{ ok: boolean; error?: string; candidate?: DocumentPrepared["candidate"] }> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId || !entry.snapshot) return { ok: false, error: "文档未打开" }
+  if (entry.readOnly) return { ok: false, error: "文档为只读" }
+  const base = entry.snapshot.view_revision
+  const request: DocumentTxnRequest = {
+    client_id: clientId(),
+    base_revision: base,
+    source: "user",
+    selection: options.selection,
+    expected_digest: options.expectedDigest,
+    allowed_ops: options.allowedOps,
+    actions: [{ ...action, op_id: crypto.randomUUID(), base_revision: base }],
+  }
+  try {
+    const commit = await entry.ws.documentTransaction(entry.docId, request)
+    const current = useDocuments.getState().docs[path]
+    if (!current) return { ok: false, error: "文档未打开" }
+    patchEntry(path, {
+      snapshot: commit.snapshot,
+      conflict: commit.snapshot.conflict ?? null,
+      readOnly: commit.snapshot.read_only,
+      error: "",
+      lastCommit: commit,
+      docxView: undefined,
+    })
+    void refreshInspect(path)
+    void refreshDocxView(entry.ws, path)
+    return { ok: true, candidate: commit.result }
+  } catch (error) {
+    const message = describeDocumentError(error)
+    patchEntry(path, { error: message })
+    void refreshInspect(path)
+    return { ok: false, error: message }
+  }
+}
+
+/** Commit a batch of DOCX SelectionOp actions as ONE atomic transaction
+ *  (used by the continuous Word editor so a pause in typing = one version). */
+export async function applyDocxBatch(
+  path: string,
+  actions: NonNullable<DocumentTxnRequest["actions"]>,
+): Promise<{ ok: boolean; error?: string }> {
+  const entry = useDocuments.getState().docs[path]
+  if (!entry?.docId || !entry.snapshot) return { ok: false, error: "文档未打开" }
+  if (entry.readOnly) return { ok: false, error: "文档为只读" }
+  if (!actions.length) return { ok: true }
+  const base = entry.snapshot.view_revision
+  try {
+    const commit = await entry.ws.documentTransaction(entry.docId, {
+      client_id: clientId(),
+      base_revision: base,
+      source: "user",
+      actions: actions.map((action, i) => ({ ...action, op_id: action.op_id || crypto.randomUUID(), base_revision: i === 0 ? base : "" })),
+    } as DocumentTxnRequest)
+    const current = useDocuments.getState().docs[path]
+    if (!current) return { ok: false, error: "文档未打开" }
+    patchEntry(path, {
+      snapshot: commit.snapshot,
+      conflict: commit.snapshot.conflict ?? null,
+      readOnly: commit.snapshot.read_only,
+      error: "",
+      lastCommit: commit,
+    })
+    void refreshInspect(path)
+    scheduleAutoSave(path)
+    return { ok: true }
+  } catch (error) {
+    const message = describeDocumentError(error)
+    patchEntry(path, { error: message })
+    void refreshInspect(path)
+    return { ok: false, error: message }
+  }
+}

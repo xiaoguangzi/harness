@@ -81,16 +81,41 @@ pub fn summarize(kind: &DocOpKind) -> String {
                 .collect::<Vec<_>>()
                 .join(",");
             let more = if edits.len() > 12 { ",…" } else { "" };
-            format!("replace_office_blocks: {} edits, ids=[{ids}{more}]", edits.len())
+            format!(
+                "replace_office_blocks: {} edits, ids=[{ids}{more}]",
+                edits.len()
+            )
         }
         DocOpKind::SetCell { sheet, cell, value } => {
             format!("set_cell: {sheet:?}!{cell} = {value:?}")
         }
-        DocOpKind::SetFormula { sheet, cell, formula } => {
+        DocOpKind::SetFormula {
+            sheet,
+            cell,
+            formula,
+        } => {
             let preview: String = formula.chars().take(PREVIEW_CHARS).collect();
             format!("set_formula: {sheet:?}!{cell} = {preview:?}")
         }
-        DocOpKind::InsertParagraph { after_block_id, before_block_id, text, style } => {
+        DocOpKind::ApplyCells { sheet, edits } => {
+            let cells = edits
+                .iter()
+                .take(8)
+                .map(|edit| edit.cell.clone())
+                .collect::<Vec<_>>()
+                .join(",");
+            let more = if edits.len() > 8 { ",…" } else { "" };
+            format!(
+                "apply_cells: {sheet:?} {} edits [{cells}{more}]",
+                edits.len()
+            )
+        }
+        DocOpKind::InsertParagraph {
+            after_block_id,
+            before_block_id,
+            text,
+            style,
+        } => {
             let preview: String = text.chars().take(PREVIEW_CHARS).collect();
             format!(
                 "insert_paragraph: after={after_block_id:?} before={before_block_id:?} style={style:?} text={preview:?}"
@@ -100,19 +125,166 @@ pub fn summarize(kind: &DocOpKind) -> String {
         DocOpKind::SetParagraphStyle { block_id, style } => {
             format!("set_paragraph_style: {block_id} -> {style}")
         }
-        DocOpKind::SetRunFormat { block_id, bold, italic, underline, color } => {
+        DocOpKind::SetRunFormat {
+            block_id,
+            bold,
+            italic,
+            underline,
+            color,
+        } => {
             format!(
                 "set_run_format: {block_id} bold={bold:?} italic={italic:?} underline={underline:?} color={color:?}"
             )
         }
-        DocOpKind::SetTableCell { table, row, col, text } => {
+        DocOpKind::SetTableCell {
+            table,
+            row,
+            col,
+            text,
+        } => {
             let preview: String = text.chars().take(PREVIEW_CHARS).collect();
             format!("set_table_cell: [{table},{row},{col}] = {preview:?}")
         }
-        DocOpKind::SetShapeText { slide, shape, shape_id, text } => {
+        DocOpKind::SetShapeBounds {
+            slide,
+            shape_id,
+            x,
+            y,
+            cx,
+            cy,
+        } => format!("set_shape_bounds: slide={slide} shape_id={shape_id} {x},{y} {cx}x{cy}"),
+        DocOpKind::SetShapeText {
+            slide,
+            shape,
+            shape_id,
+            text,
+            ..
+        } => {
             let preview: String = text.chars().take(PREVIEW_CHARS).collect();
             format!(
                 "set_shape_text: slide={slide} shape={shape:?} shape_id={shape_id:?} text={preview:?}"
+            )
+        }
+        DocOpKind::SetTransform {
+            slide,
+            shape_id,
+            creation_id,
+            x,
+            y,
+            cx,
+            cy,
+            ..
+        } => format!(
+            "set_transform: slide={slide} shape_id={shape_id:?} creation_id={creation_id:?} {x},{y} {cx}x{cy}"
+        ),
+        DocOpKind::SetFont {
+            slide,
+            shape_id,
+            creation_id,
+            font_size_pt,
+            ..
+        } => format!(
+            "set_font: slide={slide} shape_id={shape_id:?} creation_id={creation_id:?} size={font_size_pt:?}"
+        ),
+        DocOpKind::ReorderElement {
+            slide,
+            shape_id,
+            creation_id,
+            dir,
+            ..
+        } => format!(
+            "reorder_element: slide={slide} shape_id={shape_id:?} creation_id={creation_id:?} dir={dir}"
+        ),
+        DocOpKind::SetShapeRuns {
+            slide,
+            shape_id,
+            creation_id,
+            paragraphs,
+            ..
+        } => format!(
+            "set_shape_runs: slide={slide} shape_id={shape_id:?} creation_id={creation_id:?} paragraphs={}",
+            paragraphs.len()
+        ),
+        DocOpKind::AddElement {
+            slide,
+            element,
+            offset,
+            ..
+        } => format!("add_element: slide={slide} kind={element} offset={offset:?}"),
+        DocOpKind::DuplicateSlide { slide } => format!("duplicate_slide: slide={slide}"),
+        DocOpKind::DeleteSlide { slide } => format!("delete_slide: slide={slide}"),
+        DocOpKind::AddBlankSlide { slide } => format!("add_blank_slide: slide={slide}"),
+        DocOpKind::MoveSlide { slide, to } => format!("move_slide: slide={slide} to={to}"),
+        DocOpKind::DocxReplaceRange {
+            block_id,
+            start,
+            end,
+            replacement,
+            ..
+        } => {
+            let preview: String = replacement.chars().take(PREVIEW_CHARS).collect();
+            format!("replace_text_range: {block_id} [{start}..{end}] = {preview:?}")
+        }
+        DocOpKind::DocxFormatRange {
+            block_id,
+            start,
+            end,
+            bold,
+            italic,
+            underline,
+            color,
+            ..
+        } => {
+            format!(
+                "format_text_range: {block_id} [{start}..{end}] b={bold:?} i={italic:?} u={underline:?} c={color:?}"
+            )
+        }
+        DocOpKind::DocxSetRuns { block_id, runs, .. } => {
+            format!("replace_paragraph_runs: {block_id} runs={}", runs.len())
+        }
+        DocOpKind::DocxMergeParagraphs {
+            into_block_id,
+            block_id,
+        } => {
+            format!("merge_paragraphs: {block_id} into {into_block_id}")
+        }
+        DocOpKind::DocxImageSize {
+            block_id,
+            width_px,
+            height_px,
+        } => {
+            format!("set_image_size: {block_id} {width_px}x{height_px}px")
+        }
+        DocOpKind::DocxSplitParagraph { block_id, at, .. } => {
+            format!("split_paragraph: {block_id} at {at}")
+        }
+        DocOpKind::DocxTableCellRuns {
+            block_id,
+            row,
+            col,
+            paras,
+        } => {
+            format!(
+                "replace_table_cell_runs: {block_id} ({row},{col}) paras={}",
+                paras.len()
+            )
+        }
+        DocOpKind::DocxTableRows {
+            block_id,
+            action,
+            index,
+            ..
+        } => {
+            format!("table_edit: {block_id} {action} @{index}")
+        }
+        DocOpKind::DocxParagraphList {
+            block_id,
+            list_kind,
+            num_id,
+            ilvl,
+        } => {
+            format!(
+                "replace_paragraph_list: {block_id} kind={list_kind:?} num={num_id:?} ilvl={ilvl}"
             )
         }
     };
@@ -204,9 +376,7 @@ impl OpLogStore {
                 let tmp = self.root.join(format!(
                     ".tmp-{}-{}",
                     std::process::id(),
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)?
-                        .as_nanos()
+                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
                 ));
                 let result = (|| -> Result<()> {
                     let mut handle = OpenOptions::new()
@@ -333,7 +503,11 @@ impl OpLogStore {
                 if name.starts_with(".tmp-") {
                     if let Ok(meta) = entry.metadata() {
                         if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().map(|d| d.as_secs() > 3600).unwrap_or(false) {
+                            if modified
+                                .elapsed()
+                                .map(|d| d.as_secs() > 3600)
+                                .unwrap_or(false)
+                            {
                                 let _ = fs::remove_file(&path);
                             }
                         }
@@ -341,13 +515,14 @@ impl OpLogStore {
                 }
                 continue;
             }
-            let Some(doc_id) = name.strip_suffix(".json") else { continue };
+            let Some(doc_id) = name.strip_suffix(".json") else {
+                continue;
+            };
             let Some(log) = self.read_file(doc_id) else {
                 let _ = fs::remove_file(&path);
                 continue;
             };
-            let expired = log.updated_at == 0
-                || log.updated_at.saturating_add(OPLOG_TTL_MS) < now;
+            let expired = log.updated_at == 0 || log.updated_at.saturating_add(OPLOG_TTL_MS) < now;
             if expired {
                 let _ = fs::remove_file(&path);
             } else {
@@ -383,10 +558,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = OpLogStore::new(dir.path().join("ops"));
         store
-            .append("doc1", "note.txt", &[record("o1", 10, false), record("o2", 20, false)])
+            .append(
+                "doc1",
+                "note.txt",
+                &[record("o1", 10, false), record("o2", 20, false)],
+            )
             .unwrap();
         let file = store.file("doc1").unwrap();
-        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let loaded = store.load("doc1").unwrap();
         assert_eq!(loaded.len(), 2);
         assert!(store.seen_ids("doc1").contains("o1"));
@@ -401,7 +583,9 @@ mod tests {
         // Appending after a corrupt file overwrites it cleanly.
         fs::write(&file, b"{broken").unwrap();
         assert!(store.load("doc1").is_none());
-        store.append("doc1", "note.txt", &[record("o3", 30, false)]).unwrap();
+        store
+            .append("doc1", "note.txt", &[record("o3", 30, false)])
+            .unwrap();
         assert_eq!(store.load("doc1").unwrap()[0].op_id, "o3");
         store.remove("doc1").unwrap();
         assert!(store.load("doc1").is_none());
@@ -425,7 +609,10 @@ mod tests {
         assert!(fs::metadata(&file).unwrap().len() as usize <= MAX_OPLOG_BYTES);
         let loaded = store.load("doc1").unwrap();
         assert!(loaded.len() <= MAX_OPS_PER_DOC);
-        assert_eq!(loaded.last().unwrap().op_id, format!("o{}", MAX_OPS_PER_DOC + 11));
+        assert_eq!(
+            loaded.last().unwrap().op_id,
+            format!("o{}", MAX_OPS_PER_DOC + 11)
+        );
 
         // Expired log is pruned on scan.
         for i in 0..(MAX_OPLOGS_PER_WORKSPACE as u64 + 5) {
@@ -467,7 +654,10 @@ mod tests {
         assert!(summary.contains(&format!("{} chars", huge.len())));
         let summary = summarize(&DocOpKind::ReplaceOfficeBlocks {
             edits: (0..1000)
-                .map(|id| crate::documents::OfficeEdit { id, text: "value".into() })
+                .map(|id| crate::documents::OfficeEdit {
+                    id,
+                    text: "value".into(),
+                })
                 .collect(),
         });
         assert!(summary.chars().count() <= MAX_SUMMARY_CHARS);

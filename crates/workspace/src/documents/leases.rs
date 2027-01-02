@@ -107,8 +107,7 @@ impl LeaseStore {
 
     /// Returns the active owner, automatically ignoring expired or corrupt leases.
     pub fn read(&self, doc_id: &str, now: u64) -> Option<OwnerLease> {
-        self.read_raw(doc_id)
-            .filter(|lease| lease.expires_at > now)
+        self.read_raw(doc_id).filter(|lease| lease.expires_at > now)
     }
 
     pub fn write(&self, doc_id: &str, lease: &OwnerLease) -> Result<()> {
@@ -125,9 +124,7 @@ impl LeaseStore {
         let tmp = self.root.join(format!(
             ".tmp-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .as_nanos()
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         ));
         let result = (|| -> Result<()> {
             let mut handle = OpenOptions::new()
@@ -172,14 +169,25 @@ mod tests {
         };
         store.write("doc1", &lease).unwrap();
         let file = store.file("doc1").unwrap();
-        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(store.read("doc1", 999).unwrap().client_id, "a");
         assert!(store.read("doc1", 1_000).is_none());
         assert!(store.read("missing", 0).is_none());
         fs::write(&file, b"garbage").unwrap();
         assert!(store.read("doc1", 0).is_none());
         // A corrupt file can be overwritten by a new lease.
-        store.write("doc1", &OwnerLease { client_id: "b".into(), expires_at: 2_000 }).unwrap();
+        store
+            .write(
+                "doc1",
+                &OwnerLease {
+                    client_id: "b".into(),
+                    expires_at: 2_000,
+                },
+            )
+            .unwrap();
         assert_eq!(store.read("doc1", 1_500).unwrap().client_id, "b");
         store.remove("doc1").unwrap();
         store.remove("doc1").unwrap();

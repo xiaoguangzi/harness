@@ -68,6 +68,7 @@ function AgentDetail({ agent, index, task, cwd, onBack }: {
   const detail = useQuery({
     queryKey: ["subagent", task, agent.id],
     queryFn: () => api.subagent(task, agent.id),
+    refetchIntervalInBackground: false,
     refetchInterval: query => query.state.data?.status === "running" || agent.status === "running" ? 2000 : false,
   })
   const data = detail.data

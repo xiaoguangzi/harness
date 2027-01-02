@@ -2,12 +2,13 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import { AtSign, Bot, ChevronDown, ChevronRight, Download, File, FileDiff, FileText, Folder, FolderOpen,
   Activity, ExternalLink, FolderTree, GitBranch, Globe, ListTree, Pin, PinOff, Maximize2, Minimize2, Package, PanelRight, Pencil, Plus, RefreshCw, Terminal, X } from "lucide-react"
-import { desktop, type Artifact, type FileRef, type RuntimeSnapshot, type Task, type Workspace } from "@harness/sdk"
+import { desktop, type Artifact, type FileRef, type Task, type Workspace } from "@harness/sdk"
 import DiffView from "../DiffView"
 import { ProjectTasks, type ProjectView } from "../Projects"
 import Menu from "../Menu"
 import { AgentSummary, useSubagents } from "../SubagentTree"
 import BackgroundTasks, { useBackgroundTasks, type BackgroundView } from "../RuntimeMenu"
+import { useTaskRuntime } from "../taskRuntime"
 import AgentPane from "./AgentPane"
 import { attach, basename, key, snapshot, usePanel, type Tab } from "./state"
 import { DraftBanner } from "./DocumentBars"
@@ -177,6 +178,38 @@ export function ArtifactCard({ item }: { item: Artifact | { path: string; size: 
   const ext = name.split(".").pop()!.toLowerCase()
   const badge = ({ docx: "W", xlsx: "X", pptx: "P", pdf: "PDF" } as Record<string, string>)[ext]
   const preview = usePanel(state => state.preview)
+  const ws = usePanel(state => state.ws)
+  const [verifying, setVerifying] = useState(false)
+  const [verifyNote, setVerifyNote] = useState("")
+  async function verifySnapshot() {
+    if (!(("id" in item) && ws)) return
+    setVerifying(true)
+    setVerifyNote("")
+    try {
+      const result = await ws.verifyArtifact((item as Artifact).id)
+      setVerifyNote("摘要校验通过（" + result.sha256.slice(0, 12) + "…）" + (result.report_sha256 ? (result.report_ok ? " · 报告绑定一致" : " · 报告绑定不一致") : " · 未绑定质量报告") + " · " + (result.office_verified ? "已用真实 Office 验证" : "未用真实 Office 验证") + " · 只读快照")
+    } catch (e) {
+      setVerifyNote(e instanceof Error ? e.message : String(e))
+    } finally {
+      setVerifying(false)
+    }
+  }
+  async function saveSnapshotAs() {
+    if (!(("id" in item) && ws)) return
+    const name = basename(item.path)
+    const dot = name.lastIndexOf(".")
+    const stem = dot > 0 ? name.slice(0, dot) : name
+    const ext = dot > 0 ? name.slice(dot) : ""
+    const target = window.prompt("另存历史版本为新文件（工作区相对路径，不覆盖原件）", stem + ".v" + ("version" in item ? item.version : 1) + ext)
+    if (!target) return
+    try {
+      const result = await ws.saveArtifactAs((item as Artifact).id, target)
+      setVerifyNote("已另存历史版本：" + result.path)
+      preview({ path: result.path })
+    } catch (e) {
+      setVerifyNote(e instanceof Error ? e.message : String(e))
+    }
+  }
   function act(action: Promise<unknown>) {
     report("")
     void action.catch(e => report(e.message))
@@ -197,7 +230,10 @@ export function ArtifactCard({ item }: { item: Artifact | { path: string; size: 
       {file.artifact && EXTERNAL_OPEN_RE.test(name) && <button onClick={() => act(desktop.external(file))}>打开此版本副本</button>}
       <button onClick={() => act(desktop.export(file))}><Download size={15}/>另存为</button>
       <button onClick={() => act(desktop.reveal(file))}><FolderOpen size={15}/>显示原件位置</button>
+      {file.artifact && <button disabled={verifying} onClick={() => void verifySnapshot()} title="校验只读快照摘要与质量报告绑定">校验快照</button>}
+      {file.artifact && <button onClick={() => void saveSnapshotAs()} title="把只读快照另存为新文件，不覆盖当前原件">另存历史版本</button>}
     </Menu>
+    {verifyNote && <small className="hint">{verifyNote}</small>}
     {error && <small className="error">{error}</small>}
   </div>
 }
@@ -225,6 +261,36 @@ function Actions({ ws, task, file, draft }: Props & { file: FileRef; draft: numb
     report("")
     try { await fn() } catch (e) { report(e instanceof Error ? e.message : String(e)) } finally { wait(false) }
   }
+  const isOfficeFile = /\.(docx|xlsx|pptx|docm|xlsm|pptm|pdf|doc|xls|ppt)$/i.test(file.path)
+  if (isOfficeFile) return <>
+    <div className="file-actions file-actions-office">
+      <div className="bar path-bar">
+        <span className="truncate" title={file.path}>{file.path}</span>
+        <button title={fixed ? "取消固定" : "固定标签"} onClick={() =>
+          set({ pinned: fixed ? pinned.filter(id => id !== key(file)) : [...pinned, key(file)] })}>{fixed ? <PinOff/> : <Pin/>}</button>
+        <button title="用系统默认应用打开" onClick={() => act(() => desktop.external(file))}><ExternalLink/>外部打开</button>
+        <button title="另存为" disabled={busy} onClick={() => act(() => desktop.export(file))}><Download/></button>
+        {!file.artifact ? <button disabled={busy || dirty} title="发布为成果快照" onClick={() => act(async () => {
+          const artifact = await ws.publish(file.path, task)
+          void client.invalidateQueries({ queryKey: ["artifacts"] })
+          preview(snapshot(artifact))
+        })}><Package/>发布</button>
+          : <button onClick={() => preview({ path: file.path })}>查看原件</button>}
+        <button title="关闭文件" aria-label="关闭文件" onClick={() => closeFile(file)}><X/></button>
+      </div>
+      {moving && <form className="bar" onSubmit={e => {
+        e.preventDefault()
+        const path = String(new FormData(e.currentTarget).get("path"))
+        void act(async () => {
+          const next = await ws.move(file.path, path)
+          set({ recent: recent.filter(f => key(f) !== key(file)), pinned: pinned.map(id => id === key(file) ? key(next) : id) })
+          preview(next)
+          void client.invalidateQueries({ queryKey: ["tree"] })
+        })
+      }}><input name="path" defaultValue={file.path}/><button disabled={busy || dirty}>确认移动</button></form>}
+      {error && <p className="error">{error}</p>}
+    </div>
+  </>
   return <>
     <div className="file-actions">
       <div className="bar path-bar">
@@ -365,13 +431,16 @@ function ProjectSummary({ project, ws, close }: { project: ProjectView; ws: Work
   </>
 }
 
-export default function Panel({ ws, task, cwd, branch, project, runtime, selectTask, draft = task ?? 0 }: PanelProps & { project?: ProjectView; draft?: number; runtime?: RuntimeSnapshot; selectTask?: (task: Task) => void }) {
+export default function Panel({ ws, task, cwd, branch, project, selectTask, draft = task ?? 0 }: PanelProps & { project?: ProjectView; draft?: number; selectTask?: (task: Task) => void }) {
   const { tab, set, file, recent, follow, preview, closeFile, dirty, pinned } = usePanel()
   const [widths, resize] = useState({ summary: 300, agents: 710, workspace: 465, preview: 0 })
   const [max, maximize] = useState(false)
   const [term, launch] = useState(0)
   const [error, report] = useState("")
-  const background = useBackgroundTasks(task, runtime)
+  // Runtime lives in its own store: only this panel re-renders when a live
+  // snapshot arrives, never the sidebar or transcript around it.
+  const runtime = useTaskRuntime(task)
+  const background = useBackgroundTasks(task, runtime, !!tab)
   const hasBackground = background.processes.length > 0 || background.remote.length > 0 || background.recovery.length > 0
   const current = useRef<Tab>("files")
   if (tab) current.current = tab
@@ -449,9 +518,9 @@ export default function Panel({ ws, task, cwd, branch, project, runtime, selectT
         <Suspense fallback={<p className="hint">加载预览…</p>}><Preview key={key(file)} ws={ws} file={file}/></Suspense>
       </> : <p className="hint">从文件树或成果列表选择文件。</p>}
     </div>
-    {active === "background" && task && hasBackground && <BackgroundTasks key={task} id={task} view={background} select={selectTask}/>}
-    {active === "changes" && <Changes ws={ws} task={task} key={task}/>}
-    {active === "artifacts" && <Versions ws={ws}/>}
+    {tab && active === "background" && task && hasBackground && <BackgroundTasks key={task} id={task} view={background} select={selectTask}/>}
+    {tab && active === "changes" && <Changes ws={ws} task={task} key={task}/>}
+    {tab && active === "artifacts" && <Versions ws={ws}/>}
     <div hidden={active !== "browser"} className="pane"><Suspense fallback={<p className="hint">加载浏览器…</p>}>{tab === "browser" && <Browser key={ws.id}/>}</Suspense></div>
     <div hidden={active !== "terminal"} className="pane">
       {term ? <>

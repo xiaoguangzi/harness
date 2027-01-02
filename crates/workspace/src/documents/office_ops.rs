@@ -60,9 +60,7 @@ fn validate_text(text: &str, allow_newlines: bool) -> Result<(), DocError> {
     }
     for ch in text.chars() {
         let allowed_control = allow_newlines && matches!(ch, '\n' | '\r' | '\t');
-        if (ch.is_control() && !allowed_control)
-            || matches!(ch, '\u{fffe}' | '\u{ffff}')
-        {
+        if (ch.is_control() && !allowed_control) || matches!(ch, '\u{fffe}' | '\u{ffff}') {
             return Err(invalid("文本包含非法控制字符"));
         }
     }
@@ -177,11 +175,12 @@ fn normalize_formula(input: &str) -> Result<String, DocError> {
     if in_string || parens != 0 || brackets != 0 {
         return Err(invalid("公式引号或括号不匹配"));
     }
-    if formula
-        .chars()
-        .last()
-        .is_some_and(|last| matches!(last, '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ',' | ':'))
-    {
+    if formula.chars().last().is_some_and(|last| {
+        matches!(
+            last,
+            '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ',' | ':'
+        )
+    }) {
         return Err(invalid("公式不完整"));
     }
     Ok(formula.to_owned())
@@ -189,11 +188,7 @@ fn normalize_formula(input: &str) -> Result<String, DocError> {
 
 // ---------- zip package I/O ----------
 
-fn read_part(
-    bytes: &[u8],
-    name: &str,
-    budget: &mut usize,
-) -> Result<Option<String>, DocError> {
+fn read_part(bytes: &[u8], name: &str, budget: &mut usize) -> Result<Option<String>, DocError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| invalid(format!("无法打开 Office 压缩包: {e}")))?;
     if !archive.file_names().any(|part| part == name) {
@@ -217,10 +212,7 @@ fn read_required(bytes: &[u8], name: &str, budget: &mut usize) -> Result<String,
     read_part(bytes, name, budget)?.ok_or_else(|| invalid(format!("文档缺少部件: {name}")))
 }
 
-fn rewrite_zip(
-    bytes: &[u8],
-    changed: &HashMap<String, String>,
-) -> Result<Vec<u8>, DocError> {
+fn rewrite_zip(bytes: &[u8], changed: &HashMap<String, String>) -> Result<Vec<u8>, DocError> {
     super::zip_guard::validate_zip(bytes)
         .map_err(|e| invalid(format!("压缩包安全校验失败: {e}")))?;
     for (name, xml) in changed {
@@ -263,10 +255,7 @@ fn rewrite_zip(
 
 // ---------- XML splicing helpers ----------
 
-fn splice(
-    xml: &str,
-    mut edits: Vec<(usize, usize, String)>,
-) -> Result<String, DocError> {
+fn splice(xml: &str, mut edits: Vec<(usize, usize, String)>) -> Result<String, DocError> {
     edits.sort_by_key(|(start, end, _)| (*start, *end));
     let mut out = String::with_capacity(xml.len() + 64);
     let mut cursor = 0;
@@ -343,7 +332,11 @@ fn remove_attr_xml(xml: &str, node: Node<'_, '_>, name: &str) -> String {
     if let Some(attr) = node.attributes().find(|attr| attr.name() == name) {
         let start = attr.range().start.saturating_sub(node.range().start);
         let end = attr.range().end.saturating_sub(node.range().start);
-        if start < end && end <= raw_node.len() && raw_node.is_char_boundary(start) && raw_node.is_char_boundary(end) {
+        if start < end
+            && end <= raw_node.len()
+            && raw_node.is_char_boundary(start)
+            && raw_node.is_char_boundary(end)
+        {
             raw_node.replace_range(start..end, "");
         }
     }
@@ -378,7 +371,11 @@ pub fn apply_op(
             require_format(format, DocumentFormat::Xlsx, "set_cell")?;
             xlsx_set_cell(bytes, sheet, cell, value)
         }
-        DocOpKind::SetFormula { sheet, cell, formula } => {
+        DocOpKind::SetFormula {
+            sheet,
+            cell,
+            formula,
+        } => {
             require_format(format, DocumentFormat::Xlsx, "set_formula")?;
             xlsx_set_formula(bytes, sheet, cell, formula)
         }
@@ -389,6 +386,10 @@ pub fn apply_op(
         | DocOpKind::SetTableCell { .. } => {
             require_format(format, DocumentFormat::Docx, "docx 操作")?;
             docx_apply(bytes, kind)
+        }
+        DocOpKind::SetShapeBounds { .. } => {
+            require_format(format, DocumentFormat::Pptx, "set_shape_bounds")?;
+            pptx_bounds(bytes, kind)
         }
         DocOpKind::SetShapeText { .. } => {
             require_format(format, DocumentFormat::Pptx, "set_shape_text")?;
@@ -512,8 +513,7 @@ fn resolve_sheet_part(bytes: &[u8], sheet: &SheetRef) -> Result<String, DocError
                     .descendants()
                     .filter(|node| local_name(&node) == "Relationship")
                 {
-                    if let (Some(id), Some(target)) =
-                        (attr_val(rel, "Id"), attr_val(rel, "Target"))
+                    if let (Some(id), Some(target)) = (attr_val(rel, "Id"), attr_val(rel, "Target"))
                     {
                         targets.insert(id.to_owned(), normalize_rel_target(target));
                     }
@@ -615,10 +615,7 @@ fn update_sheet_cell(
             existing_formula_type: formula_type,
         };
         let new_cell = build(&slot)?;
-        return splice(
-            xml,
-            vec![(node.range().start, node.range().end, new_cell)],
-        );
+        return splice(xml, vec![(node.range().start, node.range().end, new_cell)]);
     }
 
     let rows: Vec<Node<'_, '_>> = sheet_data
@@ -649,9 +646,7 @@ fn update_sheet_cell(
         let new_cell = build(&slot)?;
         let (row_base, row_self_closing) = tag_parts(row_raw)?;
         if row_self_closing {
-            let replacement = format!(
-                "{row_base}>{new_cell}</{row_prefix}row>"
-            );
+            let replacement = format!("{row_base}>{new_cell}</{row_prefix}row>");
             return splice(
                 xml,
                 vec![(row_node.range().start, row_node.range().end, replacement)],
@@ -695,7 +690,11 @@ fn update_sheet_cell(
         let replacement = format!("{sd_base}>{new_row}</{sd_prefix}sheetData>");
         return splice(
             xml,
-            vec![(sheet_data.range().start, sheet_data.range().end, replacement)],
+            vec![(
+                sheet_data.range().start,
+                sheet_data.range().end,
+                replacement,
+            )],
         );
     }
     let mut position = None;
@@ -756,10 +755,7 @@ fn update_dimension(xml: &str, col: u32, row: u32) -> Result<String, DocError> {
         if updated == reference {
             return Ok(xml.to_owned());
         }
-        if let Some(attr) = dimension
-            .attributes()
-            .find(|attr| attr.name() == "ref")
-        {
+        if let Some(attr) = dimension.attributes().find(|attr| attr.name() == "ref") {
             return splice(
                 xml,
                 vec![(
@@ -786,10 +782,7 @@ fn update_dimension(xml: &str, col: u32, row: u32) -> Result<String, DocError> {
     let candidates = ["sheetViews", "sheetFormatPr", "cols", "sheetData"];
     let mut position = None;
     for candidate in candidates {
-        if let Some(node) = root
-            .children()
-            .find(|child| local_name(child) == candidate)
-        {
+        if let Some(node) = root.children().find(|child| local_name(child) == candidate) {
             position = Some(node.range().start);
             break;
         }
@@ -798,10 +791,7 @@ fn update_dimension(xml: &str, col: u32, row: u32) -> Result<String, DocError> {
         Some(position) => position,
         None => close_tag_start(xml, root, local_name(&root), &root_prefix)?,
     };
-    let new_dimension = format!(
-        "<{root_prefix}dimension ref=\"{}\"/>",
-        cell_name(col, row)
-    );
+    let new_dimension = format!("<{root_prefix}dimension ref=\"{}\"/>", cell_name(col, row));
     splice(xml, vec![(position, position, new_dimension)])
 }
 
@@ -831,7 +821,12 @@ fn xlsx_set_cell(
                     "<{prefix}is><{prefix}t xml:space=\"preserve\">{}</{prefix}t></{prefix}is>{ext}",
                     escape_text(text)
                 );
-                Ok(assemble_cell(&slot.open_base, Some("inlineStr"), &body, prefix))
+                Ok(assemble_cell(
+                    &slot.open_base,
+                    Some("inlineStr"),
+                    &body,
+                    prefix,
+                ))
             }
             CellValue::Number(number) => {
                 let body = format!("<{prefix}v>{number}</{prefix}v>{ext}");
@@ -856,10 +851,7 @@ fn set_full_calc_on_load(xml: &str) -> Result<String, DocError> {
     let doc = parse(xml)?;
     let root = doc.root_element();
     let wb_prefix = tag_prefix(raw(xml, root));
-    if let Some(calc) = doc
-        .descendants()
-        .find(|node| local_name(node) == "calcPr")
-    {
+    if let Some(calc) = doc.descendants().find(|node| local_name(node) == "calcPr") {
         let without_attr = remove_attr_xml(xml, calc, "fullCalcOnLoad");
         let (base, self_closing) = tag_parts(&without_attr)?;
         let end = open_tag_end(&without_attr)?;
@@ -915,17 +907,12 @@ fn xlsx_set_formula(
     let updated = update_sheet_cell(&xml, col, row, |slot| {
         if let Some(formula_type) = slot.existing_formula_type.as_deref() {
             if matches!(formula_type, "shared" | "array" | "dataTable") {
-                return Err(unsupported(format!(
-                    "不支持修改 {formula_type} 公式单元格"
-                )));
+                return Err(unsupported(format!("不支持修改 {formula_type} 公式单元格")));
             }
         }
         let prefix = &slot.prefix;
         let ext = slot.ext_xml.as_deref().unwrap_or("");
-        let body = format!(
-            "<{prefix}f>{}</{prefix}f>{ext}",
-            escape_text(&formula)
-        );
+        let body = format!("<{prefix}f>{}</{prefix}f>{ext}", escape_text(&formula));
         Ok(assemble_cell(&slot.open_base, None, &body, prefix))
     })?;
     let updated = update_dimension(&updated, col, row)?;
@@ -940,18 +927,9 @@ fn xlsx_set_formula(
 
 // ---------- DOCX ----------
 
-fn docx_paragraph_nodes<'a, 'input>(
-    doc: &'a Document<'input>,
-) -> Vec<Node<'a, 'input>> {
+fn docx_paragraph_nodes<'a, 'input>(doc: &'a Document<'input>) -> Vec<Node<'a, 'input>> {
     doc.descendants()
-        .filter(|node| {
-            local_name(node) == "p"
-                && !node
-                    .ancestors()
-                    .skip(1)
-                    .any(|ancestor| local_name(&ancestor) == "p")
-                && node.descendants().any(|child| local_name(&child) == "t")
-        })
+        .filter(super::office::docx_paragraph)
         .collect()
 }
 
@@ -989,9 +967,7 @@ fn docx_mutable_parent(node: Node<'_, '_>) -> Result<(), DocError> {
         .unwrap_or("");
     match parent {
         "body" | "tc" | "sdtContent" | "txbxContent" | "hdr" | "ftr" => Ok(()),
-        other => Err(unsupported(format!(
-            "不支持在该结构中编辑段落 ({other})"
-        ))),
+        other => Err(unsupported(format!("不支持在该结构中编辑段落 ({other})"))),
     }
 }
 
@@ -1052,12 +1028,20 @@ fn docx_insert_paragraph(
         (Some(after), None) => Some((after, true)),
         (None, Some(before)) => Some((before, false)),
         (Some(_), Some(_)) => {
-            return Err(invalid("insert_paragraph 不能同时指定 after_block_id 和 before_block_id"))
+            return Err(invalid(
+                "insert_paragraph 不能同时指定 after_block_id 和 before_block_id",
+            ));
         }
-        (None, None) => return Err(invalid("insert_paragraph 需要 after_block_id 或 before_block_id")),
+        (None, None) => {
+            return Err(invalid(
+                "insert_paragraph 需要 after_block_id 或 before_block_id",
+            ));
+        }
     };
     let Some((target_id, after)) = target_id else {
-        return Err(invalid("insert_paragraph 需要 after_block_id 或 before_block_id"));
+        return Err(invalid(
+            "insert_paragraph 需要 after_block_id 或 before_block_id",
+        ));
     };
     let mut budget = MAX_XML_BUDGET;
     let xml = read_required(bytes, "word/document.xml", &mut budget)?;
@@ -1089,9 +1073,7 @@ fn docx_delete_paragraph(bytes: &[u8], block_id: &str) -> Result<Vec<u8>, DocErr
     {
         return Err(invalid("不能删除包含分节符（sectPr）的段落"));
     }
-    let parent = target
-        .parent()
-        .ok_or_else(|| invalid("段落缺少父元素"))?;
+    let parent = target.parent().ok_or_else(|| invalid("段落缺少父元素"))?;
     match local_name(&parent) {
         "tc" => {
             let paragraphs = parent
@@ -1105,9 +1087,7 @@ fn docx_delete_paragraph(bytes: &[u8], block_id: &str) -> Result<Vec<u8>, DocErr
         "body" => {
             let blocks = parent
                 .children()
-                .filter(|child| {
-                    matches!(local_name(child), "p" | "tbl" | "sdt")
-                })
+                .filter(|child| matches!(local_name(child), "p" | "tbl" | "sdt"))
                 .count();
             if blocks <= 1 {
                 return Err(invalid("不能删除文档最后一个段落"));
@@ -1136,14 +1116,8 @@ fn docx_set_paragraph_style(
     let target = find_docx_paragraph(&doc, block_id)?;
     docx_mutable_parent(target)?;
     let (prefix, attr_prefix) = docx_prefixes(&xml, target)?;
-    let edit = if let Some(ppr) = target
-        .children()
-        .find(|child| local_name(child) == "pPr")
-    {
-        if let Some(pstyle) = ppr
-            .children()
-            .find(|child| local_name(child) == "pStyle")
-        {
+    let edit = if let Some(ppr) = target.children().find(|child| local_name(child) == "pPr") {
+        if let Some(pstyle) = ppr.children().find(|child| local_name(child) == "pStyle") {
             let pstyle_prefix = tag_prefix(raw(&xml, pstyle));
             (
                 pstyle.range().start,
@@ -1366,9 +1340,7 @@ fn docx_set_run_format(
     for run in runs {
         let run_raw = raw(&xml, run);
         let run_prefix = tag_prefix(run_raw);
-        let rpr = run
-            .children()
-            .find(|child| local_name(child) == "rPr");
+        let rpr = run.children().find(|child| local_name(child) == "rPr");
         let (element_prefix, existing_rpr) = match rpr {
             Some(rpr) => {
                 let rpr_raw = raw(&xml, rpr);
@@ -1381,12 +1353,7 @@ fn docx_set_run_format(
                 let children: Vec<(String, String)> = rpr
                     .children()
                     .filter(|child| child.is_element())
-                    .map(|child| {
-                        (
-                            local_name(&child).to_owned(),
-                            raw(&xml, child).to_owned(),
-                        )
-                    })
+                    .map(|child| (local_name(&child).to_owned(), raw(&xml, child).to_owned()))
                     .collect();
                 (element, Some((rpr, children)))
             }
@@ -1562,12 +1529,88 @@ fn docx_apply(bytes: &[u8], kind: &DocOpKind) -> Result<Vec<u8>, DocError> {
 
 // ---------- PPTX ----------
 
+fn pptx_bounds(bytes: &[u8], kind: &DocOpKind) -> Result<Vec<u8>, DocError> {
+    let DocOpKind::SetShapeBounds {
+        slide,
+        shape_id,
+        x,
+        y,
+        cx,
+        cy,
+    } = *kind
+    else {
+        return Err(invalid("缺少形状位置"));
+    };
+    if slide == 0
+        || cx <= 0
+        || cy <= 0
+        || [x, y, cx, cy]
+            .iter()
+            .any(|v| v.unsigned_abs() > 100_000_000)
+    {
+        return Err(invalid("形状坐标超出范围"));
+    }
+    let part = format!("ppt/slides/slide{slide}.xml");
+    let mut budget = MAX_XML_BUDGET;
+    let xml = read_part(bytes, &part, &mut budget)?.ok_or_else(|| invalid("幻灯片不存在"))?;
+    let doc = parse(&xml)?;
+    let mut matches = doc.descendants().filter(|n| {
+        local_name(n) == "cNvPr"
+            && n.attribute("id").and_then(|v| v.parse::<u32>().ok()) == Some(shape_id)
+    });
+    let shape = matches
+        .next()
+        .and_then(|n| n.parent_element()?.parent_element())
+        .ok_or_else(|| invalid("形状不存在"))?;
+    if matches.next().is_some()
+        || !matches!(local_name(&shape), "sp" | "pic")
+        || !shape
+            .parent_element()
+            .is_some_and(|p| local_name(&p) == "spTree")
+        || shape.descendants().any(|n| {
+            ["noMove", "noResize"]
+                .iter()
+                .any(|a| matches!(n.attribute(*a), Some("1" | "true")))
+        })
+    {
+        return Err(unsupported("不能移动组合、锁定或不唯一的形状"));
+    }
+    let transform = shape
+        .children()
+        .find(|n| local_name(n) == "spPr")
+        .and_then(|sp| sp.children().find(|n| local_name(n) == "xfrm"))
+        .ok_or_else(|| unsupported("无法修改继承的布局"))?;
+    let mut patches = Vec::new();
+    for (tag, attrs) in [
+        ("off", [("x", x), ("y", y)]),
+        ("ext", [("cx", cx), ("cy", cy)]),
+    ] {
+        let node = transform
+            .children()
+            .find(|n| local_name(n) == tag)
+            .ok_or_else(|| unsupported("形状缺少位置"))?;
+        for (name, value) in attrs {
+            let attr = node
+                .attribute_node(name)
+                .ok_or_else(|| invalid("形状坐标不完整"))?;
+            patches.push((attr.range_value(), value.to_string()));
+        }
+    }
+    patches.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut out = xml.clone();
+    for (range, value) in patches {
+        out.replace_range(range, &value);
+    }
+    rewrite_zip(bytes, &HashMap::from([(part, out)]))
+}
+
 fn pptx_set_shape_text(bytes: &[u8], kind: &DocOpKind) -> Result<Vec<u8>, DocError> {
     let DocOpKind::SetShapeText {
         slide,
         shape,
         shape_id,
         text,
+        ..
     } = kind
     else {
         return Err(invalid("不是 pptx 操作"));
@@ -1585,9 +1628,10 @@ fn pptx_set_shape_text(bytes: &[u8], kind: &DocOpKind) -> Result<Vec<u8>, DocErr
         .ok_or_else(|| invalid(format!("幻灯片不存在: {slide}")))?;
     let doc = parse(&xml)?;
     let mut target = None;
-    for candidate in doc.descendants().filter(|node| {
-        matches!(local_name(node), "sp" | "cxnSp")
-    }) {
+    for candidate in doc
+        .descendants()
+        .filter(|node| matches!(local_name(node), "sp" | "cxnSp"))
+    {
         let Some(props) = candidate
             .descendants()
             .find(|node| local_name(node) == "cNvPr")
@@ -1657,6 +1701,38 @@ fn pptx_set_shape_text(bytes: &[u8], kind: &DocOpKind) -> Result<Vec<u8>, DocErr
         })
         .unwrap_or_default();
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    // A scalar replacement must not silently flatten fields or rich text.
+    if tx_body.descendants().any(|n| {
+        matches!(
+            local_name(&n),
+            "fld" | "br" | "hlinkClick" | "hlinkMouseOver"
+        )
+    }) || paragraphs
+        .iter()
+        .any(|p| p.children().filter(|n| local_name(n) == "r").count() > 1)
+    {
+        return Err(unsupported(
+            "此文本框含混合格式、换行符或链接，请在外部应用中编辑",
+        ));
+    }
+    // Preserve each paragraph's own formatting, language and endParaRPr on simple edits.
+    let texts: Vec<_> = paragraphs
+        .iter()
+        .filter_map(|p| {
+            p.descendants()
+                .find(|n| local_name(n) == "t")?
+                .first_child()
+                .filter(|n| n.is_text())
+        })
+        .collect();
+    if texts.len() == paragraphs.len() && normalized.split('\n').count() == texts.len() {
+        let changes = texts
+            .iter()
+            .zip(normalized.split('\n'))
+            .map(|(node, line)| (node.range().start, node.range().end, escape_text(line)))
+            .collect();
+        return rewrite_zip(bytes, &HashMap::from([(part, splice(&xml, changes)?)]));
+    }
     let mut new_paragraphs = String::new();
     for line in normalized.split('\n') {
         if line.is_empty() {
@@ -1673,11 +1749,7 @@ fn pptx_set_shape_text(bytes: &[u8], kind: &DocOpKind) -> Result<Vec<u8>, DocErr
     let updated = if let (Some(first), Some(last)) = (paragraphs.first(), paragraphs.last()) {
         splice(
             &xml,
-            vec![(
-                first.range().start,
-                last.range().end,
-                new_paragraphs,
-            )],
+            vec![(first.range().start, last.range().end, new_paragraphs)],
         )?
     } else {
         let (base, self_closing) = tag_parts(tx_raw)?;

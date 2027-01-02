@@ -2,7 +2,7 @@
 //! envelope per document: `~/.harness/document-drafts/<workspace_id>/<doc_id>.draft`.
 //! Files are created 0600; a workspace keeps at most 64 drafts, each at most
 //! 8 MiB compressed, and drafts older than 30 days are pruned.
-use crate::documents::{DocOp, DocumentFormat};
+use crate::documents::{DocOp, DocumentFormat, txn::TxnState};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,8 @@ pub const MAX_DRAFTS_PER_WORKSPACE: usize = 64;
 pub const MAX_DRAFT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DRAFT_UNCOMPRESSED: u64 = 64 * 1024 * 1024;
 pub const DRAFT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const LEGACY_VERSION: u32 = 1;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -48,6 +49,13 @@ pub struct Draft {
     pub updated_at: u64,
     pub ops: Vec<DocOp>,
     pub base: Vec<u8>,
+    /// Verified view bytes (candidate/commit result). Recovery restores these
+    /// directly instead of re-running an external engine.
+    pub view: Option<Vec<u8>>,
+    /// Verified snapshots keyed by digest (version history / undo).
+    pub snapshots: Vec<(String, Vec<u8>)>,
+    /// Pending candidates, version history and backend lock.
+    pub txn: TxnState,
 }
 
 impl Draft {
@@ -75,6 +83,14 @@ struct DraftHeader {
     updated_at: u64,
     ops: Vec<DocOp>,
     base_len: u64,
+    #[serde(default)]
+    view_len: u64,
+    #[serde(default)]
+    has_view: bool,
+    #[serde(default)]
+    snapshots: Vec<(String, u64)>,
+    #[serde(default)]
+    txn: TxnState,
 }
 
 #[derive(Clone, Debug)]
@@ -122,12 +138,26 @@ impl DraftStore {
             updated_at: draft.updated_at,
             ops: draft.ops.clone(),
             base_len: draft.base.len() as u64,
+            view_len: draft.view.as_ref().map(|v| v.len() as u64).unwrap_or(0),
+            has_view: draft.view.is_some(),
+            snapshots: draft
+                .snapshots
+                .iter()
+                .map(|(digest, bytes)| (digest.clone(), bytes.len() as u64))
+                .collect(),
+            txn: draft.txn.clone(),
         };
         let header = serde_json::to_vec(&header)?;
         let mut raw = Vec::with_capacity(4 + header.len() + draft.base.len());
         raw.extend_from_slice(&(header.len() as u32).to_le_bytes());
         raw.extend_from_slice(&header);
         raw.extend_from_slice(&draft.base);
+        if let Some(view) = &draft.view {
+            raw.extend_from_slice(view);
+        }
+        for (_, bytes) in &draft.snapshots {
+            raw.extend_from_slice(bytes);
+        }
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(&raw)?;
         Ok(encoder.finish()?)
@@ -145,9 +175,48 @@ impl DraftStore {
         let header_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
         ensure!(4 + header_len <= raw.len(), "草稿格式损坏");
         let header: DraftHeader = serde_json::from_slice(&raw[4..4 + header_len])?;
-        ensure!(header.version == VERSION, "不支持的草稿版本");
-        let base = raw[4 + header_len..].to_vec();
-        ensure!(base.len() as u64 == header.base_len, "草稿基线长度不匹配");
+        ensure!(
+            header.version == VERSION || header.version == LEGACY_VERSION,
+            "不支持的草稿版本"
+        );
+        let payload = &raw[4 + header_len..];
+        ensure!(
+            payload.len() as u64 >= header.base_len,
+            "草稿基线长度不匹配"
+        );
+        let base = payload[..header.base_len as usize].to_vec();
+        if header.version == LEGACY_VERSION {
+            return Ok(Draft {
+                doc_id: header.doc_id,
+                path: header.path,
+                format: header.format,
+                base_revision: header.base_revision,
+                view_revision: header.view_revision,
+                updated_at: header.updated_at,
+                ops: header.ops,
+                base,
+                view: None,
+                snapshots: Vec::new(),
+                txn: TxnState::default(),
+            });
+        }
+        let mut cursor = header.base_len as usize;
+        let view = if header.has_view {
+            let end = cursor + header.view_len as usize;
+            ensure!(end <= payload.len(), "草稿视图长度不匹配");
+            let bytes = payload[cursor..end].to_vec();
+            cursor = end;
+            Some(bytes)
+        } else {
+            None
+        };
+        let mut snapshots = Vec::new();
+        for (digest, len) in &header.snapshots {
+            let end = cursor + *len as usize;
+            ensure!(end <= payload.len(), "草稿快照长度不匹配");
+            snapshots.push((digest.clone(), payload[cursor..end].to_vec()));
+            cursor = end;
+        }
         Ok(Draft {
             doc_id: header.doc_id,
             path: header.path,
@@ -157,6 +226,9 @@ impl DraftStore {
             updated_at: header.updated_at,
             ops: header.ops,
             base,
+            view,
+            snapshots,
+            txn: header.txn,
         })
     }
 
@@ -238,7 +310,11 @@ impl DraftStore {
                 if name.starts_with(".tmp-") {
                     if let Ok(meta) = entry.metadata() {
                         if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().map(|d| d.as_secs() > 3600).unwrap_or(false) {
+                            if modified
+                                .elapsed()
+                                .map(|d| d.as_secs() > 3600)
+                                .unwrap_or(false)
+                            {
                                 let _ = fs::remove_file(&path);
                             }
                         }
@@ -292,9 +368,13 @@ impl DraftStore {
             if !name.to_str().is_some_and(|name| name.ends_with(".draft")) {
                 continue;
             }
-            if let Ok(Some(draft)) = self
-                .load(entry.path().file_stem().and_then(|s| s.to_str()).unwrap_or(""))
-            {
+            if let Ok(Some(draft)) = self.load(
+                entry
+                    .path()
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(""),
+            ) {
                 infos.push(draft.info());
             }
         }
@@ -337,9 +417,14 @@ mod tests {
                 base_revision: "base".into(),
                 actor: Default::default(),
                 timestamp: 0,
-                kind: crate::documents::DocOpKind::ReplaceText { text: "hello".into() },
+                kind: crate::documents::DocOpKind::ReplaceText {
+                    text: "hello".into(),
+                },
             }],
             base: b"base bytes".to_vec(),
+            view: Some(b"hello".to_vec()),
+            snapshots: vec![("dig".into(), b"snap".to_vec())],
+            txn: TxnState::default(),
         }
     }
 

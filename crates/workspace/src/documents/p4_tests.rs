@@ -1,8 +1,8 @@
 use super::*;
 use office_ops::apply_op;
 use std::io::{Cursor, Read, Write};
-use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
+use zip::write::SimpleFileOptions;
 
 fn package(parts: &[(&str, &str)]) -> Vec<u8> {
     package_methods(
@@ -17,7 +17,10 @@ fn package_methods(parts: &[(&str, &str, CompressionMethod)]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, body, method) in parts {
         writer
-            .start_file(*name, SimpleFileOptions::default().compression_method(*method))
+            .start_file(
+                *name,
+                SimpleFileOptions::default().compression_method(*method),
+            )
             .unwrap();
         writer.write_all(body.as_bytes()).unwrap();
     }
@@ -27,7 +30,11 @@ fn package_methods(parts: &[(&str, &str, CompressionMethod)]) -> Vec<u8> {
 fn unzip_part(bytes: &[u8], name: &str) -> String {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut body = String::new();
-    archive.by_name(name).unwrap().read_to_string(&mut body).unwrap();
+    archive
+        .by_name(name)
+        .unwrap()
+        .read_to_string(&mut body)
+        .unwrap();
     body
 }
 
@@ -39,7 +46,11 @@ fn entry_compression(bytes: &[u8], name: &str) -> CompressionMethod {
 fn entry_bytes(bytes: &[u8], name: &str) -> Vec<u8> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut body = Vec::new();
-    archive.by_name(name).unwrap().read_to_end(&mut body).unwrap();
+    archive
+        .by_name(name)
+        .unwrap()
+        .read_to_end(&mut body)
+        .unwrap();
     body
 }
 
@@ -83,9 +94,17 @@ fn xlsx_set_cell_handles_types_inserts_rows_dimension_and_preserves_zip() {
     let rels_xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
     let original = package_methods(&[
         ("xl/workbook.xml", workbook_xml, CompressionMethod::Deflated),
-        ("xl/_rels/workbook.xml.rels", rels_xml, CompressionMethod::Deflated),
+        (
+            "xl/_rels/workbook.xml.rels",
+            rels_xml,
+            CompressionMethod::Deflated,
+        ),
         ("xl/worksheets/sheet1.xml", sheet, CompressionMethod::Stored),
-        ("[Content_Types].xml", "<Types/>", CompressionMethod::Deflated),
+        (
+            "[Content_Types].xml",
+            "<Types/>",
+            CompressionMethod::Deflated,
+        ),
     ]);
     let styles_before = entry_bytes(&original, "[Content_Types].xml");
 
@@ -101,13 +120,19 @@ fn xlsx_set_cell_handles_types_inserts_rows_dimension_and_preserves_zip() {
     );
     let xml = unzip_part(&out, "xl/worksheets/sheet1.xml");
     assert!(xml.contains("t=\"inlineStr\""), "{xml}");
-    assert!(xml.contains("<is><t xml:space=\"preserve\">Tom &amp; &lt;Jerry&gt;</t></is>"), "{xml}");
+    assert!(
+        xml.contains("<is><t xml:space=\"preserve\">Tom &amp; &lt;Jerry&gt;</t></is>"),
+        "{xml}"
+    );
     assert!(!xml.contains("sharedStrings"));
     assert_eq!(blocks_of(&out, "a.xlsx")[0].text, "Tom & <Jerry>");
     assert_eq!(blocks_of(&out, "a.xlsx")[0].sheet.as_deref(), Some("Data"));
     assert_eq!(blocks_of(&out, "a.xlsx")[0].cell.as_deref(), Some("A1"));
     assert_eq!(entry_bytes(&out, "[Content_Types].xml"), styles_before);
-    assert_eq!(entry_compression(&out, "xl/worksheets/sheet1.xml"), CompressionMethod::Stored);
+    assert_eq!(
+        entry_compression(&out, "xl/worksheets/sheet1.xml"),
+        CompressionMethod::Stored
+    );
     super::zip_guard::validate_zip(&out).unwrap();
 
     // Numeric and boolean writes.
@@ -140,7 +165,10 @@ fn xlsx_set_cell_handles_types_inserts_rows_dimension_and_preserves_zip() {
     let xml = unzip_part(&out, "xl/worksheets/sheet1.xml");
     assert!(xml.contains("r=\"D5\" t=\"b\"><v>1</v>"), "{xml}");
     // New row is appended after row 1 and dimension expanded to D5.
-    assert!(xml.find("r=\"1\"").unwrap() < xml.find("r=\"5\"").unwrap(), "{xml}");
+    assert!(
+        xml.find("r=\"1\"").unwrap() < xml.find("r=\"5\"").unwrap(),
+        "{xml}"
+    );
     assert!(xml.contains("ref=\"A1:D5\""), "{xml}");
     assert!(roxmltree::Document::parse(&xml).is_ok());
     assert_eq!(blocks_of(&out, "a.xlsx").last().unwrap().text, "true");
@@ -234,8 +262,14 @@ fn xlsx_set_formula_clears_cache_sets_calcpr_and_rejects_bad_input() {
         },
     );
     let xml = unzip_part(&out, "xl/worksheets/sheet1.xml");
-    assert!(xml.contains("<c r=\"B1\" s=\"2\"><f>SUM(A1,C1)</f></c>"), "{xml}");
-    assert!(!xml.contains("<v>2</v>"), "stale cache must be cleared: {xml}");
+    assert!(
+        xml.contains("<c r=\"B1\" s=\"2\"><f>SUM(A1,C1)</f></c>"),
+        "{xml}"
+    );
+    assert!(
+        !xml.contains("<v>2</v>"),
+        "stale cache must be cleared: {xml}"
+    );
     assert!(!xml.contains(" t=\"str\""), "{xml}");
     let workbook = unzip_part(&out, "xl/workbook.xml");
     assert!(workbook.contains("fullCalcOnLoad=\"1\""), "{workbook}");
@@ -250,7 +284,10 @@ fn xlsx_set_formula_clears_cache_sets_calcpr_and_rejects_bad_input() {
     let no_calc = package(&[
         ("xl/workbook.xml", workbook_plain),
         ("xl/_rels/workbook.xml.rels", rels_xml),
-        ("xl/worksheets/sheet1.xml", r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#,
+        ),
     ]);
     let out = apply(
         &no_calc,
@@ -262,8 +299,14 @@ fn xlsx_set_formula_clears_cache_sets_calcpr_and_rejects_bad_input() {
         },
     );
     let workbook = unzip_part(&out, "xl/workbook.xml");
-    assert!(workbook.contains("<calcPr fullCalcOnLoad=\"1\"/>"), "{workbook}");
-    assert!(workbook.find("calcPr").unwrap() < workbook.find("extLst").unwrap(), "{workbook}");
+    assert!(
+        workbook.contains("<calcPr fullCalcOnLoad=\"1\"/>"),
+        "{workbook}"
+    );
+    assert!(
+        workbook.find("calcPr").unwrap() < workbook.find("extLst").unwrap(),
+        "{workbook}"
+    );
 
     // Shared formula target is rejected instead of corrupting dependents.
     let shared_sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="shared" si="0" ref="A1:A2">1+1</f><v>2</v></c><c r="A2"><f t="shared" si="0"/><v>2</v></c></row></sheetData></worksheet>"#;
@@ -308,8 +351,16 @@ fn docx_fixture() -> Vec<u8> {
     let document = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body><w:p w14:paraId="11111111"><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:color w:val="00FF00"/><w:u w:val="double"/></w:rPr><w:t>Alpha</w:t></w:r></w:p><w:p><w:r><w:t>Beta &amp; &lt;x&gt;</w:t></w:r></w:p><w:p><w:r><w:t>Alpha</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:body></w:document>"#;
     package_methods(&[
         ("word/document.xml", document, CompressionMethod::Stored),
-        ("word/styles.xml", "<styles>preserve-me</styles>", CompressionMethod::Deflated),
-        ("[Content_Types].xml", "<Types/>", CompressionMethod::Deflated),
+        (
+            "word/styles.xml",
+            "<styles>preserve-me</styles>",
+            CompressionMethod::Deflated,
+        ),
+        (
+            "[Content_Types].xml",
+            "<Types/>",
+            CompressionMethod::Deflated,
+        ),
     ])
 }
 
@@ -343,13 +394,19 @@ fn docx_insert_delete_style_run_format_table_and_sectpr() {
     assert!(xml.contains("w:val=\"Heading1\""), "{xml}");
     assert!(xml.contains("Hello &amp; &lt;World&gt;"), "{xml}");
     assert!(xml.contains("<w:br/>"), "{xml}");
-    assert!(xml.rfind("sectPr").unwrap() > xml.find("Heading1").unwrap(), "{xml}");
+    assert!(
+        xml.rfind("sectPr").unwrap() > xml.find("Heading1").unwrap(),
+        "{xml}"
+    );
     let after_insert = blocks_of(&out, "a.docx");
     assert_eq!(after_insert.len(), 5);
     assert_eq!(after_insert[1].text, "Hello & <World>line2");
     assert_eq!(after_insert[1].style.as_deref(), Some("Heading1"));
     assert_eq!(entry_bytes(&out, "word/styles.xml"), styles_before);
-    assert_eq!(entry_compression(&out, "word/document.xml"), CompressionMethod::Stored);
+    assert_eq!(
+        entry_compression(&out, "word/document.xml"),
+        CompressionMethod::Stored
+    );
     super::zip_guard::validate_zip(&out).unwrap();
 
     // insert before the Beta paragraph using its stable content id, style Normal => no pPr.
@@ -378,7 +435,10 @@ fn docx_insert_delete_style_run_format_table_and_sectpr() {
             style: "Heading2".into(),
         },
     );
-    assert_eq!(blocks_of(&out, "a.docx")[3].style.as_deref(), Some("Heading2"));
+    assert_eq!(
+        blocks_of(&out, "a.docx")[3].style.as_deref(),
+        Some("Heading2")
+    );
 
     // set_run_format keeps schema order rFonts, b, i, color and removes u when false.
     let out = apply(
@@ -450,9 +510,7 @@ fn docx_insert_delete_style_run_format_table_and_sectpr() {
     let out = apply(
         &out,
         DocumentFormat::Docx,
-        DocOpKind::DeleteParagraph {
-            block_id: beta_id,
-        },
+        DocOpKind::DeleteParagraph { block_id: beta_id },
     );
     let xml = unzip_part(&out, "word/document.xml");
     assert!(xml.contains("sectPr"));
@@ -476,7 +534,9 @@ fn docx_delete_protects_sectpr_table_last_and_only_paragraph() {
     let error = apply_err(
         &single,
         DocumentFormat::Docx,
-        DocOpKind::DeleteParagraph { block_id: "0".into() },
+        DocOpKind::DeleteParagraph {
+            block_id: "0".into(),
+        },
     );
     assert_eq!(error.code(), "invalid_input");
 
@@ -497,7 +557,10 @@ fn docx_delete_protects_sectpr_table_last_and_only_paragraph() {
 
     let sect_doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>section</w:t></w:r></w:p><w:p><w:r><w:t>keep</w:t></w:r></w:p></w:body></w:document>"#;
     let sect_bytes = package(&[("word/document.xml", sect_doc)]);
-    let first = blocks_of(&sect_bytes, "a.docx")[0].block_id.clone().unwrap();
+    let first = blocks_of(&sect_bytes, "a.docx")[0]
+        .block_id
+        .clone()
+        .unwrap();
     let error = apply_err(
         &sect_bytes,
         DocumentFormat::Docx,
@@ -535,6 +598,7 @@ fn pptx_set_shape_text_handles_paragraphs_formatting_and_errors() {
         DocOpKind::SetShapeText {
             slide: 1,
             shape: Some("Title 1".into()),
+            creation_id: None,
             shape_id: None,
             text: "Hello & <PPT>\nSecond line\n\nLast".into(),
         },
@@ -549,24 +613,34 @@ fn pptx_set_shape_text_handles_paragraphs_formatting_and_errors() {
         .children()
         .find(|child| child.tag_name().name() == "txBody")
         .unwrap();
-    assert!(tx
-        .children()
-        .any(|child| child.tag_name().name() == "bodyPr"));
-    assert!(tx.children().any(|child| child.tag_name().name() == "lstStyle"));
+    assert!(
+        tx.children()
+            .any(|child| child.tag_name().name() == "bodyPr")
+    );
+    assert!(
+        tx.children()
+            .any(|child| child.tag_name().name() == "lstStyle")
+    );
     let paragraphs: Vec<_> = tx
         .children()
         .filter(|child| child.tag_name().name() == "p")
         .collect();
     assert_eq!(paragraphs.len(), 4);
-    assert!(paragraphs.iter().all(|paragraph| paragraph.tag_name().namespace()
-        == Some("http://schemas.openxmlformats.org/drawingml/2006/main")));
+    assert!(
+        paragraphs
+            .iter()
+            .all(|paragraph| paragraph.tag_name().namespace()
+                == Some("http://schemas.openxmlformats.org/drawingml/2006/main"))
+    );
     // Formatting template preserved on first paragraph.
     assert!(paragraphs[0]
         .children()
         .any(|child| child.tag_name().name() == "pPr" && child.attribute("algn") == Some("ctr")));
-    assert!(paragraphs[0]
-        .descendants()
-        .any(|node| node.tag_name().name() == "rPr" && node.attribute("sz") == Some("2400")));
+    assert!(
+        paragraphs[0]
+            .descendants()
+            .any(|node| node.tag_name().name() == "rPr" && node.attribute("sz") == Some("2400"))
+    );
     let texts: Vec<String> = paragraphs
         .iter()
         .map(|paragraph| {
@@ -589,12 +663,17 @@ fn pptx_set_shape_text_handles_paragraphs_formatting_and_errors() {
         DocOpKind::SetShapeText {
             slide: 1,
             shape: None,
+            creation_id: None,
             shape_id: Some(3),
             text: "New body".into(),
         },
     );
     let blocks = blocks_of(&by_id, "a.pptx");
-    assert!(blocks.iter().any(|block| block.text == "New body" && block.shape.as_deref() == Some("Body 2")));
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.text == "New body" && block.shape.as_deref() == Some("Body 2"))
+    );
 
     // Missing shape / slide / no txBody.
     let missing_shape = apply_err(
@@ -603,6 +682,7 @@ fn pptx_set_shape_text_handles_paragraphs_formatting_and_errors() {
         DocOpKind::SetShapeText {
             slide: 1,
             shape: Some("Missing".into()),
+            creation_id: None,
             shape_id: None,
             text: "x".into(),
         },
@@ -614,6 +694,7 @@ fn pptx_set_shape_text_handles_paragraphs_formatting_and_errors() {
         DocOpKind::SetShapeText {
             slide: 9,
             shape: Some("Title 1".into()),
+            creation_id: None,
             shape_id: None,
             text: "x".into(),
         },
@@ -625,6 +706,7 @@ fn pptx_set_shape_text_handles_paragraphs_formatting_and_errors() {
         DocOpKind::SetShapeText {
             slide: 1,
             shape: Some("NoText 3".into()),
+            creation_id: None,
             shape_id: None,
             text: "x".into(),
         },
@@ -675,9 +757,11 @@ fn batch_with_invalid_semantic_op_is_atomic_and_leaves_disk_untouched() {
     assert_eq!(snapshot.view_revision, base);
     assert!(!snapshot.dirty);
     assert!(snapshot.staged_ops.is_empty());
-    assert_eq!(std::fs::read(dir.path().join("doc.docx")).unwrap(), original);
+    assert_eq!(
+        std::fs::read(dir.path().join("doc.docx")).unwrap(),
+        original
+    );
 }
-
 
 fn find_soffice() -> Option<std::path::PathBuf> {
     if let Ok(output) = std::process::Command::new("which").arg("soffice").output() {
@@ -805,7 +889,10 @@ fn libreoffice_opens_and_recalculates_generated_documents() {
         .find(|child| child.tag_name().name() == "v")
         .and_then(|v| v.text())
         .unwrap_or("");
-    assert_eq!(value, "13", "LibreOffice recalculated B1: {converted_sheet}");
+    assert_eq!(
+        value, "13",
+        "LibreOffice recalculated B1: {converted_sheet}"
+    );
 
     // DOCX: insert paragraph + run format opens in LibreOffice.
     let opened_docx = valid_docx_fixture();
@@ -849,6 +936,7 @@ fn libreoffice_opens_and_recalculates_generated_documents() {
         DocOpKind::SetShapeText {
             slide: 1,
             shape: Some("Title 1".into()),
+            creation_id: None,
             shape_id: None,
             text: "Hello\nSecond line".into(),
         },
@@ -863,3 +951,55 @@ fn libreoffice_opens_and_recalculates_generated_documents() {
     roxmltree::Document::parse(&unzip_part(&converted_pptx, "ppt/slides/slide1.xml")).unwrap();
 }
 
+#[test]
+fn pptx_bounds_roundtrip_preserves_text_and_protects_locked_objects() {
+    let xml = unzip_part(&pptx_fixture(), "ppt/slides/slide1.xml").replacen(
+        "<p:spPr/>",
+        r#"<p:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm></p:spPr>"#,
+        1,
+    );
+    let pack = |s: &str| package(&[("ppt/slides/slide1.xml", s)]);
+    let op = DocOpKind::SetShapeBounds {
+        slide: 1,
+        shape_id: 2,
+        x: 900,
+        y: 800,
+        cx: 700,
+        cy: 600,
+    };
+    let saved = apply(&pack(&xml), DocumentFormat::Pptx, op.clone());
+    let blocks = blocks_of(&saved, "deck.pptx");
+    assert_eq!(blocks[0].bounds_emu, Some([900, 800, 700, 600]));
+    assert_eq!(blocks[0].text, "Old title");
+    let locked = xml.replace(
+        "<p:cNvSpPr/>",
+        r#"<p:cNvSpPr><a:spLocks noMove="1"/></p:cNvSpPr>"#,
+    );
+    assert!(matches!(
+        apply_err(&pack(&locked), DocumentFormat::Pptx, op),
+        DocError::Unsupported(_)
+    ));
+}
+
+#[test]
+fn docx_write_blank_paragraphs_preserves_properties() {
+    let bytes = package(&[(
+        "word/document.xml",
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/><w:p><w:pPr><w:jc w:val="center"/></w:pPr></w:p></w:body></w:document>"#,
+    )]);
+    let edits = [
+        office::Edit {
+            id: 0,
+            text: "第一段".into(),
+        },
+        office::Edit {
+            id: 1,
+            text: "中文 & <文字>".into(),
+        },
+    ];
+    let (out, _) = office::process(&bytes, "sample.docx", &edits).unwrap();
+    let blocks = blocks_of(&out, "sample.docx");
+    assert_eq!(blocks[0].text, edits[0].text);
+    assert_eq!(blocks[1].text, edits[1].text);
+    assert_eq!(blocks[1].alignment.as_deref(), Some("center"));
+}

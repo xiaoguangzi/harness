@@ -27,42 +27,6 @@ export function Table({ text, separator }: { text: string; separator: string }) 
   return <Grid rows={rows}/>
 }
 
-// The native Office reader emits one line per populated cell. Keep sparse
-// coordinates and formula text without evaluating formulas in the renderer.
-function sheetRows(text: string) {
-  const cells = new Map<string, Map<string, string>>()
-  const columns = new Set<string>()
-  for (const line of text.split("\n")) {
-    const cell = /^([A-Z]{1,3})(\d+)(?: \(merged [^)]+\))?: (.*)$/.exec(line)
-    if (!cell) continue
-    const [, col, row, value] = cell
-    if (!cells.has(row)) cells.set(row, new Map())
-    if (cells.size > 10000) break
-    columns.add(col)
-    cells.get(row)!.set(col, value)
-  }
-  const names = [...columns].sort((a, b) => a.length - b.length || a.localeCompare(b)).slice(0, 150)
-  const rows = [["", ...names]]
-  for (const [index, data] of cells) rows.push([index, ...names.map(name => data.get(name) ?? "")])
-  return rows
-}
-
-export function Workbook({ text }: { text: string }) {
-  const sheets = useMemo(() => text.split(/^## Sheet: /m).slice(1), [text])
-  const [current, select] = useState(0)
-  const [raw, toggle] = useState(false)
-  const rows = useMemo(() => sheetRows(sheets[current] || ""), [sheets, current])
-  return <>
-    <div className="bar">
-      <select aria-label="工作表" className="min-w-0 truncate" value={current} onChange={e => select(Number(e.target.value))}>
-        {sheets.map((s, i) => <option key={i} value={i}>{s.split("\n", 1)[0]}</option>)}
-      </select>
-      <button onClick={() => toggle(!raw)}>{raw ? "表格" : "提取文本"}</button>
-    </div>
-    {raw || rows.length === 1 ? <pre className="plain">{sheets[current] || text}</pre> : <Grid key={current} rows={rows}/>}
-  </>
-}
-
 function Node({ value, label, root = false }: { value: unknown; label: string; root?: boolean }) {
   const [open, show] = useState(root)
   const [limit, more] = useState(100)

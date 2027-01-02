@@ -15,9 +15,7 @@ fn text_op(op_id: &str, base: &str, text: &str) -> DocOp {
         base_revision: base.into(),
         actor: Actor::default(),
         timestamp: 0,
-        kind: DocOpKind::ReplaceText {
-            text: text.into(),
-        },
+        kind: DocOpKind::ReplaceText { text: text.into() },
     }
 }
 
@@ -131,7 +129,10 @@ fn apply_batch_is_atomic_and_mixed_replay_validates() {
     let mixed = store
         .apply(
             &opened.doc_id,
-            vec![text_op("o1", "stale", "ignored"), text_op("o3", "", "three")],
+            vec![
+                text_op("o1", "stale", "ignored"),
+                text_op("o3", "", "three"),
+            ],
             None,
         )
         .unwrap();
@@ -222,13 +223,23 @@ fn oplog_persists_across_restart_cross_save_and_reload() {
         )
         .unwrap();
     assert_eq!(staged.staged_ops.len(), 1);
-    let log = restarted.oplog.as_ref().unwrap().load(&opened.doc_id).unwrap();
+    let log = restarted
+        .oplog
+        .as_ref()
+        .unwrap()
+        .load(&opened.doc_id)
+        .unwrap();
     assert_eq!(log.len(), 2);
     assert!(log[0].saved);
     assert!(!log[1].saved);
     let reloaded = restarted.reload(&opened.doc_id, None).unwrap();
     assert_eq!(reloaded.text.as_deref(), Some("v1"));
-    let log = restarted.oplog.as_ref().unwrap().load(&opened.doc_id).unwrap();
+    let log = restarted
+        .oplog
+        .as_ref()
+        .unwrap()
+        .load(&opened.doc_id)
+        .unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].op_id, "cross-1");
     assert!(log[0].saved);
@@ -319,7 +330,9 @@ fn cross_process_lease_files_are_shared_expire_and_recover_from_corruption() {
     assert_eq!(err.code(), "lease_conflict");
 
     // Takeover is visible to the other process immediately.
-    let taken = b_store.lease(&a.doc_id, "b", LeaseAction::Takeover).unwrap();
+    let taken = b_store
+        .lease(&a.doc_id, "b", LeaseAction::Takeover)
+        .unwrap();
     assert_eq!(taken.owner.as_ref().unwrap().client_id, "b");
     let a_again = a_store.open("note.txt", Some("a")).unwrap();
     assert!(a_again.read_only);
@@ -361,7 +374,10 @@ fn cross_process_lease_files_are_shared_expire_and_recover_from_corruption() {
     assert!(!lease_file.exists());
     let reacquired = a_store.lease(&a.doc_id, "a", LeaseAction::Acquire).unwrap();
     assert_eq!(reacquired.owner.as_ref().unwrap().client_id, "a");
-    assert_eq!(lease_store.read(&a.doc_id, now_ms()).unwrap().client_id, "a");
+    assert_eq!(
+        lease_store.read(&a.doc_id, now_ms()).unwrap().client_id,
+        "a"
+    );
 }
 
 #[test]
@@ -388,6 +404,8 @@ fn lease_file_io_failure_degrades_without_blocking_editing_or_saving() {
     );
     // Lease enforcement degrades when its files cannot be read/written; edits
     // and saves must still work instead of failing on lease I/O.
-    let degraded = store.lease(&opened.doc_id, "b", LeaseAction::Acquire).unwrap();
+    let degraded = store
+        .lease(&opened.doc_id, "b", LeaseAction::Acquire)
+        .unwrap();
     assert_eq!(degraded.owner.as_ref().unwrap().client_id, "b");
 }

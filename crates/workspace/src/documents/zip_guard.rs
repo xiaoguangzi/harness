@@ -59,7 +59,10 @@ fn validate_name(name: &str) -> Result<()> {
     ensure!(!name.contains('\0'), "压缩包条目名无效");
     ensure!(!name.starts_with('/'), "压缩包条目使用绝对路径");
     ensure!(!name.contains('\\'), "压缩包条目名无效");
-    ensure!(!name.chars().any(|c| c.is_control()), "压缩包条目名包含控制字符");
+    ensure!(
+        !name.chars().any(|c| c.is_control()),
+        "压缩包条目名包含控制字符"
+    );
     for part in name.split('/') {
         ensure!(part != ".." && part != ".", "压缩包条目路径越界: {name}");
     }
@@ -108,7 +111,10 @@ mod tests {
 
     #[test]
     fn accepts_normal_package_and_rejects_non_zip() {
-        let bytes = package(&[("word/document.xml", b"<w:document/>"), ("word/styles.xml", b"styles")]);
+        let bytes = package(&[
+            ("word/document.xml", b"<w:document/>"),
+            ("word/styles.xml", b"styles"),
+        ]);
         validate_zip(&bytes).unwrap();
         validate_zip_with_limits(&bytes, limits()).unwrap();
         assert!(validate_zip(b"not a zip").is_err());
@@ -118,7 +124,10 @@ mod tests {
     fn rejects_unsafe_names_and_duplicates() {
         for name in ["../evil", "/abs", "a/../b", "a\\b", "bad\0name"] {
             let bytes = package(&[(name, b"x")]);
-            assert!(validate_zip_with_limits(&bytes, limits()).is_err(), "name {name:?}");
+            assert!(
+                validate_zip_with_limits(&bytes, limits()).is_err(),
+                "name {name:?}"
+            );
         }
         assert!(validate_zip_with_limits(&raw_duplicate_zip("a.xml"), limits()).is_err());
     }
@@ -165,8 +174,13 @@ mod tests {
 
     #[test]
     fn rejects_entry_count_size_total_and_ratio_limits() {
-        let many: Vec<(String, Vec<u8>)> = (0..5).map(|i| (format!("f{i}.xml"), b"x".to_vec())).collect();
-        let refs: Vec<(&str, &[u8])> = many.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let many: Vec<(String, Vec<u8>)> = (0..5)
+            .map(|i| (format!("f{i}.xml"), b"x".to_vec()))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = many
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
         assert!(validate_zip_with_limits(&package(&refs), limits()).is_err());
 
         let big = vec![b'x'; 3000];
@@ -175,11 +189,18 @@ mod tests {
         let medium = vec![b'x'; 1500];
         let mut total_limits = limits();
         total_limits.max_entries = 8;
-        assert!(validate_zip_with_limits(
-            &package(&[("a.xml", &medium), ("b.xml", &medium), ("c.xml", &medium), ("d.xml", &medium)]),
-            total_limits
-        )
-        .is_err());
+        assert!(
+            validate_zip_with_limits(
+                &package(&[
+                    ("a.xml", &medium),
+                    ("b.xml", &medium),
+                    ("c.xml", &medium),
+                    ("d.xml", &medium)
+                ]),
+                total_limits
+            )
+            .is_err()
+        );
     }
 
     #[test]
