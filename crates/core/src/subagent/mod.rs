@@ -266,7 +266,7 @@ pub fn general_purpose() -> AgentDef {
         prompt: "You carry out one task for another agent, from start to finish.\n\n\
                  - Do what was asked and no more. Change only the files the task covers; others may be working in the \
                  same checkout, so leave changes you did not make alone.\n\
-                 - Check your work with the smallest test or build that proves it.\n\
+                 - Respect verification limits. For implementation-first requests that defer tests, complete the implementation, review the diff and defer validation commands unless explicitly requested. Otherwise use the smallest permitted check.\n\
                  - Report what you found or changed (`path:line`), what you ran and how it went, and what is left open."
             .into(),
         permission: Permission::Write,
@@ -416,14 +416,11 @@ pub(crate) fn tool_list(value: &str) -> Vec<String> {
     tools
 }
 
-/// A `model` field: Claude Code's model aliases name no model a gateway
-/// knows, so they mean the default, as `inherit` does.
+/// A `model` field: a model spec used as written; empty and `inherit` mean
+/// the default (the configured subagent model, or the caller's).
 pub(crate) fn model_field(model: Option<&String>) -> Option<String> {
     let model = model?.trim();
-    (!model.is_empty()
-        && !model.starts_with("claude-")
-        && !matches!(model, "inherit" | "sonnet" | "opus" | "haiku" | "fable"))
-    .then(|| model.to_string())
+    (!model.is_empty() && model != "inherit").then(|| model.to_string())
 }
 
 /// The agent defined in `text`, with `default` permission unless it gives
@@ -1259,8 +1256,17 @@ impl AgentTool {
             };
             tools.retain(|t| allowed.allows(t.name()));
         }
-        self.launch(&def, tools, &format!("/{skill}"), prompt, false, None, None, None)
-            .await
+        self.launch(
+            &def,
+            tools,
+            &format!("/{skill}"),
+            prompt,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 }
 

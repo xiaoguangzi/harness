@@ -138,6 +138,23 @@ function assertToolPairing(messages, label = "messages") {
   for (const id of results) assert.ok(uses.includes(id), `${label}: result without call ${id}`)
 }
 
+function parseSubagentSnapshots(host, session) {
+  const legacy = inspect(host, "SELECT position, body FROM subagent_messages WHERE session_id=? ORDER BY position", session)
+  if (legacy.length) {
+    return legacy.map(row => ({ position: Number(row.position), messages: JSON.parse(row.body) }))
+  }
+  const states = inspect(host, "SELECT position, messages FROM subagent_message_state WHERE session_id=? AND version=2 ORDER BY position", session)
+  return states.map(state => {
+    const position = Number(state.position)
+    const items = inspect(host, "SELECT message_position, body FROM subagent_message_items WHERE session_id=? AND subagent_position=? ORDER BY message_position", session, position)
+    assert.equal(items.length, Number(state.messages), "subagent item count matches state")
+    items.forEach((item, index) => {
+      assert.equal(Number(item.message_position), index, "subagent item positions are contiguous")
+    })
+    return { position, messages: items.map(item => JSON.parse(item.body)) }
+  })
+}
+
 function assertSavedSnapshot(host, session) {
   const messages = parseSavedMessages(host, session)
   assertToolPairing(messages, "saved messages")
@@ -729,9 +746,10 @@ matrix("fault matrix: subagent messages are consistent after a mid-run crash", a
   const task = await host.api("tasks", { prompt: "subagent fault" })
   const session = task.session_id
   await host.until("child snapshot and running tool", async () => {
-    const snapshots = inspect(host, "SELECT position, body FROM subagent_messages WHERE session_id=?", session)
-    if (!snapshots.length) return false
-    for (const row of snapshots) JSON.parse(row.body)
+    const legacy = inspect(host, "SELECT body FROM subagent_messages WHERE session_id=?", session)
+    const items = inspect(host, "SELECT body FROM subagent_message_items WHERE session_id=?", session)
+    if (!legacy.length && !items.length) return false
+    for (const row of [...legacy, ...items]) JSON.parse(row.body)
     return (await host.exists("child.log"))
   })
   // Sometimes kill immediately after the child request starts, sometimes
@@ -741,13 +759,13 @@ matrix("fault matrix: subagent messages are consistent after a mid-run crash", a
   await writeFile(join(host.cwd, "release-child"), "ok").catch(() => {})
   assert.equal(quickCheck(host), "ok")
   const subagentRows = inspect(host, "SELECT position, body FROM subagents WHERE session_id=?", session)
-  const childMessages = inspect(host, "SELECT position, body FROM subagent_messages WHERE session_id=?", session)
+  const childSnapshots = parseSubagentSnapshots(host, session)
   assert.ok(subagentRows.length >= 1, "subagent record persisted")
   for (const row of subagentRows) JSON.parse(row.body)
-  for (const row of childMessages) {
-    const parsed = JSON.parse(row.body)
-    assert.ok(Array.isArray(parsed), "subagent messages are a JSON array")
-    assertToolPairing(parsed, "subagent snapshot")
+  assert.ok(childSnapshots.length >= 1, "subagent messages persisted")
+  for (const snapshot of childSnapshots) {
+    assert.ok(Array.isArray(snapshot.messages), "subagent messages are a JSON array")
+    assertToolPairing(snapshot.messages, "subagent snapshot")
   }
   const beforeLog = await readLog(host, "child.log")
   const next = await backend(t, host.home, host.cwd, { cleanup: false })

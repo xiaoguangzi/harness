@@ -18,6 +18,7 @@
 //!
 //! Interrupting the turn stops the runs a call waits for; the others go on.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,12 +30,12 @@ use tokio::task::AbortHandle;
 
 use super::worktree::{Isolation, Worktree};
 use super::{ForkBase, MAX_RESULT_BYTES, Reporter};
-use crate::agent::{Agent, Inbox, Observer, UsageLog};
+use crate::agent::{Agent, Inbox, Observer, RoundSnapshot, UsageLog};
 use crate::extensions::hooks::Hooks;
 use crate::llm::{Client, Message};
 use crate::runtime::{Delivery, Runtime};
-use crate::session::Autosave;
 use crate::session::checkpoint::FileHistory;
+use crate::session::{Autosave, TranscriptWrite};
 use crate::tools::{ToolOutput, spill, truncate};
 
 /// Subagents of one conversation that may run at once.
@@ -154,7 +155,7 @@ pub struct Child {
     /// What the run's latest tool call was, e.g. `bash: cargo test`.
     last_call: Mutex<Option<String>>,
     /// Its prompts, replies and tool calls, in order, for the detail view.
-    transcript: Mutex<Vec<Value>>,
+    transcript: Mutex<Transcript>,
     state: Mutex<State>,
     changed: Notify,
     saving: Mutex<Saving>,
@@ -179,6 +180,152 @@ struct State {
     worktree: Option<Value>,
 }
 
+/// The range an incremental subagent save will write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SavePlan {
+    from: usize,
+    total: usize,
+    generation: u64,
+    epoch: u64,
+    full: bool,
+}
+
+impl Saving {
+    fn plan(&self, total: usize, epoch: u64) -> SavePlan {
+        // Recompute the range from a stable prefix; anything uncertain
+        // falls back to a full save.
+        let full = self.needs_full
+            || self.saved_prefix == 0
+            || epoch != self.epoch
+            || total < self.saved_prefix;
+        let generation = match full {
+            true => self.generation.saturating_add(1).max(1),
+            false => self.generation,
+        };
+        let from = match full {
+            true => 0,
+            false => self
+                .dirty_from
+                .min(self.saved_prefix.saturating_sub(1))
+                .min(total),
+        };
+        SavePlan {
+            from,
+            total,
+            generation,
+            epoch,
+            full,
+        }
+    }
+
+    /// Advances the saved state only after the database commit succeeded.
+    fn committed(&mut self, plan: &SavePlan) {
+        self.saved_prefix = plan.total;
+        self.saved_total = plan.total;
+        self.dirty_from = plan.total.saturating_sub(1);
+        self.generation = plan.generation;
+        self.epoch = plan.epoch;
+        self.needs_full = false;
+    }
+
+    /// A failed or not-saved attempt leaves the trusted prefix untouched and
+    /// forces the next attempt to rebuild from a full snapshot.
+    fn failed(&mut self) {
+        self.needs_full = true;
+        self.dirty_from = 0;
+    }
+}
+
+/// A subagent's transcript and the marks its next save needs: which entries
+/// were added or changed since the last commit. Marking entries where they are
+/// written avoids comparing a second copy of the whole transcript.
+#[derive(Default)]
+struct Transcript {
+    entries: Vec<Value>,
+    /// Entries added or changed since the last committed save, each stamped
+    /// with the mutation that touched it. A save that commits clears only the
+    /// stamps it carried, so an entry touched while it was in flight stays
+    /// marked.
+    dirty: BTreeMap<usize, u64>,
+    /// The stamp of the latest mutation.
+    stamp: u64,
+    /// The store holds these entries, so a save may write only the changes.
+    committed: bool,
+    /// The generation of the last committed save.
+    generation: u64,
+    /// The whole transcript must be written next: a save failed, or nothing
+    /// was committed yet.
+    needs_full: bool,
+}
+
+impl Transcript {
+    /// Marks a transcript already stored as it is, e.g. one loaded from a
+    /// saved subagent.
+    fn saved(entries: Vec<Value>) -> Self {
+        Self {
+            entries,
+            committed: true,
+            ..Self::default()
+        }
+    }
+
+    /// Appends an entry, marked as new.
+    fn push(&mut self, entry: Value) {
+        let index = self.entries.len();
+        self.entries.push(entry);
+        self.touch(index);
+    }
+
+    /// Marks entry `index` as changed since the last commit.
+    fn touch(&mut self, index: usize) {
+        self.stamp += 1;
+        self.dirty.insert(index, self.stamp);
+    }
+
+    /// What to write now, and the stamp the commit covers. `whole` asks for
+    /// every entry, for a backend that keeps the transcript in its record.
+    fn changes(&self, whole: bool) -> (TranscriptWrite, u64) {
+        let full = whole || self.needs_full || !self.committed;
+        let generation = match full {
+            true => self.generation.saturating_add(1),
+            false => self.generation,
+        };
+        let entries = match full {
+            true => self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (index, entry.clone()))
+                .collect(),
+            false => self
+                .dirty
+                .keys()
+                .map(|index| (*index, self.entries[*index].clone()))
+                .collect(),
+        };
+        let write = TranscriptWrite {
+            len: self.entries.len(),
+            entries,
+            full,
+            generation,
+        };
+        (write, self.stamp)
+    }
+
+    /// Takes the commit of `write`, which carried every mark up to `stamp`.
+    fn committed(&mut self, write: &TranscriptWrite, stamp: u64) {
+        self.dirty.retain(|_, mark| *mark > stamp);
+        self.committed = true;
+        self.generation = write.generation;
+        self.needs_full = false;
+    }
+
+    /// A failed save leaves every mark and rewrites everything next time.
+    fn failed(&mut self) {
+        self.needs_full = true;
+    }
+}
+
 /// A subagent in memory.
 struct Live {
     agent: tokio::sync::Mutex<Agent>,
@@ -199,12 +346,7 @@ struct Live {
 
 /// Persists the subagent's worktree lease with its session/task identity so
 /// a restart can verify and report it.
-fn record_worktree(
-    runtime: &crate::runtime::Runtime,
-    id: &str,
-    tree: &Worktree,
-    status: &str,
-) {
+fn record_worktree(runtime: &crate::runtime::Runtime, id: &str, tree: &Worktree, status: &str) {
     let identity = runtime.identity();
     let Some(session) = identity.session.as_deref().filter(|s| !s.is_empty()) else {
         return;
@@ -230,6 +372,43 @@ struct Saving {
     /// The conversation it belongs to was left; it must not end up in the
     /// next one.
     forgotten: bool,
+    /// Stable persisted prefix of the full conversation (archived + active).
+    saved_prefix: usize,
+    /// Earliest message position that may differ from what is persisted.
+    dirty_from: usize,
+    /// Message count after the last successful commit.
+    saved_total: usize,
+    /// Distinguishes rewrites (compact, rewind, reset) from ordinary appends.
+    generation: u64,
+    /// Agent history epoch at the last successful commit.
+    epoch: u64,
+    /// A failed save or an unknown prefix requires a full rewrite next.
+    needs_full: bool,
+}
+
+/// A frozen conversation snapshot handed to [`Child::save`] at the end of a
+/// run and when a loaded subagent is synced with its parent.
+struct OwnedSnapshot {
+    messages: Vec<Message>,
+    epoch: u64,
+}
+
+impl crate::agent::RoundSnapshot for OwnedSnapshot {
+    fn conversation(&self) -> Vec<Message> {
+        self.messages.clone()
+    }
+
+    fn round_len(&self) -> usize {
+        self.messages.len()
+    }
+
+    fn round_tail(&self, from: usize) -> Vec<Message> {
+        self.messages[from.min(self.messages.len())..].to_vec()
+    }
+
+    fn round_epoch(&self) -> u64 {
+        self.epoch
+    }
 }
 
 /// A run of a subagent.
@@ -427,7 +606,7 @@ impl Subagents {
             background: AtomicBool::new(true),
             tool_calls: AtomicUsize::new(0),
             last_call: Mutex::new(None),
-            transcript: Mutex::new(Vec::new()),
+            transcript: Mutex::new(Transcript::default()),
             state: Mutex::new(State {
                 status: Status::Stopped,
                 run: 0,
@@ -874,7 +1053,12 @@ impl Child {
             Some("failed") => Status::Failed,
             _ => Status::Stopped,
         };
-        let transcript = record["transcript"].as_array().cloned();
+        // A record without a transcript was not saved with one, so the first
+        // save writes every entry instead of assuming what is stored.
+        let transcript = match record["transcript"].as_array() {
+            Some(entries) => Transcript::saved(entries.clone()),
+            None => Transcript::default(),
+        };
         let child = Self {
             position: record["position"].as_u64().map_or(index, |p| p as usize),
             id: text("id"),
@@ -896,7 +1080,7 @@ impl Child {
             background: AtomicBool::new(record["background"] == true),
             tool_calls: AtomicUsize::new(number("tool_calls") as usize),
             last_call: Mutex::new(record["last_call"].as_str().map(String::from)),
-            transcript: Mutex::new(transcript.unwrap_or_default()),
+            transcript: Mutex::new(transcript),
             changed: Notify::new(),
             saving: Mutex::new(Saving {
                 record: !cut_off,
@@ -904,6 +1088,7 @@ impl Child {
                 reported: record["reported"] != false,
                 messages: true,
                 forgotten: false,
+                ..Saving::default()
             }),
             shared,
             state: Mutex::new(State {
@@ -1076,6 +1261,7 @@ impl Child {
                 self.tool_calls.load(Ordering::Relaxed),
             );
             let messages = agent.conversation();
+            let epoch = agent.round_epoch();
             drop(agent);
             let superseded = |state: &State| state.run != run || state.status != Status::Running;
             if superseded(&self.state.lock().unwrap()) {
@@ -1106,9 +1292,7 @@ impl Child {
                     "kept"
                 };
                 record_worktree(&live.runtime, &self.id, tree, status);
-                output
-                    .content
-                    .push_str(&format!("\n\n({message})"));
+                output.content.push_str(&format!("\n\n({message})"));
             }
             {
                 let mut state = self.state.lock().unwrap();
@@ -1146,7 +1330,8 @@ impl Child {
                 self.log(json!({"type": "error", "text": truncate(&output.content, MAX_TRANSCRIPT_BYTES)}));
             }
             self.report(Some(&output));
-            self.save(Some(&messages));
+            let snapshot = OwnedSnapshot { messages, epoch };
+            self.save(Some(&snapshot));
             self.changed.notify_waiters();
             live.runtime.changed();
             return;
@@ -1198,8 +1383,10 @@ impl Child {
                 }
                 agent.finish_cancelled().await;
                 let messages = agent.conversation();
+                let epoch = agent.round_epoch();
                 drop(agent);
-                child.save(Some(&messages));
+                let snapshot = OwnedSnapshot { messages, epoch };
+                child.save(Some(&snapshot));
             });
         }
         true
@@ -1220,6 +1407,7 @@ impl Child {
     fn last_said(&self) -> Option<String> {
         let transcript = self.transcript.lock().unwrap();
         let run = transcript
+            .entries
             .iter()
             .rev()
             .take_while(|entry| entry["type"] != "user");
@@ -1304,7 +1492,7 @@ impl Child {
 
     fn detail(&self) -> Value {
         let mut detail = self.snapshot();
-        detail["transcript"] = json!(*self.transcript.lock().unwrap());
+        detail["transcript"] = json!(self.transcript.lock().unwrap().entries);
         detail
     }
 
@@ -1324,7 +1512,7 @@ impl Child {
     fn saver(self: &Arc<Self>) -> crate::agent::OnRound {
         let child = Arc::downgrade(self);
         let last = Mutex::new(Instant::now());
-        Arc::new(move |conversation, checkpoint| {
+        Arc::new(move |snapshot, checkpoint| {
             let Some(child) = child.upgrade() else {
                 return Ok(());
             };
@@ -1335,7 +1523,7 @@ impl Child {
                 }
                 *last = Instant::now();
             }
-            if !child.save(Some(&conversation())) && checkpoint {
+            if !child.save(Some(snapshot)) && checkpoint {
                 anyhow::bail!("could not save the subagent recovery snapshot");
             }
             Ok(())
@@ -1349,7 +1537,7 @@ impl Child {
     }
 
     /// Saves how it is doing, and its conversation if given.
-    fn save(&self, messages: Option<&[Message]>) -> bool {
+    fn save(&self, snapshot: Option<&dyn crate::agent::RoundSnapshot>) -> bool {
         let Some(store) = self.shared.store.lock().unwrap().clone() else {
             return false;
         };
@@ -1357,7 +1545,7 @@ impl Child {
         if saving.forgotten {
             return false;
         }
-        let mut record = self.detail();
+        let mut record = self.snapshot();
         let reported = self.reported();
         {
             let state = self.state.lock().unwrap();
@@ -1367,12 +1555,77 @@ impl Child {
             record["reported"] = json!(reported);
             record["report"] = json!(state.output.as_ref().map(|output| &output.content));
         }
-        let result = store.save_subagent(self.position, &record, messages);
+        // The transcript is saved apart from the record, so a save writes the
+        // entries that changed; a backend that keeps it in the record gets
+        // every entry. The marks are taken under the lock and released only
+        // once the store has committed them.
+        let (transcript, stamp) = self
+            .transcript
+            .lock()
+            .unwrap()
+            .changes(!store.supports_subagent_transcript_items());
+        let incremental = snapshot.is_some() && store.supports_subagent_incremental();
+        let plan = snapshot
+            .filter(|_| incremental)
+            .map(|snapshot| saving.plan(snapshot.round_len(), snapshot.round_epoch()));
+        let result = match (plan, snapshot) {
+            (Some(plan), Some(snapshot)) => {
+                let tail = snapshot.round_tail(plan.from);
+                if tail.len() != plan.total.saturating_sub(plan.from) {
+                    Err(anyhow::anyhow!(
+                        "subagent snapshot length mismatch: {} != {} - {}",
+                        tail.len(),
+                        plan.total,
+                        plan.from
+                    ))
+                } else {
+                    store.save_subagent_from(
+                        self.position,
+                        &record,
+                        &transcript,
+                        &tail,
+                        plan.from,
+                        plan.total,
+                        plan.generation,
+                    )
+                }
+            }
+            (_, Some(snapshot)) => {
+                let messages = snapshot.conversation();
+                store.save_subagent(self.position, &record, &transcript, Some(&messages))
+            }
+            (_, None) => store.save_subagent(self.position, &record, &transcript, None),
+        };
+        {
+            let mut marks = self.transcript.lock().unwrap();
+            match &result {
+                Ok(true) => marks.committed(&transcript, stamp),
+                Ok(false) => {}
+                Err(_) => marks.failed(),
+            }
+        }
         let saved = matches!(result, Ok(true));
         saving.record = saved;
         saving.reported = reported;
-        if messages.is_some() {
+        if snapshot.is_some() {
             saving.messages = saved;
+        }
+        if let Some(snapshot) = snapshot {
+            let total = snapshot.round_len();
+            match (&plan, &result) {
+                (Some(plan), Ok(true)) => saving.committed(plan),
+                (None, Ok(true)) => {
+                    let committed = SavePlan {
+                        from: 0,
+                        total,
+                        generation: saving.generation,
+                        epoch: snapshot.round_epoch(),
+                        full: true,
+                    };
+                    saving.committed(&committed);
+                }
+                (_, _) => saving.failed(),
+            }
         }
         drop(saving);
         if let Err(e) = result {
@@ -1401,8 +1654,18 @@ impl Child {
         if record && live.is_none() {
             return;
         }
-        let messages = live.and_then(|live| Some(live.agent.try_lock().ok()?.conversation()));
-        self.save(messages.as_deref());
+        let snapshot = live.and_then(|live| {
+            let agent = live.agent.try_lock().ok()?;
+            Some(OwnedSnapshot {
+                messages: agent.conversation(),
+                epoch: agent.round_epoch(),
+            })
+        });
+        self.save(
+            snapshot
+                .as_ref()
+                .map(|snapshot| snapshot as &dyn RoundSnapshot),
+        );
     }
 }
 
@@ -1547,12 +1810,15 @@ impl Observer for SubObserver<'_> {
             }))
         });
         let mut transcript = self.child.transcript.lock().unwrap();
-        let entry = transcript.iter_mut().rev().find(|entry| {
+        // A result fills in an entry made earlier, so the entry that changes
+        // is marked where it is found rather than saved as a new tail.
+        let found = transcript.entries.iter().rposition(|entry| {
             entry["type"] == "tool"
                 && entry.get("output").is_none()
                 && (id.is_empty() || entry["id"].as_str() == Some(id))
         });
-        let Some(entry) = entry else { return };
+        let Some(index) = found else { return };
+        let entry = &mut transcript.entries[index];
         entry["output"] = json!(truncate(&output.content, MAX_TRANSCRIPT_BYTES));
         entry["is_error"] = json!(output.is_error);
         if let Some(change) = change {
@@ -1561,5 +1827,153 @@ impl Observer for SubObserver<'_> {
         if !output.images.is_empty() {
             entry["images"] = json!(output.images);
         }
+        transcript.touch(index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool_entry(id: &str) -> Value {
+        json!({"type": "tool", "id": id, "name": "bash", "input": {}})
+    }
+
+    #[test]
+    fn transcript_writes_only_the_entries_that_changed() {
+        let mut transcript = Transcript::saved(vec![tool_entry("a"), tool_entry("b")]);
+        // A result fills in an earlier entry while a reply appends a new one.
+        transcript.entries[0]["output"] = json!("done");
+        transcript.touch(0);
+        transcript.push(json!({"type": "text", "text": "hello"}));
+
+        let (write, stamp) = transcript.changes(false);
+        assert!(!write.full);
+        assert_eq!(write.len, 3);
+        assert_eq!(write.generation, 0);
+        let marked: Vec<usize> = write.entries.iter().map(|(index, _)| *index).collect();
+        assert_eq!(marked, [0, 2], "entry 1 is untouched and stays unwritten");
+        assert_eq!(write.entries[0].1["output"], json!("done"));
+        transcript.committed(&write, stamp);
+        assert!(transcript.dirty.is_empty());
+
+        // Nothing changed: the next save writes no entries at all.
+        let (idle, stamp) = transcript.changes(false);
+        assert!(idle.entries.is_empty());
+        assert_eq!(idle.len, 3);
+        transcript.committed(&idle, stamp);
+
+        // An entry changed while a save is in flight keeps its newer mark.
+        let (inflight, stamp) = transcript.changes(false);
+        assert!(inflight.entries.is_empty());
+        transcript.entries[2]["text"] = json!("hello again");
+        transcript.touch(2);
+        transcript.committed(&inflight, stamp);
+        assert_eq!(transcript.dirty.keys().copied().collect::<Vec<_>>(), [2]);
+        let (next, _) = transcript.changes(false);
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.entries[0].1["text"], json!("hello again"));
+    }
+
+    #[test]
+    fn transcript_rewrites_after_a_failure_or_for_a_whole_record() {
+        let mut transcript = Transcript::saved(vec![tool_entry("a")]);
+        transcript.push(json!({"type": "note", "text": "x"}));
+        // A backend that keeps the transcript in the record gets every entry.
+        let (whole, _) = transcript.changes(true);
+        assert!(whole.full);
+        assert_eq!(whole.entries.len(), 2);
+        assert_eq!(whole.generation, 1);
+        transcript.committed(&whole, transcript.stamp);
+        let (append, _) = transcript.changes(false);
+        assert!(!append.full, "a commit makes the next save incremental");
+        assert_eq!(append.generation, 1);
+
+        transcript.touch(1);
+        transcript.failed();
+        let (retry, _) = transcript.changes(false);
+        assert!(retry.full, "a failed save rewrites every entry");
+        assert_eq!(retry.entries.len(), 2);
+        assert_eq!(retry.generation, 2);
+
+        // Nothing committed yet: the first save writes everything too.
+        let mut fresh = Transcript::default();
+        fresh.push(tool_entry("a"));
+        let (first, _) = fresh.changes(false);
+        assert!(first.full);
+        assert_eq!(first.len, 1);
+        assert_eq!(first.generation, 1);
+    }
+
+    #[test]
+    fn save_plan_starts_full_and_appends_with_a_rewritable_tail() {
+        let mut saving = Saving::default();
+        let first = saving.plan(3, 0);
+        assert!(first.full);
+        assert_eq!(first.from, 0);
+        assert_eq!(first.generation, 1);
+        saving.committed(&first);
+        assert_eq!(saving.saved_prefix, 3);
+        assert_eq!(saving.saved_total, 3);
+        assert_eq!(saving.dirty_from, 2);
+
+        let append = saving.plan(5, 0);
+        assert!(!append.full);
+        assert_eq!(append.from, 2, "the last saved message may still change");
+        assert_eq!(append.total, 5);
+        assert_eq!(append.generation, 1);
+        saving.committed(&append);
+        assert_eq!(saving.saved_prefix, 5);
+        assert_eq!(saving.dirty_from, 4);
+        assert_eq!(saving.saved_total, 5);
+    }
+
+    #[test]
+    fn save_plan_rewrites_on_epoch_change_truncation_or_uncertainty() {
+        let mut saving = Saving::default();
+        let first = saving.plan(4, 7);
+        assert!(first.full);
+        saving.committed(&first);
+        assert_eq!(saving.epoch, 7);
+
+        // Compaction, rewind, reload or another rewrite bumps the epoch.
+        let rewritten = saving.plan(6, 8);
+        assert!(rewritten.full);
+        assert_eq!(rewritten.from, 0);
+        assert_eq!(rewritten.generation, 2);
+        saving.committed(&rewritten);
+        assert_eq!(saving.generation, 2);
+        assert_eq!(saving.epoch, 8);
+
+        // Truncated history also restarts from zero.
+        let truncated = saving.plan(2, 8);
+        assert!(truncated.full);
+        assert_eq!(truncated.from, 0);
+        assert_eq!(truncated.generation, 3);
+        saving.committed(&truncated);
+        assert_eq!(saving.saved_prefix, 2);
+    }
+
+    #[test]
+    fn failed_save_does_not_advance_the_trusted_prefix() {
+        let mut saving = Saving::default();
+        let first = saving.plan(3, 0);
+        saving.committed(&first);
+        let next = saving.plan(6, 0);
+        assert_eq!(next.from, 2);
+        saving.failed();
+        assert_eq!(
+            saving.saved_prefix, 3,
+            "prefix is only advanced after commit"
+        );
+        assert_eq!(saving.saved_total, 3);
+        assert_eq!(saving.generation, 1);
+        let retry = saving.plan(6, 0);
+        assert!(retry.full, "a failed save falls back to a full rewrite");
+        assert_eq!(retry.from, 0);
+        assert_eq!(retry.generation, 2);
+        saving.committed(&retry);
+        assert_eq!(saving.saved_prefix, 6);
+        assert_eq!(saving.dirty_from, 5);
     }
 }

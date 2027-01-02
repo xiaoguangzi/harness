@@ -46,9 +46,6 @@ pub struct Meta {
     pub tools: Option<Vec<String>>,
     /// The session's reasoning effort override, if one was chosen.
     pub effort: Option<String>,
-    /// The tool exposure selected for this conversation. Older sessions
-    /// leave this unset and retain the caller's compatibility default.
-    pub tool_mode: Option<String>,
     /// The browser exposed to this conversation: builtin or Chrome extension.
     pub browser_mode: Option<String>,
     /// The project this conversation belongs to, if any.
@@ -76,9 +73,58 @@ pub struct Meta {
 #[derive(Clone)]
 pub struct Store(Arc<dyn Backend>);
 
+/// What a save writes of a subagent's transcript. A backend that stores the
+/// transcript beside the subagent's metadata (the file backend) is always
+/// given every entry; the desktop store keeps one row per entry and takes the
+/// entries that changed since the last commit.
+#[derive(Debug, Clone)]
+pub struct TranscriptWrite {
+    /// The transcript's length now. A stored entry at or beyond it is gone.
+    pub len: usize,
+    /// Entries to store: every one when `full`, otherwise only those added or
+    /// changed since the last committed save, ascending by position.
+    pub entries: Vec<(usize, Value)>,
+    /// Whether `entries` is the whole transcript.
+    pub full: bool,
+    /// Identifies a rewritten transcript, so a backend can tell an append from
+    /// a rewrite of the same entries.
+    pub generation: u64,
+}
+
+impl TranscriptWrite {
+    /// The whole transcript: every entry, in order.
+    pub fn full(entries: Vec<Value>, generation: u64) -> Self {
+        Self {
+            len: entries.len(),
+            entries: entries.into_iter().enumerate().collect(),
+            full: true,
+            generation,
+        }
+    }
+
+    /// Only the entries at `entries` changed; the transcript is `len` long.
+    pub fn delta(len: usize, entries: Vec<(usize, Value)>, generation: u64) -> Self {
+        Self {
+            len,
+            entries,
+            full: false,
+            generation,
+        }
+    }
+
+    /// The entries in position order, or `None` when `entries` is only a part
+    /// of the transcript and the backend cannot merge it.
+    pub fn ordered(&self) -> Option<Vec<&Value>> {
+        self.full
+            .then(|| self.entries.iter().map(|(_, e)| e).collect())
+    }
+}
+
 /// The runtime saves whole snapshots at turn and tool boundaries.
 pub trait Backend: Send + Sync {
-    fn runtime(&self) -> Option<Arc<crate::runtime::RecoveryManager>> { None }
+    fn runtime(&self) -> Option<Arc<crate::runtime::RecoveryManager>> {
+        None
+    }
     fn save(&self, meta: &Meta, messages: &[Message]) -> Result<()>;
     fn supports_incremental(&self) -> bool {
         false
@@ -122,17 +168,53 @@ pub trait Backend: Send + Sync {
     fn load_subagents(&self, _id: &str) -> Result<Vec<Value>> {
         Ok(Vec::new())
     }
-    /// Saves the subagent at `position`, and with `messages` its conversation
-    /// too (without them the one saved before stays). False if it was not
-    /// saved, as the session itself is not yet.
+    /// Saves the subagent at `position`: its metadata `subagent` (which never
+    /// carries a `transcript` field), that `transcript`, and with `messages`
+    /// its conversation too (without them the one saved before stays). False
+    /// if it was not saved, as the session itself is not yet.
     fn save_subagent(
         &self,
         _id: &str,
         _position: usize,
         _subagent: &Value,
+        _transcript: &TranscriptWrite,
         _messages: Option<&[Message]>,
     ) -> Result<bool> {
         Ok(false)
+    }
+    /// Whether the backend persists subagent conversations incrementally by
+    /// message instead of rewriting one snapshot array.
+    fn supports_subagent_incremental(&self) -> bool {
+        false
+    }
+    /// Whether the backend keeps the transcript entry by entry, apart from the
+    /// subagent's metadata record, so a save writes only what changed. Others
+    /// are given the whole transcript with every save.
+    fn supports_subagent_transcript_items(&self) -> bool {
+        false
+    }
+    /// Saves the conversation of subagent `position` from `from` through
+    /// `total - 1` (`tail`), plus new position-specific media, in one
+    /// transaction. `generation` identifies a rewritten history; backends
+    /// that only support snapshots keep the default and use `save_subagent`.
+    #[allow(clippy::too_many_arguments)]
+    fn save_subagent_from(
+        &self,
+        _id: &str,
+        _position: usize,
+        _subagent: &Value,
+        _transcript: &TranscriptWrite,
+        _tail: &[Message],
+        _from: usize,
+        _total: usize,
+        _generation: u64,
+    ) -> Result<bool> {
+        bail!("incremental subagent save is not supported by this backend")
+    }
+    /// Re-exports one subagent's conversation into the legacy snapshot table,
+    /// for falling back to a client that does not know the newer tables.
+    fn export_legacy_subagent(&self, _id: &str, _position: usize) -> Result<()> {
+        Ok(())
     }
     /// The saved conversation of the subagent at `position`; empty if there
     /// is none.
@@ -261,6 +343,7 @@ impl Backend for Files {
         id: &str,
         position: usize,
         subagent: &Value,
+        transcript: &TranscriptWrite,
         messages: Option<&[Message]>,
     ) -> Result<bool> {
         if !self.path(id).is_file() {
@@ -272,7 +355,14 @@ impl Backend for Files {
             let messages: Vec<Value> = messages.iter().map(message_json).collect();
             write_private(&dir.join(format!("{position}.messages")), &json!(messages))?;
         }
-        write_private(&dir.join(format!("{position}.json")), subagent)?;
+        // A file holds the whole subagent, so its transcript stays in the
+        // record; this backend only takes full transcript writes.
+        let entries = transcript
+            .ordered()
+            .context("a file-backed subagent needs its whole transcript")?;
+        let mut record = subagent.clone();
+        record["transcript"] = Value::Array(entries.into_iter().cloned().collect());
+        write_private(&dir.join(format!("{position}.json")), &record)?;
         Ok(true)
     }
 
@@ -411,7 +501,6 @@ impl Backend for Files {
             "system": meta.system,
             "tools": meta.tools,
             "effort": meta.effort,
-            "tool_mode": meta.tool_mode,
             "browser_mode": meta.browser_mode,
             "project_id": meta.project_id,
             "orchestrator": meta.orchestrator,
@@ -590,6 +679,14 @@ impl Autosave {
         self.store.supports_incremental()
     }
 
+    pub fn supports_subagent_incremental(&self) -> bool {
+        self.store.supports_subagent_incremental()
+    }
+
+    pub fn supports_subagent_transcript_items(&self) -> bool {
+        self.store.supports_subagent_transcript_items()
+    }
+
     /// The header the next save will write, including a resumed or
     /// restarted conversation's current id and title.
     pub fn meta(&self) -> Meta {
@@ -640,10 +737,34 @@ impl Autosave {
         &self,
         position: usize,
         subagent: &Value,
+        transcript: &TranscriptWrite,
         messages: Option<&[Message]>,
     ) -> Result<bool> {
         self.store
-            .save_subagent(&self.id(), position, subagent, messages)
+            .save_subagent(&self.id(), position, subagent, transcript, messages)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_subagent_from(
+        &self,
+        position: usize,
+        subagent: &Value,
+        transcript: &TranscriptWrite,
+        tail: &[Message],
+        from: usize,
+        total: usize,
+        generation: u64,
+    ) -> Result<bool> {
+        self.store.save_subagent_from(
+            &self.id(),
+            position,
+            subagent,
+            transcript,
+            tail,
+            from,
+            total,
+            generation,
+        )
     }
 
     pub fn subagent_messages(&self, position: usize) -> Result<Vec<Message>> {
@@ -660,8 +781,11 @@ impl Autosave {
         }
     }
 
-    /// Records the conversation's request prefix the first time it is
-    /// known, so later saves never overwrite it as autosaves run.
+    /// A changed instruction section explicitly supersedes the seeded prefix.
+    pub(crate) fn refresh_instructions(&self, system: &str) {
+        self.meta.lock().unwrap().system = Some(system.to_owned());
+    }
+
     pub fn seed_setup(&self, system: &str, tools: Vec<String>, effort: Option<String>) {
         let mut meta = self.meta.lock().unwrap();
         if meta.system.is_none() {
@@ -693,7 +817,6 @@ impl Recorder {
             system: None,
             tools: None,
             effort: None,
-            tool_mode: None,
             browser_mode: None,
             project_id: None,
             orchestrator: false,
@@ -797,12 +920,6 @@ impl Recorder {
         self.saver.set_effort(effort);
     }
 
-    /// Sets the tool exposure the next autosave records. It survives a
-    /// restart and is copied when the session is forked.
-    pub fn set_tool_mode(&self, mode: Option<String>) {
-        self.saver.meta.lock().unwrap().tool_mode = mode;
-    }
-
     pub fn set_browser_mode(&self, mode: Option<String>) {
         self.saver.meta.lock().unwrap().browser_mode = mode;
     }
@@ -896,11 +1013,6 @@ fn parse_header(line: &str) -> Result<Meta> {
     if id.is_empty() {
         bail!("session header has no id");
     }
-    let tool_mode = match v.get("tool_mode") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(mode)) => Some(mode.clone()),
-        Some(_) => bail!("session tool_mode must be a string or null"),
-    };
     let browser_mode = match v.get("browser_mode") {
         None | Some(Value::Null) => None,
         Some(Value::String(mode)) => Some(mode.clone()),
@@ -942,7 +1054,6 @@ fn parse_header(line: &str) -> Result<Meta> {
         system,
         tools,
         effort,
-        tool_mode,
         browser_mode,
         project_id,
         orchestrator: v["orchestrator"].as_bool().unwrap_or(false),
@@ -995,7 +1106,7 @@ pub fn now() -> u64 {
 
 /// The header for a fork of `source`: a new id, a title marked `(fork)`
 /// within the header's 80 characters, `cwd`, the current time, no elapsed
-/// time, and the source's model and tool exposure.
+/// time, and the source's model and tool set.
 pub fn fork_meta(source: &Meta, cwd: String, messages: usize) -> Meta {
     let now = now();
     Meta {
@@ -1007,7 +1118,6 @@ pub fn fork_meta(source: &Meta, cwd: String, messages: usize) -> Meta {
         system: source.system.clone(),
         tools: source.tools.clone(),
         effort: source.effort.clone(),
-        tool_mode: source.tool_mode.clone(),
         browser_mode: source.browser_mode.clone(),
         project_id: source.project_id.clone(),
         orchestrator: source.orchestrator,
@@ -1135,7 +1245,6 @@ mod meta_tests {
             system: Some("cached system".into()),
             tools: Some(vec!["read".into(), "bash".into()]),
             effort: Some("high".into()),
-            tool_mode: None,
             browser_mode: None,
             project_id: None,
             orchestrator: false,
@@ -1208,5 +1317,38 @@ mod meta_tests {
         assert_eq!(meta.effort.as_deref(), Some("max"));
         rec.set_effort(None);
         assert!(rec.meta().effort.is_none());
+    }
+
+    /// The file backend keeps a subagent in one record, so the transcript a
+    /// save writes separately goes back into it.
+    #[test]
+    fn file_backend_keeps_the_transcript_in_the_subagent_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let meta = meta();
+        let message = Message::user(vec![json!({"type": "text", "text": "hi"})]);
+        store.save(&meta, std::slice::from_ref(&message)).unwrap();
+        let record = json!({"id": "explore-1", "status": "running", "position": 0});
+        let entries = vec![
+            json!({"type": "user", "text": "go"}),
+            json!({"type": "tool", "id": "t1", "name": "bash", "input": {}}),
+        ];
+        assert!(
+            store
+                .save_subagent(
+                    &meta.id,
+                    0,
+                    &record,
+                    &TranscriptWrite::full(entries.clone(), 1),
+                    None
+                )
+                .unwrap()
+        );
+        let loaded = store.load_subagents(&meta.id).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0]["id"], json!("explore-1"));
+        assert_eq!(loaded[0]["transcript"], json!(entries));
+        // A backend that keeps the record whole is always handed every entry.
+        assert!(TranscriptWrite::delta(2, Vec::new(), 1).ordered().is_none());
     }
 }
