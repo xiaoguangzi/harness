@@ -28,7 +28,7 @@ use crate::session::{self, Recorder, Store, checkpoint::Checkpoint};
 use crate::subagent::worktree::Worktree;
 use crate::subagent::{AgentDef, Forks, Subagents};
 use crate::tools::shells::Shells;
-use crate::tools::{BrowserMode, FileTracker, ToolMode, ToolOutput};
+use crate::tools::{BrowserMode, FileTracker, ToolOutput};
 use harness_core::runtime::{Delivery, Identity, Runtime};
 
 /// Tool results are cut to this many bytes in events; the model still gets
@@ -59,12 +59,18 @@ fn context_event(used: u64, window: u64) -> Value {
 fn usage_json(log: &UsageLog) -> Value {
     let mut totals = crate::llm::Usage::default();
     let mut requests = 0u64;
+    let (mut user_images, mut tool_images) = (0u64, 0u64);
+    let (mut media_bytes, mut wire_bytes) = (0u64, 0u64);
     for (_, entry) in log.models() {
         requests += entry.requests;
         totals.input_tokens += entry.usage.input_tokens;
         totals.cache_read_tokens += entry.usage.cache_read_tokens;
         totals.cache_write_tokens += entry.usage.cache_write_tokens;
         totals.output_tokens += entry.usage.output_tokens;
+        user_images += entry.user_images;
+        tool_images += entry.tool_images;
+        media_bytes += entry.media_bytes;
+        wire_bytes += entry.wire_bytes;
     }
     json!({
         "requests": requests,
@@ -72,6 +78,11 @@ fn usage_json(log: &UsageLog) -> Value {
         "cache_read_tokens": totals.cache_read_tokens,
         "cache_write_tokens": totals.cache_write_tokens,
         "output_tokens": totals.output_tokens,
+        "images": user_images + tool_images,
+        "user_images": user_images,
+        "tool_images": tool_images,
+        "media_bytes": media_bytes,
+        "wire_bytes": wire_bytes,
     })
 }
 
@@ -260,7 +271,6 @@ pub struct Task {
     /// Serialize queue display events with transcript delivery.
     publishing: Mutex<()>,
     pub(super) forks: Forks,
-    pub tool_mode: ToolMode,
     pub browser_mode: Mutex<BrowserMode>,
     /// The agent's hooks, for telling them the task waits.
     hooks: Hooks,
@@ -720,6 +730,8 @@ impl Task {
         archive: Option<Arc<super::artifacts::Archive>>,
         session_scope: Arc<super::sessions::Scope>,
     ) -> Arc<Self> {
+        let mut meta = meta;
+        meta.system = Some(agent.system().to_owned());
         let orchestrator = meta.orchestrator;
         let interrupted = meta.interrupted;
         let title = if meta.title.is_empty() {
@@ -778,9 +790,7 @@ impl Task {
         orchestrator: bool,
         session_scope: Arc<super::sessions::Scope>,
     ) -> Arc<Self> {
-        let tool_mode = agent.tools().mode().unwrap_or(ToolMode::Full);
         if let Some(rec) = &recorder {
-            rec.set_tool_mode(Some(tool_mode.as_str().to_owned()));
             rec.set_browser_mode(Some(browser_mode.as_str().to_owned()));
             // Persist the first request prefix; later saves never replace it.
             rec.seed_setup(
@@ -882,7 +892,6 @@ impl Task {
                 inbox: agent.inbox().clone(),
                 publishing: Mutex::default(),
                 forks,
-                tool_mode,
                 browser_mode: Mutex::new(browser_mode),
                 hooks: agent.hooks().clone(),
                 history: agent.file_history().clone(),
@@ -1392,10 +1401,7 @@ impl Task {
     pub(super) fn review_turns(&self, root: &std::path::Path) -> Vec<Value> {
         let own = self.review_root().ok();
         let mut turns = Vec::new();
-        let mut checkpoints = self.history.checkpoints();
-        checkpoints.extend(self.history.compacted_checkpoints());
-        checkpoints.sort_by_key(|a| a.message);
-        for checkpoint in checkpoints {
+        for checkpoint in self.history.review_checkpoints() {
             if checkpoint.turn.is_empty() {
                 continue;
             }
@@ -1449,11 +1455,11 @@ impl Task {
         let conversation = agent.conversation();
         let archived = conversation.len() - agent.messages().len();
         let mut end = conversation.len();
-        for checkpoint in self.history.checkpoints().iter().rev() {
+        for checkpoint in self.history.transcript_checkpoints(archived).iter().rev() {
             if let Some(event) = self.review_event(checkpoint) {
                 reviews.insert(end, event);
             }
-            end = archived + checkpoint.message;
+            end = checkpoint.message;
         }
         let artifacts = self
             .session_id()
@@ -1619,6 +1625,15 @@ impl Task {
         Ok(question.answer.send(answer).is_ok())
     }
 
+    fn pending_background(&self) -> usize {
+        self.subagents.running_in_background() + self.runtime.pending()
+    }
+
+    // An error can end the parent turn while its detached work is still running.
+    pub(super) fn needs_power(&self) -> bool {
+        self.is_active() || self.pending_background() > 0
+    }
+
     /// Whether a turn runs or background work waits for it, as the desktop's
     /// 任务 list shows: deleting the task would stop that work.
     pub fn is_active(&self) -> bool {
@@ -1655,7 +1670,6 @@ impl Task {
             "title": self.title(),
             "agent": self.def.as_ref().map_or("main", |d| d.name.as_str()),
             "model": meta.model,
-            "tool_mode": self.tool_mode,
             "browser_mode": *self.browser_mode.lock().unwrap(),
             "effort": meta.effort,
             "subagent_model": meta.subagent_model,
@@ -1675,9 +1689,7 @@ impl Task {
             "started": meta.started.unwrap_or(0),
             "elapsed": meta.elapsed,
             "active": meta.handle.is_some(),
-            "pending_tasks": self.subagents.running_in_background()
-                + self.shells.pending()
-                + self.runtime.mcp_tasks().pending(),
+            "pending_tasks": self.pending_background(),
             "permission_mode": self.permissions.mode().as_str(),
             "session_id": self.session_id(),
             "project_id": self.project_id(),
@@ -1960,6 +1972,9 @@ impl Task {
     ) -> Result<(), &'static str> {
         let meta = self.meta.lock().unwrap();
         if meta.handle.is_some() {
+            if user["text"].as_str().is_some_and(crate::prompt::is_init) {
+                return Err("请在当前回合结束后运行 /init。");
+            }
             // Steering can choose among tools already offered, but it must
             // never expand a running turn's access to a personal profile.
             let target = work.browser();
@@ -2183,9 +2198,7 @@ impl Task {
         match result {
             Ok(()) => {
                 super::browser::complete();
-                let pending = self.subagents.running_in_background()
-                    + self.shells.pending()
-                    + self.runtime.mcp_tasks().pending();
+                let pending = self.pending_background();
                 let waiting = pending > 0 || self.inbox.wants_turn();
                 meta.status = if waiting {
                     Status::Waiting
@@ -2584,6 +2597,10 @@ impl Observer for WebObserver<'_> {
         self.task.push(json!({"type": "compact_start", "at": at}));
     }
 
+    fn on_instructions(&mut self, message: &str) {
+        self.task.push(json!({"type":"note","text":message}));
+    }
+
     fn on_hook(&mut self, message: &str) {
         self.task
             .push(serde_json::to_value(protocol::Hook::new(message)).unwrap());
@@ -2931,7 +2948,6 @@ mod tests {
             system: None,
             tools: None,
             effort: None,
-            tool_mode: None,
             browser_mode: None,
             project_id: None,
             orchestrator: false,
@@ -2977,7 +2993,6 @@ mod tests {
             system: None,
             tools: None,
             effort: None,
-            tool_mode: None,
             browser_mode: None,
             project_id: None,
             orchestrator: false,

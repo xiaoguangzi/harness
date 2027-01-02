@@ -1,14 +1,16 @@
 //! One bounded writer per backend. No task or session mutex is acquired on
 //! the writer thread. A crashed writer must never be mistaken for a commit.
 //!
-//! Ordinary transitions share one short micro-batch instead of committing
-//! once per event. A batch commits as soon as it reaches its event or byte
-//! limit, when the window from its first write expires, or at once when a
-//! recovery-critical write arrives. Flush barriers, process records, stop
-//! requests and recovery actions never wait. The event log keeps every
-//! transition in seq order; only the materialized rows (`runtime_tasks`,
-//! `runtime_metrics`) collapse to the final state of the batch.
-use std::borrow::Cow;
+//! Ordinary transitions and subagent saves share one short micro-batch
+//! instead of committing once per write. A batch commits as soon as it
+//! reaches its event or byte limit, when the window from its first write
+//! expires, or at once when a recovery-critical write arrives. A flush
+//! barrier with writes ahead of it waits at most `FLUSH_WINDOW` so the
+//! barriers of one parallel tool wave share a transaction; a barrier with
+//! nothing queued still returns at once, and process records, stop requests
+//! and recovery actions never wait. The event log keeps every transition in
+//! seq order; only the materialized rows (`runtime_tasks`, `runtime_metrics`)
+//! collapse to the final state of the batch.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{DirBuilder, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -34,12 +36,18 @@ const BATCH_WINDOW: Duration = Duration::from_millis(5);
 const BATCH_WRITES: usize = 128;
 /// Rendered payload budget per batch, so a burst stays small in memory.
 const BATCH_BYTES: usize = 256 * 1024;
+/// How long a flush barrier that has writes ahead of it may wait for other
+/// barriers that are already being issued, so concurrent tool admissions
+/// share one commit. A barrier with nothing queued ahead of it still returns
+/// at once, and recovery-critical writes still commit without waiting.
+const FLUSH_WINDOW: Duration = Duration::from_millis(5);
 /// Approximate row overhead per queued write, added to its rendered size.
 const ROW_OVERHEAD: usize = 256;
 
-enum Write {
+pub(super) enum Write {
     Event(Transition),
     Metrics(String, Box<Metrics>),
+    Subagent(super::SubagentWrite),
     Flush(oneshot::Sender<Result<()>>),
 }
 
@@ -47,8 +55,19 @@ enum Write {
 /// batch enforce a byte budget and still insert the exact same body.
 enum Entry {
     Flush(oneshot::Sender<Result<()>>),
-    Event { record: Transition, body: String },
-    Metrics { session: String, body: String },
+    Event {
+        record: Transition,
+        body: String,
+        metrics: Option<String>,
+    },
+    Metrics {
+        session: String,
+        body: String,
+    },
+    Subagent {
+        job: super::SubagentJob,
+        reply: SyncSender<Result<bool>>,
+    },
 }
 
 impl Entry {
@@ -74,6 +93,9 @@ struct Batch {
     entries: Vec<Entry>,
     bytes: usize,
     started: Option<Instant>,
+    /// When a flush barrier with writes ahead of it arrived. The batch closes
+    /// after at most `FLUSH_WINDOW` from here.
+    flush_started: Option<Instant>,
     /// Set by a barrier, a recovery-critical record, a full batch or an
     /// encode failure: the batch commits without waiting for its window.
     ready: bool,
@@ -94,16 +116,39 @@ impl Batch {
         match write {
             Write::Flush(reply) => {
                 self.entries.push(Entry::Flush(reply));
-                self.ready = true;
+                if self.entries.iter().any(|entry| !entry.is_flush()) {
+                    // Concurrent barriers (a parallel tool wave admitting at
+                    // once) can share the commit already being filled.
+                    self.flush_started.get_or_insert_with(Instant::now);
+                } else {
+                    // Nothing is queued ahead of this barrier: answer it now.
+                    self.ready = true;
+                }
             }
             Write::Event(record) => {
                 self.ready |= critical(&record);
-                match serde_json::to_string(&record.event) {
-                    Ok(body) => {
+                let encoded = serde_json::to_string(&record.event)
+                    .map_err(|error| format!("cannot encode runtime event: {error}"))
+                    .and_then(|body| {
+                        let metrics = record
+                            .metrics
+                            .as_deref()
+                            .map(serde_json::to_string)
+                            .transpose()
+                            .map_err(|error| format!("cannot encode runtime metrics: {error}"))?;
+                        Ok((body, metrics))
+                    });
+                match encoded {
+                    Ok((body, metrics)) => {
                         self.bytes += body.len() + ROW_OVERHEAD;
-                        self.entries.push(Entry::Event { record, body });
+                        self.bytes += metrics.as_ref().map_or(0, String::len);
+                        self.entries.push(Entry::Event {
+                            record,
+                            body,
+                            metrics,
+                        });
                     }
-                    Err(error) => self.fail(format!("cannot encode runtime event: {error}")),
+                    Err(error) => self.fail(error),
                 }
             }
             Write::Metrics(session, metrics) => match serde_json::to_string(&metrics) {
@@ -113,12 +158,32 @@ impl Batch {
                 }
                 Err(error) => self.fail(format!("cannot encode runtime metrics: {error}")),
             },
+            Write::Subagent(write) => {
+                // The job's payload was already allocated by its caller; it
+                // does not add rendered runtime data to this batch's budget.
+                self.bytes += ROW_OVERHEAD;
+                self.entries.push(Entry::Subagent {
+                    job: write.job,
+                    reply: write.reply,
+                });
+            }
         }
         self.ready |= self.full();
     }
 
     fn full(&self) -> bool {
         self.entries.len() >= BATCH_WRITES || self.bytes >= BATCH_BYTES
+    }
+
+    /// The next instant this batch must close: its window ends, or the brief
+    /// flush coalescing window does.
+    fn deadline(&self) -> Option<Instant> {
+        let window = self.started.map(|started| started + BATCH_WINDOW);
+        let flush = self.flush_started.map(|started| started + FLUSH_WINDOW);
+        match (window, flush) {
+            (Some(window), Some(flush)) => Some(window.min(flush)),
+            (window, flush) => window.or(flush),
+        }
     }
 
     fn fail(&mut self, error: String) {
@@ -142,6 +207,25 @@ pub(super) struct JournalDb {
     leases: PathBuf,
     cwd: String,
     writer: SyncSender<Write>,
+    results: ResultQueue,
+}
+
+/// Tool results become durable before their call returns, so they never wait
+/// for a timer. Results that are queued while another writes share its next
+/// transaction.
+#[derive(Default)]
+struct ResultQueue {
+    pending: Mutex<Vec<QueuedResult>>,
+    commit: Mutex<()>,
+}
+
+struct QueuedResult {
+    session: String,
+    scope: i64,
+    position: i64,
+    call_id: String,
+    body: String,
+    reply: SyncSender<Result<()>>,
 }
 
 impl JournalDb {
@@ -149,19 +233,58 @@ impl JournalDb {
         path: &Path,
         db: Arc<Mutex<Connection>>,
         cwd: &str,
-    ) -> Result<Arc<RecoveryManager>> {
+    ) -> Result<(Arc<RecoveryManager>, SyncSender<Write>)> {
         let leases = path.with_extension("runtime-locks");
         DirBuilder::new()
             .mode(0o700)
             .recursive(true)
             .create(&leases)?;
         let writer = spawn_writer(path, cwd)?;
-        Ok(Arc::new(RecoveryManager::new(Arc::new(Self {
+        let queue = writer.clone();
+        let runtime = Arc::new(RecoveryManager::new(Arc::new(Self {
             db,
             leases,
             cwd: cwd.to_owned(),
             writer,
-        }))))
+            results: ResultQueue::default(),
+        })));
+        Ok((runtime, queue))
+    }
+
+    /// Writes the results that were ready together in one transaction. They
+    /// were already durable before their call returned; this only groups
+    /// their commits without delaying any of them.
+    fn write_results(&self, batch: Vec<QueuedResult>) {
+        let mut db = self.db.lock().unwrap();
+        let outcome = (|| -> Result<()> {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO pending_tool_results(session_id,scope,position,call_id,body)
+                     SELECT id,?,?,?,? FROM sessions WHERE id=? AND cwd=?",
+                )?;
+                for item in &batch {
+                    insert.execute(params![
+                        item.scope,
+                        item.position,
+                        item.call_id,
+                        item.body,
+                        item.session,
+                        self.cwd
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+        for item in batch {
+            let result = match &error {
+                None => Ok(()),
+                Some(error) => Err(anyhow::anyhow!("could not record tool result: {error}")),
+            };
+            let _ = item.reply.send(result);
+        }
     }
 }
 
@@ -172,16 +295,18 @@ fn spawn_writer(path: &Path, cwd: &str) -> Result<SyncSender<Write>> {
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
     let workspace = cwd.to_owned();
+    let database = path.to_path_buf();
     std::thread::Builder::new()
         .name("runtime-store".into())
         .spawn(move || {
             let mut error = None::<String>;
+            let mut finished_counts = BTreeMap::<String, usize>::new();
             while let Ok(first) = queue.recv() {
                 let mut batch = Batch::new(first);
                 // Only ordinary writes wait, and never past the window
                 // measured from the first write of the batch.
                 while !batch.ready {
-                    let deadline = batch.started.unwrap_or_else(Instant::now) + BATCH_WINDOW;
+                    let deadline = batch.deadline().unwrap_or_else(Instant::now);
                     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                         break;
                     };
@@ -191,13 +316,22 @@ fn spawn_writer(path: &Path, cwd: &str) -> Result<SyncSender<Write>> {
                     }
                 }
                 batch.drain(&queue);
+                let mut outcomes = Vec::new();
                 let mut failure = batch.failure.take();
-                if failure.is_none()
-                    && batch.entries.iter().any(|entry| !entry.is_flush())
-                    && let Err(e) = commit(&mut connection, &workspace, &batch.entries)
-                {
-                    error = Some(format!("{e:#}"));
-                    failure = error.clone();
+                if failure.is_none() && batch.entries.iter().any(|entry| !entry.is_flush()) {
+                    match commit(
+                        &mut connection,
+                        &database,
+                        &workspace,
+                        &batch.entries,
+                        &mut finished_counts,
+                    ) {
+                        Ok(saved) => outcomes = saved,
+                        Err(e) => {
+                            error = Some(format!("{e:#}"));
+                            failure = error.clone();
+                        }
+                    }
                 }
                 if let Some(failure) = &failure {
                     eprintln!(
@@ -205,14 +339,30 @@ fn spawn_writer(path: &Path, cwd: &str) -> Result<SyncSender<Write>> {
                         batch.entries.len()
                     );
                 }
+                let mut outcomes = outcomes.into_iter();
                 for entry in batch.entries {
-                    if let Entry::Flush(reply) = entry {
-                        let _ = reply.send(match &(failure.as_ref().or(error.as_ref())) {
-                            None => Ok(()),
-                            Some(error) => {
-                                Err(anyhow::anyhow!("runtime journal write failed: {error}"))
-                            }
-                        });
+                    let saved = outcomes.next().flatten();
+                    match entry {
+                        Entry::Flush(sender) => {
+                            let _ = sender.send(match failure.as_ref().or(error.as_ref()) {
+                                None => Ok(()),
+                                Some(error) => {
+                                    Err(anyhow::anyhow!("runtime journal write failed: {error}"))
+                                }
+                            });
+                        }
+                        Entry::Subagent { reply, .. } => {
+                            let result = match failure.as_ref().or(error.as_ref()) {
+                                Some(error) => {
+                                    Err(anyhow::anyhow!("runtime journal write failed: {error}"))
+                                }
+                                None => saved.unwrap_or_else(|| {
+                                    Err(anyhow::anyhow!("subagent save did not produce a result"))
+                                }),
+                            };
+                            let _ = reply.send(result);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -404,20 +554,29 @@ impl TaskStore for JournalDb {
         let id = result["tool_use_id"]
             .as_str()
             .context("tool result without an id")?;
-        let db = self.db.lock().unwrap();
-        db.prepare_cached(
-            "INSERT OR REPLACE INTO pending_tool_results(session_id,scope,position,call_id,body)
-            SELECT id,?,?,?,? FROM sessions WHERE id=? AND cwd=?",
-        )?
-        .execute(params![
+        let (reply, response) = mpsc::sync_channel(1);
+        self.results.pending.lock().unwrap().push(QueuedResult {
+            session: session.to_owned(),
             scope,
-            i64::try_from(position)?,
-            id,
-            result.to_string(),
-            session,
-            self.cwd
-        ])?;
-        Ok(())
+            position: i64::try_from(position)?,
+            call_id: id.to_owned(),
+            body: result.to_string(),
+            reply,
+        });
+        loop {
+            if let Ok(result) = response.try_recv() {
+                return result;
+            }
+            let leader = self.results.commit.lock().unwrap();
+            if let Ok(result) = response.try_recv() {
+                return result;
+            }
+            let batch = std::mem::take(&mut *self.results.pending.lock().unwrap());
+            if !batch.is_empty() {
+                self.write_results(batch);
+            }
+            drop(leader);
+        }
     }
 
     fn append(&self, record: Transition) {
@@ -475,7 +634,81 @@ pub(super) fn apply_results(
     Ok(())
 }
 
-fn commit(db: &mut Connection, cwd: &str, entries: &[Entry]) -> Result<()> {
+/// One task view rendered for its upsert, built before the transaction.
+struct RenderedView<'a> {
+    session: &'a str,
+    seq: i64,
+    view: &'a TaskView,
+    kind: String,
+    state: String,
+    body: String,
+}
+
+/// The non-database work of one queued event: its rendered task view and
+/// process record body, ready to insert.
+struct PreparedEvent<'a> {
+    view: Option<RenderedView<'a>>,
+    process: Option<String>,
+}
+
+fn commit(
+    db: &mut Connection,
+    path: &Path,
+    cwd: &str,
+    entries: &[Entry],
+    finished_counts: &mut BTreeMap<String, usize>,
+) -> Result<Vec<Option<Result<bool>>>> {
+    // JSON rendering, kind/state names and process bodies depend only on the
+    // queued writes, so they are all done before reserving the writer.
+    let prepared = entries
+        .iter()
+        .map(|entry| match entry {
+            Entry::Event { record, .. } => {
+                let view = match &record.event.task {
+                    Some(view) => Some(RenderedView {
+                        session: record.event.session_id.as_str(),
+                        seq: i64::try_from(record.event.seq)?,
+                        view,
+                        kind: serde_json::to_value(view.descriptor.kind)?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        state: serde_json::to_value(view.state)?
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        body: serde_json::to_string(view)?,
+                    }),
+                    None => None,
+                };
+                let process = record
+                    .process
+                    .as_ref()
+                    .map(|process| serde_json::to_string(process))
+                    .transpose()?;
+                Ok(Some(PreparedEvent { view, process }))
+            }
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut outcomes: Vec<Option<Result<bool>>> = (0..entries.len()).map(|_| None).collect();
+    // A legacy database is copied once before the first new-format subagent
+    // save. VACUUM INTO needs its own statement, so it runs before the shared
+    // transaction; a save whose backup fails is answered on its own.
+    for (index, entry) in entries.iter().enumerate() {
+        if let Entry::Subagent { job, .. } = entry
+            && let Err(error) = super::backup_before_migration(
+                db,
+                path,
+                cwd,
+                &job.id,
+                job.position,
+                job.update.is_some(),
+            )
+        {
+            outcomes[index] = Some(Err(error));
+        }
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // The session row decides whether a queued write still belongs to a
     // conversation. A deleted or rewound conversation must not be
@@ -483,18 +716,17 @@ fn commit(db: &mut Connection, cwd: &str, entries: &[Entry]) -> Result<()> {
     // row first. Check each session once per batch.
     let mut present = BTreeSet::new();
     let mut missing = BTreeSet::new();
-    let mut bodies = BTreeMap::<&str, Body<'_>>::new();
+    let mut bodies = BTreeMap::<&str, &str>::new();
     let mut events = Vec::<(&TaskEvent, &str)>::new();
-    let mut views = BTreeMap::<&str, (&str, i64, &TaskView)>::new();
-    let mut processes = Vec::<&Transition>::new();
-    for entry in entries {
+    let mut views = BTreeMap::<String, RenderedView<'_>>::new();
+    let mut processes = Vec::<(&TaskView, Option<String>)>::new();
+    for (entry, prepared) in entries.iter().zip(prepared) {
         let (session, body) = match entry {
-            Entry::Flush(_) => continue,
-            Entry::Event { record, .. } => (
-                record.event.session_id.as_str(),
-                record.metrics.as_deref().map(Body::Metrics),
-            ),
-            Entry::Metrics { session, body } => (session.as_str(), Some(Body::Text(body))),
+            Entry::Flush(_) | Entry::Subagent { .. } => continue,
+            Entry::Event {
+                record, metrics, ..
+            } => (record.event.session_id.as_str(), metrics.as_deref()),
+            Entry::Metrics { session, body } => (session.as_str(), Some(body.as_str())),
         };
         if missing.contains(session) {
             continue;
@@ -516,17 +748,17 @@ fn commit(db: &mut Connection, cwd: &str, entries: &[Entry]) -> Result<()> {
             // batch can be read back after the commit.
             bodies.insert(session, body);
         }
-        if let Entry::Event { record, body } = entry {
-            if let Some(view) = &record.event.task {
+        if let (Entry::Event { record, body, .. }, Some(prepared)) = (entry, prepared) {
+            if let Some(rendered) = prepared.view {
+                let id = rendered.view.id().to_owned();
+                processes.push((rendered.view, prepared.process));
                 // Only the final view of a task is materialized. Intermediate
                 // states stay in the event log below, in seq order.
-                views.insert(view.id(), (session, i64::try_from(record.event.seq)?, view));
-                processes.push(record);
+                views.insert(id, rendered);
             }
             events.push((&record.event, body.as_str()));
         }
     }
-
     // The event log keeps every transition and its original seq. The replay
     // cursor, sequence checks and trims still see every one of them.
     let mut sequences = BTreeMap::<&str, Sequence>::new();
@@ -594,35 +826,61 @@ fn commit(db: &mut Connection, cwd: &str, entries: &[Entry]) -> Result<()> {
             state=excluded.state,terminal=excluded.terminal,updated_at=excluded.updated_at,body=excluded.body
             WHERE session_id=excluded.session_id",
         )?;
-        for (session, seq, view) in views.values() {
+        for rendered in views.values() {
+            let view = rendered.view;
             let task = &view.descriptor;
             upsert.execute(params![
                 task.id,
-                session,
-                seq,
+                rendered.session,
+                rendered.seq,
                 task.call_id,
                 task.parent,
-                serde_json::to_value(task.kind)?.as_str(),
+                rendered.kind,
                 task.tool,
-                serde_json::to_value(view.state)?.as_str(),
+                rendered.state,
                 view.state.terminal(),
                 i64::try_from(view.updated_at)?,
                 VERSION,
-                serde_json::to_string(view)?,
+                rendered.body,
             ])?;
+        }
+    }
+    // Only a terminal view adds to the finished set, so the count of stored
+    // finished tasks is tracked across batches and the rank query below runs
+    // only when the cap is actually crossed, not on every terminal event.
+    let mut added = BTreeMap::<&str, usize>::new();
+    for rendered in views.values() {
+        if rendered.view.state.terminal() {
+            *added.entry(rendered.session).or_default() += 1;
+        }
+    }
+    for (session, count) in added {
+        let total = match finished_counts.get_mut(session) {
+            Some(total) => total,
+            None => {
+                let stored: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM runtime_tasks WHERE session_id=? AND terminal=1",
+                    [session],
+                    |row| row.get(0),
+                )?;
+                finished_counts.insert(session.to_owned(), usize::try_from(stored)?);
+                finished_counts.get_mut(session).expect("inserted above")
+            }
+        };
+        *total = total.saturating_add(count);
+        if *total > MAX_FINISHED {
+            tx.prepare_cached("DELETE FROM runtime_tasks WHERE session_id=? AND terminal=1 AND seq<=(
+                SELECT seq FROM runtime_tasks WHERE session_id=? AND terminal=1 ORDER BY seq DESC LIMIT 1 OFFSET ?)")?
+                .execute(params![session, session, i64::try_from(MAX_FINISHED)?])?;
+            *total = MAX_FINISHED;
         }
     }
     // A process record is part of the recovery state of its task, so it
     // follows the row it references in the same transaction.
-    for record in &processes {
-        let view = record
-            .event
-            .task
-            .as_ref()
-            .context("process without a task")?;
-        if let Some(process) = &record.process {
+    for (view, process) in &processes {
+        if let Some(body) = process {
             tx.prepare_cached("INSERT INTO runtime_processes(task_id,body) VALUES(?,?)")?
-                .execute(params![view.id(), serde_json::to_string(process)?])?;
+                .execute(params![view.id(), body])?;
         } else if view.state.terminal() && view.result_ref.is_some() {
             tx.prepare_cached("DELETE FROM runtime_processes WHERE task_id=?")?
                 .execute([view.id()])?;
@@ -631,20 +889,16 @@ fn commit(db: &mut Connection, cwd: &str, entries: &[Entry]) -> Result<()> {
     // One write per session and batch: the final sequence, the high-water
     // process handles and the newest metrics snapshot.
     for (session, state) in &sequences {
-        if let Some(body) = bodies.get(session) {
-            let text = match body {
-                Body::Text(text) => Cow::Borrowed(*text),
-                Body::Metrics(metrics) => Cow::Owned(serde_json::to_string(metrics)?),
-            };
+        if let Some(body) = bodies.get(*session) {
             tx.prepare_cached(
                 "UPDATE runtime_metrics SET seq=?,last_shell=?,last_mcp=?,body=? WHERE session_id=?",
             )?
-            .execute(params![state.seq, state.shell, state.mcp, text.as_ref(), session])?;
+            .execute(params![state.seq, state.shell, state.mcp, *body, *session])?;
         } else {
             tx.prepare_cached(
                 "UPDATE runtime_metrics SET seq=?,last_shell=?,last_mcp=? WHERE session_id=?",
             )?
-            .execute(params![state.seq, state.shell, state.mcp, session])?;
+            .execute(params![state.seq, state.shell, state.mcp, *session])?;
         }
         let seq = u64::try_from(state.seq)?;
         if !state.advanced || seq == 0 {
@@ -654,20 +908,43 @@ fn commit(db: &mut Connection, cwd: &str, entries: &[Entry]) -> Result<()> {
             tx.prepare_cached("DELETE FROM runtime_task_events WHERE session_id=? AND seq<=?")?
                 .execute(params![session, i64::try_from(seq - MAX_EVENTS as u64)?])?;
         }
-        if seq > MAX_FINISHED as u64 {
-            tx.prepare_cached("DELETE FROM runtime_tasks WHERE session_id=? AND terminal=1 AND seq<=(
-                SELECT seq FROM runtime_tasks WHERE session_id=? AND terminal=1 ORDER BY seq DESC LIMIT 1 OFFSET ?)")?
-                .execute(params![session, session, i64::try_from(MAX_FINISHED)?])?;
+    }
+    // A subagent save has its own savepoint: one bad save fails alone as it
+    // did in its own transaction, while the whole batch still commits once.
+    for (index, entry) in entries.iter().enumerate() {
+        let Entry::Subagent { job, .. } = entry else {
+            continue;
+        };
+        if outcomes[index].is_some() {
+            continue;
         }
+        let savepoint = format!("subagent_save_{index}");
+        if let Err(error) = tx.execute_batch(&format!("SAVEPOINT {savepoint}")) {
+            outcomes[index] = Some(Err(error.into()));
+            continue;
+        }
+        let result = super::write_subagent_in_tx(
+            cwd,
+            &tx,
+            &job.id,
+            job.position,
+            &job.record,
+            &job.transcript,
+            job.update.as_ref(),
+        );
+        outcomes[index] = Some(match result {
+            Ok(saved) => match tx.execute_batch(&format!("RELEASE {savepoint}")) {
+                Ok(()) => Ok(saved),
+                Err(error) => Err(error.into()),
+            },
+            Err(error) => {
+                let _ = tx.execute_batch(&format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}"));
+                Err(error)
+            }
+        });
     }
     tx.commit()?;
-    Ok(())
-}
-
-/// What a batch may change about one session's metrics row.
-enum Body<'a> {
-    Text(&'a str),
-    Metrics(&'a Metrics),
+    Ok(outcomes)
 }
 
 /// The committed sequence of a session plus the counter advances of a batch.
@@ -681,6 +958,7 @@ struct Sequence {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{PreparedTranscript, SubagentJob, SubagentUpdate};
     use super::*;
     use harness_core::runtime::supervisor::ProcessRecord;
 
@@ -698,6 +976,7 @@ mod tests {
             leases: dir.path().join("locks"),
             cwd: "/w".into(),
             writer,
+            results: ResultQueue::default(),
         };
         let lease = serde_json::json!({
             "id": "k1",
@@ -762,6 +1041,7 @@ mod tests {
             leases: dir.path().join("locks"),
             cwd: "/w".into(),
             writer: spawn_writer(path, "/w").unwrap(),
+            results: ResultQueue::default(),
         }
     }
 
@@ -862,7 +1142,14 @@ mod tests {
         let mut metrics = Metrics::default();
         metrics.completed_by_kind.insert("file".into(), 1);
         batch.push(Write::Metrics("s1".into(), Box::new(metrics)));
-        commit(&mut connection, "/w", &batch.entries).unwrap();
+        commit(
+            &mut connection,
+            &path,
+            "/w",
+            &batch.entries,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
 
         // Every transition stays replayable in its original order.
         let events = rows(
@@ -900,7 +1187,14 @@ mod tests {
         );
         // A metrics-only batch rewrites the body without advancing the cursor.
         let later = Batch::new(Write::Metrics("s1".into(), Box::new(Metrics::default())));
-        commit(&mut connection, "/w", &later.entries).unwrap();
+        commit(
+            &mut connection,
+            &path,
+            "/w",
+            &later.entries,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(
             rows(
                 &connection,
@@ -923,11 +1217,27 @@ mod tests {
         let mut connection = Connection::open(&path).unwrap();
         connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         let first = Batch::new(Write::Event(transition("t1", 2, "task.phase", "running")));
-        commit(&mut connection, "/w", &first.entries).unwrap();
+        commit(
+            &mut connection,
+            &path,
+            "/w",
+            &first.entries,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
         // seq 2 again, then a valid seq 3: nothing of the batch may land.
         let mut batch = Batch::new(Write::Event(transition("t1", 2, "task.phase", "running")));
         batch.push(Write::Event(transition("t2", 3, "task.queued", "queued")));
-        assert!(commit(&mut connection, "/w", &batch.entries).is_err());
+        assert!(
+            commit(
+                &mut connection,
+                &path,
+                "/w",
+                &batch.entries,
+                &mut BTreeMap::new()
+            )
+            .is_err()
+        );
         assert_eq!(
             rows(
                 &connection,
@@ -965,7 +1275,14 @@ mod tests {
         finished.event = Arc::new(terminal);
         let mut batch = Batch::new(Write::Event(attach));
         batch.push(Write::Event(finished));
-        commit(&mut connection, "/w", &batch.entries).unwrap();
+        commit(
+            &mut connection,
+            &path,
+            "/w",
+            &batch.entries,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
         assert!(rows(&connection, "SELECT task_id FROM runtime_processes").is_empty());
         assert_eq!(
             rows(&connection, "SELECT state FROM runtime_tasks WHERE id='t1'"),
@@ -975,7 +1292,14 @@ mod tests {
         let mut running = transition("t2", 3, "task.updated", "running");
         running.process = Some(Box::new(process_record()));
         let batch = Batch::new(Write::Event(running));
-        commit(&mut connection, "/w", &batch.entries).unwrap();
+        commit(
+            &mut connection,
+            &path,
+            "/w",
+            &batch.entries,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(
             rows(&connection, "SELECT task_id FROM runtime_processes"),
             ["t2"]
@@ -1022,7 +1346,14 @@ mod tests {
             metrics: None,
             process: None,
         }));
-        commit(&mut connection, "/w", &batch.entries).unwrap();
+        commit(
+            &mut connection,
+            &path,
+            "/w",
+            &batch.entries,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
         assert!(rows(&connection, "SELECT seq FROM runtime_task_events").is_empty());
         assert!(rows(&connection, "SELECT session_id FROM runtime_metrics").is_empty());
     }
@@ -1040,7 +1371,7 @@ mod tests {
             "completed"
         )));
         // Ordinary stage changes, queue updates and terminal transitions may
-        // share a window; the tool result itself is recorded separately.
+        // share a window; tool results coalesce separately without a timer.
         assert!(!critical(&transition("t1", 4, "task.queued", "queued")));
         assert!(!critical(&transition("t1", 5, "task.phase", "running")));
         assert!(!critical(&transition("t1", 6, "task.phase", "waiting")));
@@ -1056,6 +1387,148 @@ mod tests {
             "task.completed",
             "completed"
         )));
+    }
+
+    #[test]
+    fn a_flush_barrier_with_queued_writes_waits_briefly_for_company() {
+        let event = transition("t1", 1, "task.phase", "running");
+        let mut batch = Batch::new(Write::Event(event));
+        assert!(!batch.ready);
+        let (reply, _response) = oneshot::channel();
+        batch.push(Write::Flush(reply));
+        assert!(!batch.ready);
+        assert!(batch.deadline().unwrap() <= Instant::now() + FLUSH_WINDOW);
+        // A barrier with nothing queued ahead of it answers at once.
+        let (reply, _response) = oneshot::channel();
+        let batch = Batch::new(Write::Flush(reply));
+        assert!(batch.ready);
+    }
+
+    #[test]
+    fn a_subagent_save_fails_alone_without_rolling_back_the_batch() {
+        let (_dir, path) = journal_db();
+        let mut connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE storage_meta(key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE subagents(session_id TEXT, position INTEGER, body TEXT, PRIMARY KEY(session_id,position));
+                 CREATE TABLE subagent_transcript_state(session_id TEXT, position INTEGER, version INTEGER, entries INTEGER, generation INTEGER, PRIMARY KEY(session_id,position));
+                 CREATE TABLE subagent_transcript_items(session_id TEXT, subagent_position INTEGER, entry_position INTEGER, body TEXT, PRIMARY KEY(session_id,subagent_position,entry_position));",
+            )
+            .unwrap();
+        let event = transition("t1", 1, "task.phase", "running");
+        let body = serde_json::to_string(&event.event).unwrap();
+        let transcript = || PreparedTranscript {
+            len: 0,
+            full: true,
+            generation: 1,
+            entries: Vec::new(),
+        };
+        let valid = SubagentJob {
+            id: "s1".into(),
+            position: 0,
+            record: "{}".into(),
+            transcript: transcript(),
+            update: None,
+        };
+        let invalid = SubagentJob {
+            id: "s1".into(),
+            position: 1,
+            record: "{}".into(),
+            transcript: transcript(),
+            update: Some(SubagentUpdate {
+                packed: Vec::new(),
+                from: 1,
+                total: 0,
+                generation: Some(1),
+                merged: Vec::new(),
+            }),
+        };
+        let (ok_reply, _ok_response) = mpsc::sync_channel(1);
+        let (bad_reply, _bad_response) = mpsc::sync_channel(1);
+        let entries = vec![
+            Entry::Event {
+                record: event,
+                body,
+                metrics: None,
+            },
+            Entry::Subagent {
+                job: valid,
+                reply: ok_reply,
+            },
+            Entry::Subagent {
+                job: invalid,
+                reply: bad_reply,
+            },
+        ];
+        let outcomes =
+            commit(&mut connection, &path, "/w", &entries, &mut BTreeMap::new()).unwrap();
+        assert!(outcomes[0].is_none());
+        assert!(matches!(outcomes[1], Some(Ok(true))));
+        assert!(matches!(outcomes[2], Some(Err(_))));
+        assert_eq!(
+            rows(&connection, "SELECT seq FROM runtime_task_events"),
+            ["1"]
+        );
+        assert_eq!(rows(&connection, "SELECT position FROM subagents"), ["0"]);
+    }
+
+    #[test]
+    fn results_ready_together_share_one_transaction() {
+        let (dir, path) = journal_db();
+        let store = store(&dir, &path);
+        let mut replies = Vec::new();
+        let mut batch = Vec::new();
+        for call in ["call_a", "call_b"] {
+            let (reply, response) = mpsc::sync_channel(1);
+            batch.push(QueuedResult {
+                session: "s1".into(),
+                scope: -1,
+                position: 1,
+                call_id: call.into(),
+                body: format!("{{\"type\":\"tool_result\",\"tool_use_id\":\"{call}\"}}"),
+                reply,
+            });
+            replies.push(response);
+        }
+        store.write_results(batch);
+        for response in replies {
+            response.recv().unwrap().unwrap();
+        }
+        let connection = Connection::open(&path).unwrap();
+        assert_eq!(
+            rows(
+                &connection,
+                "SELECT call_id FROM pending_tool_results ORDER BY call_id"
+            ),
+            ["call_a", "call_b"]
+        );
+    }
+
+    #[test]
+    fn finished_tasks_are_pruned_only_past_the_cap() {
+        let (_dir, path) = journal_db();
+        let mut connection = Connection::open(&path).unwrap();
+        connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        let mut counts = BTreeMap::new();
+        for index in 1..=MAX_FINISHED + 3 {
+            let batch = Batch::new(Write::Event(transition(
+                &format!("t{index}"),
+                index as u64,
+                "task.completed",
+                "completed",
+            )));
+            commit(&mut connection, &path, "/w", &batch.entries, &mut counts).unwrap();
+        }
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM runtime_tasks WHERE terminal=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count as usize, MAX_FINISHED);
     }
 
     #[tokio::test]
