@@ -111,7 +111,7 @@ type Projects = {
 type Props = Projects & {
   groups: Project[]; project?: ProjectView; creatingProject: boolean
   entries: Entry[]; outsideChats: Entry[]; conversations: Record<string, Entry[]>; current?: Task; hasWorkspace: boolean; unavailable: boolean
-  forkCurrent: () => void; forkEntry?: (entry: Entry) => void; forking?: boolean
+  forkEntry?: (entry: Entry) => void; forking?: boolean
   newTask: () => void; newProject: () => void; resume: (entry: Entry) => void; settings: (section?: SettingsSection) => void
   navigate: (delta: number) => void; back: boolean; forward: boolean
   changeSession: (entry: Entry, action: SessionAction) => void; changing?: string
@@ -123,7 +123,7 @@ type Props = Projects & {
 // The sidebar keeps its props stable (memoized lists and stable handlers), so
 // polling that returns the same data or a transcript update elsewhere in the
 // window never commits this tree.
-export const Navigation = memo(function Navigation({ groups, project, creatingProject, entries, outsideChats, conversations, current, newTask, newProject, resume, settings, hasWorkspace, unavailable, navigate, back, forward, changeSession, changing, batchSessions, moveSession, forkCurrent, forkEntry, forking, onSessionRenamed, ...projects }: Props) {
+export const Navigation = memo(function Navigation({ groups, project, creatingProject, entries, outsideChats, conversations, current, newTask, newProject, resume, settings, hasWorkspace, unavailable, navigate, back, forward, changeSession, changing, batchSessions, moveSession, forkEntry, forking, onSessionRenamed, ...projects }: Props) {
   const { cwd, projects: known, switchProject } = projects
   const rows = known ?? []
   const client = useQueryClient()
@@ -454,8 +454,6 @@ export const Navigation = memo(function Navigation({ groups, project, creatingPr
       <div className="header-actions">
         {!visible && <button className="icon-button" aria-label="工作空间" title="工作空间" disabled={!hasWorkspace} onClick={() => openTab("files")}><FolderOpen size={16}/></button>}
         {current && <button className="icon-button" title="复制会话" onClick={() => window.dispatchEvent(new Event("harness:copy-chat"))}><CopyIcon size={16}/></button>}
-        {current && <button className="icon-button" title={forking ? "正在分叉会话" : busy(current) ? "请先停止任务" : "分叉会话"} aria-label="分叉会话"
-          disabled={forking || busy(current)} onClick={forkCurrent}><GitFork size={16}/></button>}
         {project && tab !== "summary" && <button className="show-tasks" title="项目任务" onClick={() => openTab("summary")}><PanelRight size={16}/>任务</button>}
         {!tab && !project && <button className="icon-button" title="打开摘要" disabled={!hasWorkspace} onClick={() => openTab("summary")}><PanelRight size={16}/></button>}
       </div>

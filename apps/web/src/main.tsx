@@ -947,7 +947,6 @@ type AppHandlers = {
   changeSession: (entry: Entry, action: SessionAction) => Promise<void>
   batchSessions: (entries: Entry[], action: "archive" | "delete") => Promise<BatchResult>
   moveSession: (entry: Entry, project_id: string | null) => Promise<void>
-  forkCurrent: () => void
   forkEntry: (entry: Entry) => void
   newTask: () => void
   newProject: () => void
@@ -1007,7 +1006,6 @@ function App() {
     changeSession: (entry, action) => latest.current!.changeSession(entry, action),
     batchSessions: (items, action) => latest.current!.batchSessions(items, action),
     moveSession: (entry, project_id) => latest.current!.moveSession(entry, project_id),
-    forkCurrent: () => latest.current!.forkCurrent(),
     forkEntry: entry => latest.current!.forkEntry(entry),
     newTask: () => latest.current!.newTask(),
     newProject: () => latest.current!.newProject(),
@@ -1457,7 +1455,6 @@ function App() {
   latest.current = {
     changeSession, batchSessions, moveSession, resume, navigate, switchProject,
     settings: showSettings,
-    forkCurrent: () => { if (current) void forkSession({ key: current.session_id, title: current.title, task: current }) },
     forkEntry: entry => { void forkSession(entry) },
     newTask: () => { outsideProject ? void switchProject(null) : choose() },
     newProject: () => {
@@ -1478,7 +1475,7 @@ function App() {
 
   return <main>
     <Navigation cwd={cwd} projects={projectRows} entries={entries} outsideChats={outsideChats} conversations={conversations} current={current}
-      changeSession={actions.changeSession} changing={changing} batchSessions={actions.batchSessions} moveSession={actions.moveSession} forkCurrent={actions.forkCurrent} forkEntry={actions.forkEntry} forking={!!forking}
+      changeSession={actions.changeSession} changing={changing} batchSessions={actions.batchSessions} moveSession={actions.moveSession} forkEntry={actions.forkEntry} forking={!!forking}
       newTask={actions.newTask} newProject={actions.newProject} settings={actions.settings}
       hasWorkspace={!!ws} unavailable={projects.isError} switchProject={actions.switchProject}
       onSessionRenamed={actions.onSessionRenamed}
