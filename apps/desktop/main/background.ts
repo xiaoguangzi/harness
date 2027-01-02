@@ -1,5 +1,5 @@
 import { app, powerSaveBlocker } from "electron"
-import type { ChildProcess } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
@@ -7,6 +7,8 @@ type Preferences = { background: boolean; keepAwake: "tasks" | "always" | "off" 
 let preferences: Preferences = { background: true, keepAwake: "tasks" }
 let saving = Promise.resolve()
 let blocker: number | undefined
+let systemBlocker: ChildProcess | undefined
+let retry: NodeJS.Timeout | undefined
 const active = new Set<ChildProcess>()
 const file = () => join(app.getPath("userData"), "background.json")
 
@@ -19,12 +21,32 @@ function valid(value: unknown): value is Preferences {
 function updatePower() {
   const needed = preferences.keepAwake === "always" || (preferences.keepAwake === "tasks" && active.size > 0)
   if (needed && blocker === undefined) blocker = powerSaveBlocker.start("prevent-app-suspension")
-  if (!needed && blocker !== undefined) releasePower()
+  if (!needed) return releasePower()
+  // Electron prevents idle sleep. During macOS maintenance wakes also hold
+  // PreventSystemSleep on AC, without keeping the display on. Bind it to
+  // the desktop PID so a crash cannot leave an orphaned assertion.
+  if (process.platform !== "darwin" || systemBlocker || retry) return
+  const child = spawn("/usr/bin/caffeinate", ["-s", "-w", String(process.pid)], { stdio: "ignore" })
+  systemBlocker = child
+  child.once("error", error => console.warn("Cannot start caffeinate", error))
+  child.once("close", () => {
+    if (systemBlocker !== child) return
+    systemBlocker = undefined
+    retry = setTimeout(() => {
+      retry = undefined
+      updatePower()
+    }, 5000).unref()
+  })
 }
 
 export function releasePower() {
   if (blocker !== undefined) powerSaveBlocker.stop(blocker)
   blocker = undefined
+  clearTimeout(retry)
+  retry = undefined
+  const child = systemBlocker
+  systemBlocker = undefined
+  child?.kill()
 }
 
 export function trackActivity(child: ChildProcess, busy: boolean) {

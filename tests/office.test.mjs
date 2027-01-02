@@ -225,6 +225,8 @@ test("Desktop Office preview: docx PDF/text toggle, artifact external button, xl
   try {
     await page.getByLabel("工作空间").click();
     await page.locator(".tree").getByText(/报告_/).click();
+    await page.locator(".docx-editor").waitFor();
+    await page.locator(".office-mode-bar").getByText("排版预览").click();
     // Should render either PDF canvas (when LibreOffice installed) or formatted report text
     await page.locator(".preview-body canvas.pdf-page, .preview-body .report").first().waitFor({ timeout: 20000 });
 
@@ -251,7 +253,8 @@ test("Desktop Office preview: docx PDF/text toggle, artifact external button, xl
     // Open xlsx -> interactive Workbook table view renders immediately with mode toggle
     await page.locator(".ws-tabs").getByText("文件").click();
     await page.locator(".tree").getByText("sheet.xlsx").click();
-    await page.locator(".preview-body td", { hasText: "512" }).waitFor({ timeout: 10000 });
+    await page.locator(".cell-grid textarea").first().waitFor();
+    assert.ok(await page.locator(".cell-grid textarea").evaluateAll(els=>els.some(el=>el.value==="512")));
     assert.equal(await page.locator(".office-mode-bar").getByText("排版预览").count(), 1);
   } finally {
     await app.close();

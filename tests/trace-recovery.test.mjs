@@ -111,7 +111,7 @@ test("long Code Mode turn keeps every step through a live reconnect, a crash and
   await writeFile(join(home, "alpha.txt"), "alpha-result")
   await writeFile(join(home, "beta.txt"), "beta-result")
   await writeFile(join(dir, "settings.json"), JSON.stringify({
-    model: "local/test", code_mode: true, desktop: { tool_mode: "full" },
+    model: "local/test", code_mode: true,
     providers: { local: { protocol: "anthropic", base_url, api_key: "fixture", models: { test: {} } } },
   }))
   const { page, app } = await start(home)

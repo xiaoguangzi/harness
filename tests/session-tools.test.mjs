@@ -72,10 +72,10 @@ test("A Full-mode task with subagents manages another session through session_cr
   const settings = {
     model: "local/test",
     // Code Mode would route the session_* tools through `code`; this test
-    // verifies the direct tool list the coordinator receives in Full mode.
+    // verifies the direct tool list the coordinator receives.
     code_mode: false,
     providers: { local: { protocol: "anthropic", base_url: gatewayUrl, api_key: "fixture-only", models: { test: {} } } },
-    desktop: { tool_mode: "full", subagents: true },
+    desktop: { subagents: true },
   }
   const { home, start } = await desktop(t, "session-tools", homeRoot)
   await mkdir(join(home, ".harness"), { recursive: true })
@@ -84,7 +84,7 @@ test("A Full-mode task with subagents manages another session through session_cr
   await page.getByText("今天想完成什么？").waitFor()
   await page.locator(".composer textarea").fill("会话编排测试")
   await page.getByLabel("发送", { exact: true }).click()
-  // The coordinator's session_create/session_list calls run without user approval in Full mode.
+  // The coordinator's session_create/session_list calls run without user approval.
   await page.locator(".answer").getByText("编排完成", { exact: true }).first().waitFor({ timeout: 30000 })
   await page.getByLabel("发送", { exact: true }).waitFor()
 

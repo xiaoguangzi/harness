@@ -86,7 +86,7 @@ test("A project coordinator is a separate entry that dispatches sessions instead
     model: "local/test",
     code_mode: false,
     providers: { local: { protocol: "anthropic", base_url: gatewayUrl, api_key: "fixture-only", models: { test: {} } } },
-    desktop: { tool_mode: "full", subagents: true },
+    desktop: { subagents: true },
   }
   const { home, start } = await desktop(t, "orchestrator", homeRoot)
   await mkdir(join(home, ".harness"), { recursive: true })
@@ -187,7 +187,7 @@ test("session_wait yields, and a killed project can resume a steered child and r
   await writeFile(join(home, ".harness", "settings.json"), JSON.stringify({
     model: "local/test", code_mode: false,
     providers: { local: { protocol: "anthropic", base_url: gatewayUrl, api_key: "fixture-only", models: { test: {} } } },
-    desktop: { tool_mode: "full", subagents: true },
+    desktop: { subagents: true },
   }))
   const { page, app } = await start(home)
   await page.getByRole("button", { name: "新建项目", exact: true }).click()

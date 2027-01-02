@@ -1,16 +1,13 @@
 //! A bounded recent list survives a renderer refresh. Lagging listeners re-fetch it.
 //! File events are coalesced per path in a 400ms stability window before broadcast.
-use crate::{
-    documents::DocumentNotice,
-    files::Files,
-};
+use crate::{documents::DocumentNotice, files::Files};
 use anyhow::Result;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast;

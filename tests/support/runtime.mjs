@@ -51,7 +51,7 @@ export async function server(t, steps, init = async () => ({})) {
   await writeFile(join(home, ".harness/settings.json"), JSON.stringify({
     model: "local/test", providers: { local: { protocol: "anthropic", base_url, api_key: "fixture" } },
     shell: { snapshot: false }, ...settings,
-    desktop: { tool_mode: "full", full_access: true, ...settings.desktop },
+    desktop: { full_access: true, ...settings.desktop },
   }))
   return { ...await backend(t, home, cwd), requests }
 }

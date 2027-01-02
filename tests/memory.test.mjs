@@ -1,4 +1,3 @@
-import { DatabaseSync } from "node:sqlite"
 import assert from "node:assert/strict"
 import { mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -25,19 +24,7 @@ async function setup(t, name, turns = {}) {
     let raw = ""
     for await (const chunk of req) raw += chunk
     const body = JSON.parse(raw)
-    if (!body.tools?.length) {
-      const system = JSON.stringify(body.system)
-      if (system.includes("Memory V2 / extract")) {
-        assert.match(raw, /排查缓存/)
-        assert.doesNotMatch(raw, /sk-1234567890abcdef/)
-        return respond(res, JSON.stringify({ summary: "已排查缓存前缀，待验证重连。" }))
-      }
-      if (system.includes("Memory V2 / consolidate")) {
-        assert.match(raw, /待验证重连/)
-        return respond(res, JSON.stringify({ summary: "下一步验证缓存重连。" }))
-      }
-      return respond(res, "标题")
-    }
+    if (!body.tools?.length) return respond(res, "标题")
     requests.push(body)
     const blocks = body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
     const prompt = Object.keys(turns).find(key => blocks.some(b => b.text?.includes(key)))
@@ -51,9 +38,9 @@ async function setup(t, name, turns = {}) {
   await writeFile(join(home, ".harness", "settings.json"), JSON.stringify({
     model: "local/test", code_mode: false,
     providers: { local: { protocol: "anthropic", base_url: gateway, api_key: "fixture-only", models: { test: {} } } },
-    desktop: { tool_mode: "full", subagents: true },
+    desktop: { subagents: true },
   }))
-  const { page, app } = await start(join(home, "work"))
+  const { page } = await start(join(home, "work"))
   await page.getByText("今天想完成什么？").waitFor()
   const idle = async task => {
     for (let i = 0; i < 100; i++) {
@@ -65,16 +52,17 @@ async function setup(t, name, turns = {}) {
   const ask = async (prompt, extra = {}) => idle((await api(page, "tasks", "POST", { prompt, title: prompt, ...extra })).body)
   const results = () => requests.at(-1).messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
     .filter(b => b.type === "tool_result").map(b => ({ text: JSON.stringify(b.content), failed: b.is_error === true }))
-  return { home, page, requests, ask, results, app, start }
+  return { home, page, requests, ask, results }
 }
 
-test("the model saves and reads memories without asking, and the next conversation lists them", { timeout: 60000 }, async t => {
+test("the model saves and reads notes on request, and the next conversation lists them", { timeout: 60000 }, async t => {
   const note = { scope: "user", type: "feedback", name: "回答语言", description: "怎样回答这个用户", body: "始终用中文回答。" }
   const { home, page, requests, ask, results } = await setup(t, "memory-tools", {
     "记住语言": [["memory_save", note], ["memory_save", { ...note, body: "用简体中文回答。" }], ["memory_read", { name: "简体" }],
       ["memory_read", { name: "回答语言" }], ["memory_save", { ...note, name: "密钥", body: "api_key=abc123def456" }]],
   })
   await ask("记住语言")
+  assert.deepEqual(requests[0].tools.map(t => t.name).filter(n => n.startsWith("memory_")).sort(), ["memory_delete", "memory_read", "memory_save"])
   assert.doesNotMatch(JSON.stringify(requests[0].system), /# Memory/)
   assert.deepEqual(results().map(r => r.failed), [false, false, false, false, true])
   assert.match(results()[1].text, /始终用中文回答/)
@@ -122,7 +110,7 @@ test("memories can be seen, searched, edited, moved and deleted in the settings"
   // A file added by hand shows up, and one changed meanwhile is not overwritten.
   await writeFile(join(folders.project, "hand.md"), "# 手写的一条\n\n正文\n")
   await button("刷新记忆").click()
-  await page.locator(".memory-entry").getByText("手写的一条", { exact: true }).waitFor()
+  await page.locator(".memory-entry summary").getByText("手写的一条", { exact: true }).waitFor()
   await page.getByLabel("搜索记忆").fill("周二")
   assert.equal(await page.locator(".memory-entry").count(), 1)
   await button("编辑").click()
@@ -172,65 +160,4 @@ test("project conversations can be searched and stay in their project", { timeou
   assert.equal((await api(page, route + "/project", "POST", { project_id: "elsewhere" })).status, 200)
   assert.deepEqual(await search("固定使用"), [])
   assert.equal((await search("固定使用", "elsewhere")).length, 1)
-})
-
-test("Memory V2 learns, consolidates, recalls in scope and respects forgetting", { timeout: 60000 }, async t => {
-  const turns = { "查摘要": [["memory_recall", { query: "缓存" }]] }
-  const { page, ask, requests, results } = await setup(t, "memory-learning", turns)
-  const task = await ask("排查缓存", { project_id: "a" })
-  const run = async () => {
-    const result = await api(page, "memory/run", "POST", {})
-    assert.equal(result.status, 200, JSON.stringify(result.body))
-    return result.body.learning
-  }
-  const config = enabled => api(page, "memory/learning", "POST", { enabled, model: "local/test", limit: 2 })
-  await config(false)
-  assert.equal((await run()).calls, 0)
-  await config(true)
-  const learned = await run()
-  assert.equal(learned.calls, 2)
-  assert.deepEqual(learned.digests, [{ project: "a", body: "下一步验证缓存重连。" }])
-  assert.equal(learned.items[0].session, task.session_id)
-  await ask("查摘要", { project_id: "b" })
-  assert.doesNotMatch(JSON.stringify(requests.at(-1).system), /验证缓存重连/)
-  assert.doesNotMatch(results()[0].text, /缓存前缀/)
-  turns["读证据"] = [["memory_recall", { session_id: task.session_id }]]
-  await ask("读证据", { project_id: "a" })
-  assert.match(JSON.stringify(requests.at(-1).system), /下一步验证缓存重连/)
-  assert.match(results()[0].text, /待验证重连/)
-  await ask("查摘要", { project_id: "a" })
-  assert.match(results()[0].text, /缓存前缀/)
-  assert.equal((await api(page, "memory/forget", "POST", { id: learned.items[0].id })).status, 200)
-  assert.deepEqual((await run()).items, [])
-  await ask("新对话", { project_id: "a" })
-  assert.doesNotMatch(JSON.stringify(requests.at(-1).system), /验证缓存重连/)
-})
-
-test("Memory V2 startup catches up idle sessions and exposes its digest in settings", { timeout: 60000 }, async t => {
-  const { home, ask, app, start } = await setup(t, "memory-startup")
-  const task = await ask("排查缓存")
-  await app.close()
-  const db = new DatabaseSync(join(home, ".harness", "data.db"))
-  try {
-    assert.equal(db.prepare("UPDATE sessions SET updated=updated-180 WHERE id=?").run(task.session_id).changes, 1)
-  } finally { db.close() }
-  const { page } = await start(join(home, "work"))
-  await page.getByText("今天想完成什么？").waitFor()
-  for (let i = 0; i < 60; i++) {
-    if ((await api(page, "memory")).body.learning.digests.length) break
-    await page.waitForTimeout(100)
-  }
-  const { learning } = (await api(page, "memory")).body
-  assert.equal(learning.calls, 2)
-  assert.equal(learning.items[0].session, task.session_id)
-  await page.locator(".composer textarea").fill("/memory")
-  await page.getByLabel("发送", { exact: true }).click()
-  await page.getByText("学习设置与任务摘要", { exact: true }).click()
-  await page.getByText("新对话摘要 · 工作区", { exact: true }).click()
-  await page.getByText("下一步验证缓存重连。", { exact: true }).waitFor()
-  await page.locator(".memory-learning").getByText(/已排查缓存前缀/).first().click()
-  page.once("dialog", dialog => dialog.accept())
-  await page.getByRole("button", { name: "忘记此会话" }).click()
-  await page.getByText("新对话摘要 · 工作区", { exact: true }).waitFor({ state: "detached" })
-  assert.deepEqual((await api(page, "memory/run", "POST", {})).body.learning.items, [])
 })

@@ -43,15 +43,21 @@ test("Closing the desktop keeps a live task, power assertion and draft until com
   await window.evaluate(win => win.close())
   await until(() => window.evaluate(win => !win.isVisible() || win.isMinimized()))
   const pid = app.process().pid
+  const systemAssertion = () => execFileSync("pmset", ["-g", "assertions"], { encoding: "utf8" })
+    .split(/\n(?=\s*pid \d+\()/).some(entry =>
+      entry.includes("(caffeinate)") && entry.includes("PreventSystemSleep") &&
+      entry.includes("Created for PID: " + pid + "."))
   const assertion = () => execFileSync("pmset", ["-g", "assertions"], { encoding: "utf8" })
     .split("\n").filter(line => line.includes("pid " + pid + "(")).join("\n")
   if (process.platform === "darwin") {
     await until(() => /NoIdleSleepAssertion|PreventUserIdleSystemSleep/.test(assertion()))
+    await until(systemAssertion)
     assert.doesNotMatch(assertion(), /PreventUserIdleDisplaySleep/)
   }
   release.resolve()
   await until(async () => !(await state()).awake)
   if (process.platform === "darwin") await until(() => !/NoIdleSleepAssertion|PreventUserIdleSystemSleep/.test(assertion()))
+  if (process.platform === "darwin") await until(() => !systemAssertion())
   assert.equal((await request(page, "/api/tasks")).body[0].status, "idle")
   await app.evaluate(({ app }) => app.emit("activate"))
   await until(() => window.evaluate(win => win.isVisible() && !win.isMinimized()))

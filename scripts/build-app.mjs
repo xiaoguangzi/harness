@@ -61,6 +61,21 @@ function prepareBundle() {
   })) run("/usr/bin/plutil", "-replace", key, "-string", value, plist)
 }
 
+// P5: package the Office offline build manifest, NOTICE files and switch
+// example into the signed Resources bundle. Runtime never fetches npm; these
+// files are the in-app release/offline record (licenses + digests).
+function prepareOfficeResources() {
+  const office = join(resources, "office")
+  mkdirSync(office, { recursive: true })
+  const kit = "crates/core/src/tools/office_author/kit/harness_office"
+  for (const name of ["genoffice.NOTICE", "xlsx_gateway.NOTICE", "docx_engine.NOTICE"]) {
+    copyFileSync(join(kit, name), join(office, name))
+  }
+  copyFileSync("docs/office-p5/switches.example.json", join(office, "switches.example.json"))
+  // Regenerate the manifest directly into the bundle (offline, no tests).
+  run(process.execPath, "scripts/office-p5/release-check.mjs", "--out", join(office, "release-manifest.json"))
+}
+
 function buildClient() {
   // Match main.ts's relative paths. Build into empty directories so old Vite
   // chunks and removed main-process modules never enter the release.
@@ -83,6 +98,7 @@ function buildClient() {
 try {
   const server = buildServer()
   prepareBundle()
+  prepareOfficeResources()
   buildClient()
   const backend = join(app, "bin/harness")
   mkdirSync(dirname(backend))

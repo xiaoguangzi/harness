@@ -73,7 +73,7 @@ type Appearance = "dark" | "light" | "system"
 const appearanceModes = new Set<Appearance>(["dark", "light", "system"])
 const appearanceTheme = {
   dark: { background: "#181818", top: "#202022", bottom: "#202022", border: "#ffffff14", text: "#d4d4d6", muted: "#99999e", hover: "#ffffff14" },
-  light: { background: "#ffffff", top: "#f9f9fa", bottom: "#f1f1f3", border: "#ececee", text: "#1a1c1f", muted: "#696b70", hover: "#00000008" },
+  light: { background: "#ffffff", top: "#fbfbfb", bottom: "#f6f6f6", border: "#e9e9e9", text: "#0d0d0d", muted: "#6b6b6b", hover: "#0000000a" },
 }
 let appearance: Appearance = "system"
 let appearanceWrite = Promise.resolve()
@@ -734,7 +734,7 @@ async function serve(request: Request, contents: WebContents) {
       dialog.showErrorBox("Harness", "会话已删除，但未能清理会话文件夹：" + String(error))
     })
   }
-  if (response.ok && ((request.method === "POST" && ["/api/providers", "/api/providers/enabled", "/api/models", "/api/models/default", "/api/models/title", "/api/deepseek"].includes(path)) ||
+  if (response.ok && ((request.method === "POST" && ["/api/providers", "/api/providers/enabled", "/api/models", "/api/models/default", "/api/models/title", "/api/models/advisor", "/api/deepseek"].includes(path)) ||
       (request.method === "PUT" && path === "/api/providers") ||
       (request.method === "DELETE" && ["/api/providers", "/api/models"].includes(path)))) {
     await synchronizeModels(server)

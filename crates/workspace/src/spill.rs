@@ -112,7 +112,16 @@ fn limit(max: usize) -> usize {
 /// last third of `max`, the whole of it saved to a file the note between
 /// them names.
 pub fn shorten(text: &str, max: usize, tool: &str) -> String {
-    let max = limit(max);
+    shorten_inner(text, limit(max), tool, false)
+}
+
+/// A final model-facing budget, including the file reference and independent
+/// of the larger allowance for intermediate script results.
+pub fn shorten_bounded(text: &str, max: usize, tool: &str) -> String {
+    shorten_inner(text, max, tool, true)
+}
+
+fn shorten_inner(text: &str, max: usize, tool: &str, strict: bool) -> String {
     if text.len() <= max {
         return text.to_string();
     }
@@ -120,6 +129,15 @@ pub fn shorten(text: &str, max: usize, tool: &str) -> String {
         file.write_all(&text.as_bytes()[..text.len().min(MAX_SAVED_BYTES)])?;
         Ok(path)
     });
+    let max = if strict {
+        let reserve = note(text.len(), text.len(), path.as_ref().ok()).len();
+        if reserve >= max {
+            return text[..text.floor_char_boundary(max)].to_owned();
+        }
+        max - reserve
+    } else {
+        max
+    };
     let mut head = max / 3 * 2;
     while !text.is_char_boundary(head) {
         head -= 1;

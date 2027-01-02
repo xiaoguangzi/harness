@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "module": "Node16", "target": "ES2024", "strict": true, "skipLibCheck": true,
+    "module": "Node16", "target": "ES2024", "strict": true, "noUnusedLocals": true, "noUnusedParameters": true, "skipLibCheck": true,
     "outDir": "dist", "rootDir": "main", "types": ["node"]
   },
   "include": ["main"]

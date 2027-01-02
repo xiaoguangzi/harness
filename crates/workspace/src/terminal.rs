@@ -62,7 +62,8 @@ impl Terminal {
             }
         });
         std::thread::spawn(move || {
-            while let Some(data) = rx.blocking_recv() {                if writer.write_all(&data).is_err() {
+            while let Some(data) = rx.blocking_recv() {
+                if writer.write_all(&data).is_err() {
                     break;
                 }
             }

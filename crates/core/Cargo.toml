@@ -28,3 +28,4 @@ tar.workspace = true
 fs2.workspace = true
 roxmltree.workspace = true
 harness-workspace = { path = "../workspace" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

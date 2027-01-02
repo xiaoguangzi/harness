@@ -39,7 +39,7 @@ async function writeSettings(home, base_url) {
     model: "local/test", code_mode: false,
     providers: { local: { protocol: "anthropic", base_url, api_key: "fixture-only", models: { test: {} } } },
     shell: { snapshot: false },
-    desktop: { tool_mode: "full", full_access: true, subagents: true },
+    desktop: { full_access: true, subagents: true },
   }))
 }
 
@@ -344,6 +344,7 @@ test("Desktop workspaces: switching keeps active turns and background processes 
     await delay(5200) // outlast the desktop main process's activity grace period
     const nextB = await switchTo(app, back, projects.b)
     const nextC = await switchTo(app, nextB, projects.c)
+    assert.equal((await request(nextC, "/desktop/background")).body.awake, true)
     await writeFile(join(projects.a, "bg-release"), "")
     await until(() => exists(join(projects.a, "bg-done")), "background process finished while hidden", 15)
     await until(() => counts["项目 A 后台进程"] >= 3, "background completion turn")

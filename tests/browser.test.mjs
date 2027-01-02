@@ -426,7 +426,7 @@ test('A single turn uses both browsers, with one-turn slash overrides', { timeou
   assert.deepEqual(browsers(6), ['browser', 'chrome_tabs'])
 })
 
-test('Explicit Chrome access ends on cancellation and respects Minimal mode', { timeout: 35000 }, async t => {
+test('Explicit Chrome access ends on cancellation', { timeout: 35000 }, async t => {
   const { home, start } = await desktop(t, 'br')
   const calls = await chromeFixture(t, home)
   await writeFile(join(home, '.harness/settings.json'), JSON.stringify({ chrome: true, desktop: { chrome: false } }))
@@ -450,7 +450,6 @@ test('Explicit Chrome access ends on cancellation and respects Minimal mode', { 
   await send('/chrome')
   await page.locator('.note').filter({ hasText: 'test-profile' }).waitFor()
   assert.deepEqual((await api(page, 'tasks')).body, [])
-  assert.equal((await api(page, 'tasks', 'POST', { prompt: '/chrome 查看', tool_mode: 'minimal' })).status, 400)
   await send('/chrome 打开示例页')
   await page.locator('.decision').getByText('允许一次').waitFor()
   const task = (await api(page, 'tasks')).body[0]

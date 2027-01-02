@@ -7,7 +7,7 @@ import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { serve } from "./support/desktop.mjs"
+import { respond, serve } from "./support/desktop.mjs"
 import { makeTempDir } from "./support/temp.mjs"
 
 const reply = text => ({ type: "message", role: "assistant", content: [{ type: "output_text", text }] })
@@ -16,7 +16,7 @@ const call = (id, name, input) => ({ type: "function_call", name, call_id: id, a
 const results = request => request.input.filter(item => item.type === "function_call_output").map(item => item.output)
 
 // Exercise the actual desktop registry and provider wire format with a local model fixture.
-async function harness(t, answer) {
+async function harness(t, answer, { providers = {}, advisor_model } = {}) {
   const home = await makeTempDir(t, "code-")
   const cwd = join(home, "repo")
   await mkdir(cwd)
@@ -32,13 +32,14 @@ async function harness(t, answer) {
     res.end("data: " + JSON.stringify({ type: "response.completed", response: { output } }) + "\n\n")
   })
   await writeFile(join(home, ".harness/settings.json"), JSON.stringify({
-    model: "local/test", providers: { local: { protocol: "openai-responses", base_url, api_key: "fixture" } },
-    desktop: { tool_mode: "full", full_access: true, subagents: true },
+    model: "local/test", advisor_model, providers: { ...providers, local: { protocol: "openai-responses", base_url, api_key: "fixture" } },
+    desktop: { full_access: true, subagents: true },
     deepseek: { api_key: "fixture" }, permissions: { deny: ["Bash(touch forbidden)", "Edit(locked)"] },
     shell: { snapshot: false },
   }))
   const child = spawn(resolve("target/debug/harness"), ["--desktop"], {
-    cwd, env: { HOME: home, PATH: process.env.PATH }, stdio: ["ignore", "pipe", "inherit"],
+    // Nested script dispatch needs extra worker stack in unoptimized builds.
+    cwd, env: { HOME: home, PATH: process.env.PATH, RUST_MIN_STACK: "8388608" }, stdio: ["ignore", "pipe", "inherit"],
   })
   const exited = once(child, "exit")
   t.after(async () => {
@@ -57,8 +58,8 @@ async function harness(t, answer) {
     assert.ok(res.ok, JSON.stringify(data))
     return data
   }
-  async function turn(prompt, id, tool_mode) {
-    let task = await api(id ? "/" + id + "/messages" : "", { prompt, tool_mode })
+  async function turn(prompt, id) {
+    let task = await api(id ? "/" + id + "/messages" : "", { prompt })
     for (let n = 0; n < 250 && task.active; n++) {
       await delay(20)
       task = await api("/" + task.id)
@@ -66,7 +67,7 @@ async function harness(t, answer) {
     assert.equal(task.status, "idle", JSON.stringify(task))
     return task.id
   }
-  return { cwd, turn }
+  return { cwd, turn, api }
 }
 
 test("Code Mode preserves variables, applies exact edits and enforces permission and overwrite checks", { timeout: 15000 }, async t => {
@@ -147,22 +148,20 @@ test("Subagents and forks are started directly, and the explorer gets no write t
   assert.match(results(requests[5]).at(-1), /forked[\s\S]*agent_id: fork-1/)
 })
 
-test("The tools offered stay the same when a script fails, and follow the mode", { timeout: 15000 }, async t => {
+test("The tools offered stay the same when a script fails", { timeout: 15000 }, async t => {
   const requests = []
   const { turn } = await harness(t, body => {
     requests.push(body)
     switch (requests.length) {
-      case 1: return script("bad", "await tools.agent({})")
+      case 1: return script("bad", "await tools.no_such_tool({})")
       case 2: return script("broken", "const = 1")
       case 4: return script("restricted", "ALL_TOOLS.map(t => t.name)")
       default: return reply("done")
     }
   })
-  const id = await turn("failed", undefined, "standard")
+  const id = await turn("failed")
   await turn("new turn", id)
-  await turn("shell only", undefined, "minimal")
-  const tools = requests.map(body => body.tools.map(t => t.name))
-  assert.match(results(requests[1]).at(-1), /no tool named agent/)
+  assert.match(results(requests[1]).at(-1), /no tool named no_such_tool/)
   assert.match(results(requests[2]).at(-1), /SyntaxError[\s\S]*line 1[\s\S]*Nothing in the script ran/)
   // Other definitions would cost the whole conversation's prompt cache.
   for (const n of [1, 2]) {
@@ -171,10 +170,29 @@ test("The tools offered stay the same when a script fails, and follow the mode",
     // Each request goes on from the last one, unchanged.
     assert.deepEqual(requests[n].input.slice(0, requests[n - 1].input.length), requests[n - 1].input)
   }
+  assert.equal(requests.length, 5, JSON.stringify(requests.map(results)))
   for (const n of [3, 4]) assert.deepEqual(requests[n].tools, requests[0].tools)
   const names = JSON.parse(results(requests[4]).at(-1))
   assert.ok(!names.includes("agent") && !names.includes("ssh") && names.includes("deepseek_fetch"))
-  assert.ok(!tools[5].includes("code") && tools[5].includes("bash"))
+  const direct = requests[4].tools.map(t => t.name)
+  assert.ok(direct.includes("code") && direct.includes("bash"))
+})
+
+test("Foreground timeouts do not block retries or inject guidance", { timeout: 15000 }, async t => {
+  const requests = []
+  const { turn } = await harness(t, body => {
+    requests.push(body)
+    const n = requests.length
+    return n <= 4 ? call("try" + n, "bash", {
+      command: "sleep 0.2 && echo completed", timeout_ms: n <= 3 ? 40 : 2000,
+    }) : reply("done")
+  })
+  await turn("retry")
+  for (const request of requests.slice(1, 4)) {
+    assert.match(results(request).at(-1), /^Error: Command timed out after 40 ms$/)
+  }
+  assert.match(results(requests[4]).at(-1), /completed/)
+  assert.doesNotMatch(JSON.stringify(requests[4].input), /harness-progress/)
 })
 
 test("Short forms share the same dispatcher and large batches keep partial results", { timeout: 15000 }, async t => {
@@ -196,7 +214,7 @@ test("Short forms share the same dispatcher and large batches keep partial resul
   const output = results(requests[1]).at(-1)
   assert.match(output, /^24 true 24/)
   assert.match(output, /value 0 unique[\s\S]*value 0 unique[\s\S]*sample0.txt/)
-  assert.match(JSON.stringify(requests[1].input), /harness-progress/)
+  assert.doesNotMatch(JSON.stringify(requests[1].input), /harness-progress/)
 })
 
 test("Nested tool errors keep Code Mode warm, and other spellings, $, replace_all, past-EOF read and literal grep fallback work", { timeout: 15000 }, async t => {
@@ -247,7 +265,7 @@ test("Nested tool errors keep Code Mode warm, and other spellings, $, replace_al
   assert.equal(await readFile(join(cwd, "rep.txt"), "utf8"), "bar one bar two\n")
 })
 
-test("Parallel read-only bash, parallel disjoint edits, incremental saves and doom-loop breaker work", { timeout: 15000 }, async t => {
+test("Parallel commands and disjoint edits work without reminders on repeated reads", { timeout: 15000 }, async t => {
   const requests = []
   const { turn, cwd } = await harness(t, body => {
     requests.push(body)
@@ -262,18 +280,20 @@ test("Parallel read-only bash, parallel disjoint edits, incremental saves and do
         print(Boolean(r1.trim()), Boolean(r2.trim()), e1.includes("Edited"), e2.includes("Edited"))
       `)
       case 2: return script("repeat", `await view("f1.txt", 1, 5)`)
-      case 3: return script("repeat", `await view("f1.txt", 1, 5)`)
+      case 3: return script("repeat2", `await view("f1.txt", 1, 5)`)
+      case 4: return script("next", `await view("f2.txt", 1, 5)`)
+      case 5: return script("last", `await view("f1.txt", 1, 1)`)
       default: return reply("done")
     }
   })
   await writeFile(join(cwd, "f1.txt"), "a\n")
   await writeFile(join(cwd, "f2.txt"), "b\n")
   await turn("concurrency-and-loop")
-  assert.equal(requests.length, 4)
+  assert.equal(requests.length, 6)
   assert.match(results(requests[1]).at(-1), /true true true true/)
   assert.equal(await readFile(join(cwd, "f1.txt"), "utf8"), "A\n")
   assert.equal(await readFile(join(cwd, "f2.txt"), "utf8"), "B\n")
-  assert.match(JSON.stringify(requests[3].input), /repeated the exact same tool call/)
+  assert.doesNotMatch(JSON.stringify(requests[5].input), /harness-progress/)
 })
 
 test("Shell values stay data, cut listings and partial failures are told", { timeout: 15000 }, async t => {
@@ -303,4 +323,42 @@ test("Shell values stay data, cut listings and partial failures are told", { tim
   assert.match(partial, /was not found in b\.log[\s\S]*already succeeded[\s\S]*- edit a\.log/)
   assert.doesNotMatch(partial, /- edit b\.log/)
   await assert.rejects(readFile(join(cwd, "pwned")))
+})
+
+test("Code Mode can consult across providers, accounts for usage and isolates failures", { timeout: 15000 }, async t => {
+  const calls = [], requests = []
+  const base_url = await serve(t, async (req, res) => {
+    let raw = ""
+    for await (const chunk of req) raw += chunk
+    calls.push({ body: JSON.parse(raw), key: req.headers["x-api-key"] })
+    if (calls.length === 1) return respond(res, "review note", { input_tokens: 117, output_tokens: 23 })
+    res.writeHead(403, { "content-type": "application/json" })
+    res.end(JSON.stringify({ error: { message: "private provider error" } }))
+  })
+  const { turn, api } = await harness(t, body => {
+    requests.push(body)
+    switch (requests.length) {
+      case 1: return script("ask", 'await tools.advisor({question:"first opinion"})')
+      case 2: return call("bad", "advisor", { question: " " })
+      case 3: return call("fail", "advisor", { question: "second opinion" })
+      default: return reply("done")
+    }
+  }, {
+    advisor_model: "other/critic",
+    providers: { other: { protocol: "anthropic", api_key: "separate", base_url,
+      models: { critic: { extra_body: { tools: [{ name: "unexpected" }] } } } } },
+  })
+  const id = await turn("private user task")
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].key, "separate")
+  assert.equal(calls[0].body.model, "critic")
+  assert.equal(calls[0].body.tools?.length ?? 0, 0)
+  assert.doesNotMatch(JSON.stringify(calls), /private user task/)
+  assert.match(results(requests[1]).at(-1), /review note/)
+  assert.match(results(requests[2]).at(-1), /must not be empty/)
+  assert.match(results(requests[3]).at(-1), /HTTP 403/)
+  assert.doesNotMatch(JSON.stringify(requests), /private provider error/)
+  const task = await api("/" + id)
+  assert.equal(task.usage.input_tokens, 117)
+  assert.equal(task.usage.output_tokens, 23)
 })

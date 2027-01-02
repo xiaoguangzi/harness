@@ -30,7 +30,7 @@ test("Subagent summary opens a list and an isolated file review", { timeout: 600
   await writeFile(join(home, ".harness/settings.json"), JSON.stringify({
     model: "local/test", code_mode: false,
     providers: { local: { protocol: "anthropic", base_url, api_key: "fixture-only", models: { test: {} } } },
-    desktop: { tool_mode: "full", full_access: true, subagents: true },
+    desktop: { full_access: true, subagents: true },
   }))
   const { page } = await start(home)
   await page.locator(".composer textarea").fill("测试主任务")

@@ -42,7 +42,7 @@ test("desktop persists attempts, tool timings and phase totals before the next r
   await mkdir(dir, { recursive: true })
   await writeFile(join(home, "fixture.txt"), "fixture")
   await writeFile(join(dir, "settings.json"), JSON.stringify({
-    model: "local/test", code_mode: false, desktop: { tool_mode: "full" },
+    model: "local/test", code_mode: false,
     providers: { local: { protocol: "anthropic", base_url: url, api_key: "fixture-only", models: { test: {} } } },
   }))
   const { page } = await start(home)

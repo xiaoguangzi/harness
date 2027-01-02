@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   readingRows, buildTrajectory, filterTrajectory, formatDuration, formatTokens, groupItems, kindOf,
-  mergeUsage, normalizeUsage, pairTools, summarizeInput, usageTotal,
+  mergeUsage, normalizeUsage, pairTools, summarizeInput,
 } from "../apps/web/src/trajectoryModel.ts"
 
 test("kindOf recognizes known event types and falls back to other", () => {
@@ -47,8 +47,8 @@ test("usage normalization accepts snake_case and camelCase and sums cleanly", ()
   assert.deepEqual(normalizeUsage({ input_tokens: 10, output_tokens: 5 }), { input: 10, output: 5, cacheRead: undefined, cacheWrite: undefined })
   assert.deepEqual(normalizeUsage({ inputTokens: 3, cache_read_tokens: 7 }), { input: 3, output: undefined, cacheRead: 7, cacheWrite: undefined })
   assert.equal(normalizeUsage({ unrelated: 1 }), undefined)
-  assert.equal(usageTotal(undefined), undefined)
-  assert.equal(usageTotal({ input: 10, output: 5, cacheRead: 2 }), 15)
+  assert.equal(mergeUsage(undefined, undefined), undefined)
+  assert.deepEqual(mergeUsage({ input: 10, cacheRead: 2 }, { output: 5 }), { input: 10, output: 5, cacheRead: 2, cacheWrite: undefined })
   assert.deepEqual(mergeUsage({ input: 1, output: 2 }, { input: 3, cacheWrite: 4 }), { input: 4, output: 2, cacheRead: undefined, cacheWrite: 4 })
 })
 

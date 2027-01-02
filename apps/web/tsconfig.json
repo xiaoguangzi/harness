@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "module": "ESNext", "moduleResolution": "bundler", "target": "ES2023",
-    "jsx": "react-jsx", "strict": true, "allowImportingTsExtensions": true, "noEmit": true, "skipLibCheck": true, "types": ["vite/client"]
+    "jsx": "react-jsx", "strict": true, "noUnusedLocals": true, "noUnusedParameters": true, "allowImportingTsExtensions": true, "noEmit": true, "skipLibCheck": true, "types": ["vite/client"]
   },
   "include": ["src", "vite.config.ts"]
 }

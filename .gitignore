@@ -17,3 +17,6 @@
 # pnpm renderer and Electron main
 node_modules/
 /apps/*/dist/
+
+# Local temporary screenshots and measurement outputs
+/outputs/

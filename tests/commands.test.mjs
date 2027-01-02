@@ -81,3 +81,17 @@ test("Desktop slash commands run in the UI instead of failing as unknown skills"
   await send("/chrome 打开账号主页")
   await page.getByRole("alert").filter({ hasText: "Chrome extension is not installed" }).waitFor()
 })
+
+test("Desktop offers a single project initialization command", { timeout: 60000 }, async t => {
+  const page = await chat(t, "instructions")
+  const send = async text => {
+    await page.locator("textarea").fill(text)
+    await page.getByLabel("发送", { exact: true }).click()
+  }
+  await send("/help")
+  const help = await page.locator(".note").filter({ hasText: "可用命令：" }).innerText()
+  assert.match(help, /\/init .*AGENTS\.md/)
+  assert.doesNotMatch(help, /\/instructions|--preview|--deep|--check/)
+  await send("/init")
+  await page.locator(".answer").getByText("完成", { exact: true }).waitFor()
+})

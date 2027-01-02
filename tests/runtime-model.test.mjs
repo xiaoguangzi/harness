@@ -21,7 +21,7 @@ test("live model: a steer pairs the original Bash call exactly once", {
   await mkdir(join(home, ".harness"))
   // This isolated backend receives no user plugins, workspace data or prior history.
   await writeFile(join(home, ".harness/settings.json"), JSON.stringify({
-    model, code_mode: false, shell: { snapshot: false }, desktop: { full_access: false, tool_mode: "minimal" },
+    model, code_mode: false, shell: { snapshot: false }, desktop: { full_access: false },
     providers: { [provider]: { protocol: selected.protocol, api_key: selected.api_key, base_url: selected.base_url, max_tokens: 1024 } },
   }), { mode: 0o600 })
   const { api, until, trajectory } = await backend(t, home, cwd, {

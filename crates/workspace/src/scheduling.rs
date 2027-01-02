@@ -246,10 +246,7 @@ fn claims_write_in(claim: &Claim, dir: &Path) -> bool {
 
 /// Whether the bounded history holds repeated conflicts on one file in
 /// `dir` from at least two different requesters within the window.
-fn repeated_file_conflict(
-    conflicts: &std::collections::VecDeque<Conflict>,
-    dir: &Path,
-) -> bool {
+fn repeated_file_conflict(conflicts: &std::collections::VecDeque<Conflict>, dir: &Path) -> bool {
     let mut by_file: std::collections::HashMap<&Path, std::collections::HashSet<&str>> =
         std::collections::HashMap::new();
     for conflict in conflicts {
@@ -744,14 +741,29 @@ mod tests {
         // Same agent's own repeated stale edit on one file is not contention.
         scheduler.record_conflict(root.clone(), Some(root.join("a")), actor(&a()));
         scheduler.record_conflict(root.clone(), Some(root.join("a")), actor(&a()));
-        assert!(scheduler.reserve_writer(root.clone(), a()).conflict.is_none());
+        assert!(
+            scheduler
+                .reserve_writer(root.clone(), a())
+                .conflict
+                .is_none()
+        );
         // Background waits carry no file and never count as repeated file conflict.
         scheduler.record_conflict(root.clone(), None, actor(&a()));
         scheduler.record_conflict(root.clone(), None, actor(&b()));
-        assert!(scheduler.reserve_writer(root.clone(), a()).conflict.is_none());
+        assert!(
+            scheduler
+                .reserve_writer(root.clone(), a())
+                .conflict
+                .is_none()
+        );
         // Conflicts from two different requesters on the same file do.
         scheduler.record_conflict(root.clone(), Some(root.join("b")), actor(&a()));
-        assert!(scheduler.reserve_writer(root.clone(), b()).conflict.is_none());
+        assert!(
+            scheduler
+                .reserve_writer(root.clone(), b())
+                .conflict
+                .is_none()
+        );
         scheduler.record_conflict(root.clone(), Some(root.join("b")), actor(&b()));
         assert_eq!(
             scheduler.reserve_writer(root, b()).conflict,
