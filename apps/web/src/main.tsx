@@ -1481,7 +1481,7 @@ function App() {
       changeSession={actions.changeSession} changing={changing} batchSessions={actions.batchSessions} moveSession={actions.moveSession} forkCurrent={actions.forkCurrent} forkEntry={actions.forkEntry} forking={!!forking}
       newTask={actions.newTask} newProject={actions.newProject} settings={actions.settings}
       hasWorkspace={!!ws} unavailable={projects.isError} switchProject={actions.switchProject}
-      info={info} onSessionRenamed={actions.onSessionRenamed}
+      onSessionRenamed={actions.onSessionRenamed}
       navigate={actions.navigate} back={trail.index > 0} forward={trail.index < trail.items.length - 1}
       resume={actions.resume} groups={groups} project={project} creatingProject={creatingProject}/>
     <article className="main-body">

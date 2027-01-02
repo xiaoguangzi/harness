@@ -314,7 +314,7 @@ body:has(.sidebar-resizer:active) { cursor: col-resize; user-select: none; }
 .session-rename-spinner { flex: none; color: var(--accent); }
 .session-rename-error { position: absolute; top: calc(100% + 2px); left: 8px; right: 4px; z-index: 5; margin: 0; padding: 4px 8px; border-radius: 7px; background: var(--surface-raised); color: var(--danger); box-shadow: var(--shadow); font-size: 12px; }
 .sidebar-scroll .session-row.editing { padding-right: 0; }
-.rename-dialog { width: min(380px, calc(100vw - 32px)); max-width: calc(100vw - 32px); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-raised); color: var(--text); box-shadow: var(--shadow); }
+.rename-dialog { margin: auto; width: min(380px, calc(100vw - 32px)); max-width: calc(100vw - 32px); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-raised); color: var(--text); box-shadow: var(--shadow); }
 .rename-dialog::backdrop { background: var(--shade); }
 .rename-form { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 16px; font-size: 13px; }
 .rename-form header { display: flex; align-items: center; justify-content: space-between; }

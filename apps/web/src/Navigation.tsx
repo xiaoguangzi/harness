@@ -5,7 +5,7 @@ import {
   Layers, CircleAlert, CirclePause, FileDiff, Folder, FolderInput, FolderOpen, FolderPlus, GitFork, GitPullRequest, Globe, LayoutGrid, MessageSquare,
   ListFilter, LoaderCircle, PanelLeft, PanelRight, Pencil, Search, Settings, Sparkles, SquarePen, SquareTerminal, Trash2, X,
 } from "lucide-react"
-import type { Info, RecentProject, Task } from "@harness/sdk"
+import type { RecentProject, Task } from "@harness/sdk"
 import { groupProjects, type Project, type ProjectView } from "./Projects"
 import { api, byCreation } from "./sessions"
 import WorkspacePicker from "./WorkspacePicker"
@@ -28,20 +28,16 @@ const titleError = (value: string, limit = TITLE_LIMIT) => {
   const length = titleLength(value)
   return length === 0 ? "标题不能为空" : length > limit ? `标题最多 ${limit} 个字` : ""
 }
-type TitleActive = NonNullable<Info["config"]["active"]> & { title_model?: string | null }
-
-function RenameDialog({ entry, active, onClose, onRenamed }: {
-  entry: Entry; active?: TitleActive | null; onClose: () => void; onRenamed: (id: string, title: string) => Promise<void>
+function RenameDialog({ entry, onClose, onRenamed }: {
+  entry: Entry; onClose: () => void; onRenamed: (id: string, title: string) => Promise<void>
 }) {
   const limit = entry.orchestrator ? 40 : Math.max(TITLE_LIMIT, titleLength(entry.title))
   const dialog = useRef<HTMLDialogElement>(null)
   const [value, setValue] = useState(() => clipInput(entry.title, limit))
-  const [model, setModel] = useState(() => active?.title_model || active?.default_model || "")
   const [saving, setSaving] = useState(false)
   const [auto, setAuto] = useState(false)
   const [error, setError] = useState("")
   const busy = saving || auto
-  const models = active?.models || []
   useEffect(() => { if (dialog.current && !dialog.current.open) dialog.current.showModal() }, [])
   const close = () => { if (!busy) dialog.current?.close() }
   async function save() {
@@ -60,7 +56,7 @@ function RenameDialog({ entry, active, onClose, onRenamed }: {
   async function generate() {
     setAuto(true); setError("")
     try {
-      const next = await api.autoTitleSession(entry.key, model || undefined)
+      const next = await api.autoTitleSession(entry.key)
       const title = next.title || value
       setValue(clipInput(title, limit))
       await onRenamed(entry.key, title)
@@ -82,14 +78,6 @@ function RenameDialog({ entry, active, onClose, onRenamed }: {
             onKeyDown={event => { if (event.key === "Escape" && !event.nativeEvent.isComposing) { event.preventDefault(); close() } }}/>
           <small className={titleLength(value) > limit ? "over" : undefined}>{titleLength(value)}/{limit}</small>
         </span>
-      </label>
-      <label className="rename-field">
-        <span>自动命名模型</span>
-        <select value={model} disabled={busy} onChange={event => { setModel(event.target.value); setError("") }}>
-          {!models.length && <option value={model}>{model || "跟随默认模型"}</option>}
-          {models.map(item => <option key={item} value={item}>{item}{item === active?.default_model ? "（默认模型）" : ""}</option>)}
-          {active?.title_model && !models.includes(active.title_model) && <option value={active.title_model}>{active.title_model}（自动命名模型）</option>}
-        </select>
       </label>
       <p className="rename-help">标题最长 {limit} 个字。自动命名会读取会话内容并生成标题，可能需要几秒。</p>
       {error && <p className="rename-error" role="alert">{error}</p>}
@@ -129,22 +117,18 @@ type Props = Projects & {
   changeSession: (entry: Entry, action: SessionAction) => void; changing?: string
   batchSessions?: (entries: Entry[], action: "archive" | "delete") => Promise<BatchResult>
   moveSession: (entry: Entry, project_id: string | null) => void | Promise<void>
-  info?: Info
   onSessionRenamed?: (id: string, title: string) => void
 }
 
 // The sidebar keeps its props stable (memoized lists and stable handlers), so
 // polling that returns the same data or a transcript update elsewhere in the
 // window never commits this tree.
-export const Navigation = memo(function Navigation({ groups, project, creatingProject, entries, outsideChats, conversations, current, newTask, newProject, resume, settings, hasWorkspace, unavailable, navigate, back, forward, changeSession, changing, batchSessions, moveSession, forkCurrent, forkEntry, forking, info, onSessionRenamed, ...projects }: Props) {
+export const Navigation = memo(function Navigation({ groups, project, creatingProject, entries, outsideChats, conversations, current, newTask, newProject, resume, settings, hasWorkspace, unavailable, navigate, back, forward, changeSession, changing, batchSessions, moveSession, forkCurrent, forkEntry, forking, onSessionRenamed, ...projects }: Props) {
   const { cwd, projects: known, switchProject } = projects
   const rows = known ?? []
   const client = useQueryClient()
-  const active = info?.config.active as TitleActive | null | undefined
-  const [editing, setEditing] = useState<{ key: string; value: string; limit: number; error: string; saving: boolean } | null>(null)
   const [dialogEntry, setDialogEntry] = useState<Entry | null>(null)
   const [dialogKey, setDialogKey] = useState(0)
-  const renameInput = useRef<HTMLInputElement>(null)
   const [searching, find] = useState(false)
   // Each project keeps its own folds while the window is open, so opening
   // another project's conversation leaves the other lists as they are.
@@ -238,33 +222,16 @@ export const Navigation = memo(function Navigation({ groups, project, creatingPr
     onSessionRenamed?.(id, title)
     await refreshTitles()
   }
-  function startRename(entry: Entry) {
-    const limit = Math.max(TITLE_LIMIT, titleLength(entry.title))
-    setEditing({ key: entry.key, value: clipInput(entry.title, limit), limit, error: "", saving: false })
-    requestAnimationFrame(() => { renameInput.current?.focus(); renameInput.current?.select() })
-  }
-  async function submitRename() {
-    if (!editing || editing.saving) return
-    const title = editing.value.trim()
-    const original = entries.find(item => item.key === editing.key)?.title ?? ""
-    if (!title || title === original) { setEditing(null); return }
-    const invalid = titleError(title, editing.limit)
-    if (invalid) { setEditing({ ...editing, error: invalid }); return }
-    setEditing({ ...editing, saving: true, error: "" })
-    try {
-      await api.renameSession(editing.key, title)
-      setEditing(null)
-      await renamed(editing.key, title)
-    } catch (reason) {
-      setEditing(current => current ? { ...current, saving: false, error: String(reason instanceof Error ? reason.message : reason) } : current)
-    }
+  function openRename(entry: Entry) {
+    setDialogEntry(entry)
+    setDialogKey(key => key + 1)
   }
   function actions(entry: Entry, inline = false) {
     const label = entry.archived ? "取消归档" : "归档会话"
     const reason = busy(entry.task) ? "请先停止任务" : changing ? "正在处理会话" : ""
     const archiveReason = reason || (entry.archived === undefined ? "会话尚未保存" : "")
     return <>
-      {inline && <button title="重命名会话" aria-label="重命名会话" onClick={() => entry.project_id ? setDialogEntry(entry) : startRename(entry)}>
+      {inline && <button title="重命名会话" aria-label="重命名会话" onClick={() => openRename(entry)}>
         <Pencil size={15}/>
       </button>}
       {forkEntry && <button title={reason || (forking ? "正在分叉会话" : "分叉会话")} aria-label="分叉会话" disabled={!!reason || !!forking}
@@ -280,24 +247,6 @@ export const Navigation = memo(function Navigation({ groups, project, creatingPr
   function sessionRow(entry: Entry, withActions: boolean) {
     const { key, title, task } = entry
     const selected = key === current?.session_id
-    if (editing?.key === key) {
-      return <div key={key} className="session-row editing">
-        <form className="session-rename" onSubmit={event => { event.preventDefault(); void submitRename() }}>
-          <input ref={renameInput} aria-label="会话名称" value={editing.value} disabled={editing.saving}
-            placeholder={`输入会话名称（最多 ${editing.limit} 字）`} spellCheck={false} autoComplete="off"
-            onChange={event => setEditing(current => current ? { ...current, value: clipInput(event.target.value, current.limit), error: "" } : current)}
-            onKeyDown={event => {
-              if (event.key === "Escape" && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); setEditing(null) }
-            }}
-            onBlur={event => {
-              if (!editing.saving && !event.currentTarget.form?.contains(event.relatedTarget as Node | null)) void submitRename()
-            }}/>
-          <span className="session-rename-count">{titleLength(editing.value)}/{editing.limit}</span>
-          {editing.saving && <LoaderCircle className="spinner session-rename-spinner"/>}
-          {editing.error && <p className="session-rename-error" role="alert">{editing.error}</p>}
-        </form>
-      </div>
-    }
     return <div key={key} className="session-row">
       <button aria-label={title} aria-current={selected ? "page" : undefined} className={selected ? "session selected" : "session"}
         disabled={changing === key} onClick={() => { setDrawer(false); resume(entry) }}>
@@ -497,7 +446,6 @@ export const Navigation = memo(function Navigation({ groups, project, creatingPr
         <button onClick={() => openTab("changes")}><FileDiff size={15}/>查看更改</button>
         <button onClick={() => openTab("terminal")}><SquareTerminal size={15}/>终端</button>
         {selectedEntry && <>
-          <button onClick={() => { setDialogEntry(selectedEntry); setDialogKey(key => key + 1); setEditing(null) }}><Pencil size={15}/>{selectedEntry.orchestrator ? "重命名项目…" : "重命名…"}</button>
           {!selectedEntry.orchestrator && <button onClick={() => setMoving(selectedEntry)}><FolderInput size={15}/>移动到项目…</button>}
           {actions(selectedEntry)}
         </>}
@@ -520,7 +468,7 @@ export const Navigation = memo(function Navigation({ groups, project, creatingPr
       </button>)}
       {moving.project_id && <button onClick={() => { void moveSession(moving, null); setMoving(undefined) }}><FolderInput size={16}/>移出项目</button>}
     </dialog>}
-    {dialogEntry && <RenameDialog key={dialogKey} entry={dialogEntry} active={active} onClose={() => setDialogEntry(null)}
+    {dialogEntry && <RenameDialog key={dialogKey} entry={dialogEntry} onClose={() => setDialogEntry(null)}
       onRenamed={renamed}/>}
   </>
 })
