@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use crate::mentions::human_size;
 
 /// Largest image sent: base64 makes it 5 MB, the API's limit.
-const MAX_IMAGE_BYTES: usize = 3_932_160;
+const MAX_IMAGE_BYTES: usize = crate::mentions::MAX_IMAGE_BYTES as usize;
 /// Longer edges are scaled down to this on macOS; the API would scale them
 /// down anyway.
 const MAX_EDGE: u32 = 2576;

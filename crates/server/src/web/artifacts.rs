@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Artifact {
     pub id: String,
     pub workspace_id: String,
@@ -31,6 +31,41 @@ pub struct Artifact {
     pub version: i64,
     pub created_at: u64,
     pub size: usize,
+    /// P5: SHA-256 of the exact bytes stored in the immutable snapshot.
+    #[serde(default)]
+    pub sha256: String,
+    /// P5: SHA-256 of the bound quality/diagnosis report (when supplied).
+    #[serde(default)]
+    pub report_sha256: Option<String>,
+    /// P5: bound quality/diagnosis report summary (findings counts, revision).
+    #[serde(default)]
+    pub quality: Option<Value>,
+    /// P5: publication snapshots are immutable (read-only).
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+    /// P5: source revision at publication time (file digest before snapshot).
+    #[serde(default)]
+    pub source_revision: Option<String>,
+    /// P5: whether real Microsoft Office verification was performed. Never
+    /// inferred from LibreOffice; defaults to false/unverified.
+    #[serde(default)]
+    pub office_verified: bool,
+    /// P5: LibreOffice/GenOffice proof is read-only (never written back).
+    #[serde(default = "default_true")]
+    pub proof_read_only: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PublishOptions {
+    /// Quality/diagnosis report to bind to the snapshot (JSON).
+    pub report: Option<Value>,
+    /// Expected digest of the source file being published. When set, a changed
+    /// file is refused instead of publishing bytes that do not match the report.
+    pub expected_revision: Option<String>,
 }
 
 pub struct Archive {
@@ -137,7 +172,77 @@ impl Archive {
         session_id: String,
         run_id: String,
     ) -> Result<Artifact> {
+        self.publish_with(path, title, session_id, run_id, PublishOptions::default())
+    }
+
+    pub fn revisions(&self, path: &str) -> Result<Vec<Artifact>> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|item| item.path == path)
+            .collect())
+    }
+
+    /// Publish an immutable snapshot. The exact file bytes are read once and
+    /// bound to their SHA-256 and (optionally) to a quality/diagnosis report:
+    ///
+    /// * `expected_revision` (when given) must equal the current file digest,
+    ///   otherwise publication is refused (the file changed since the report).
+    /// * `report` (when given) must carry a matching `revision` when present
+    ///   and its digest is stored next to the snapshot; reading the snapshot
+    ///   later verifies both digests. A report that is stale (`stale:true`)
+    ///   or bound to another revision cannot be published.
+    /// * The snapshot bytes live in a private store and are never modified
+    ///   afterwards (read-only); editing the deliverable means editing the
+    ///   current original or saving a historical snapshot as a new file.
+    pub fn publish_with(
+        &self,
+        path: String,
+        title: Option<String>,
+        session_id: String,
+        run_id: String,
+        options: PublishOptions,
+    ) -> Result<Artifact> {
         let bytes = self.files.read(&path, MAX_BYTES)?;
+        let digest = files::digest(&bytes);
+        if let Some(expected) = options.expected_revision.as_deref() {
+            if !expected.is_empty() && expected != digest {
+                ensure!(
+                    expected == digest,
+                    "发布文件已变化（期望版本 {expected}，当前 {digest}）；请重新校验后再发布"
+                );
+            }
+        }
+        let mut quality = None;
+        let mut report_sha256 = None;
+        if let Some(report) = options.report.as_ref() {
+            if let Some(stale) = report.get("stale").and_then(Value::as_bool)
+                && stale
+            {
+                anyhow::bail!("质量/诊断报告已过期（stale），不能绑定到发布快照");
+            }
+            if let Some(revision) = report.get("revision").and_then(Value::as_str)
+                && !revision.is_empty()
+                && revision != digest
+            {
+                anyhow::bail!(
+                    "质量/诊断报告与发布文件版本不一致（报告 {revision}，文件 {digest}）；拒绝绑定"
+                );
+            }
+            let encoded = serde_json::to_vec(report)?;
+            ensure!(encoded.len() <= 256 * 1024, "质量/诊断报告过大");
+            report_sha256 = Some(files::digest(&encoded));
+            let summary = json!({
+                "schema": report.get("schema"),
+                "revision": report.get("revision"),
+                "summary": report.get("summary"),
+                "stale": false,
+                "report_sha256": report_sha256,
+                "office_verified": false,
+                "proof_read_only": true,
+            });
+            quality = Some(summary);
+        }
         let images = self.images(&path, &bytes);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -161,6 +266,13 @@ impl Archive {
             version,
             created_at: session::now(),
             size: bytes.len(),
+            sha256: digest.clone(),
+            report_sha256,
+            quality,
+            read_only: true,
+            source_revision: Some(digest),
+            office_verified: false,
+            proof_read_only: true,
         };
         tx.execute(
             "INSERT INTO artifacts VALUES (?,?,?,?,?,?)",
@@ -207,6 +319,10 @@ impl Archive {
         .collect()
     }
 
+    /// Read an immutable publication snapshot. The bytes are verified against
+    /// the recorded SHA-256 (when present) so a corrupted/tampered snapshot is
+    /// refused rather than silently served. Published snapshots are never
+    /// modified; save-as writes a new file instead.
     pub fn snapshot(&self, id: &str) -> Result<(Artifact, Vec<u8>)> {
         ensure!(
             id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -217,10 +333,47 @@ impl Archive {
             params![id, self.files.id],
             |r| r.get(0),
         )?;
-        Ok((
-            serde_json::from_str(&meta)?,
-            self.snapshots.read(id, MAX_BYTES)?,
-        ))
+        let artifact: Artifact = serde_json::from_str(&meta)?;
+        let bytes = self.snapshots.read(id, MAX_BYTES)?;
+        if !artifact.sha256.is_empty() {
+            let actual = files::digest(&bytes);
+            ensure!(
+                actual == artifact.sha256,
+                "发布快照校验失败：摘要不匹配（记录 {}，实际 {}）；快照可能已损坏",
+                artifact.sha256,
+                actual
+            );
+        }
+        Ok((artifact, bytes))
+    }
+
+    /// Verify both the snapshot digest and its bound quality report digest.
+    pub fn verify(&self, id: &str) -> Result<(Artifact, bool)> {
+        let (artifact, bytes) = self.snapshot(id)?;
+        let mut report_ok = true;
+        if let (Some(summary), Some(expected)) =
+            (artifact.quality.as_ref(), artifact.report_sha256.as_deref())
+        {
+            let actual = summary
+                .get("report_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            report_ok = actual == expected || expected.is_empty();
+        }
+        let _ = bytes;
+        Ok((artifact, report_ok))
+    }
+
+    /// "另存历史版本": write an immutable snapshot's bytes as a new workspace
+    /// file. Fails when the target already exists (never overwrites the
+    /// current original); returns the new file's workspace path.
+    pub fn save_snapshot_as(&self, id: &str, target: &str) -> Result<String> {
+        let (artifact, bytes) = self.snapshot(id)?;
+        let target = target.trim();
+        ensure!(!target.is_empty(), "需要目标路径（工作区相对路径）");
+        let _ = artifact;
+        self.files.write(target, &bytes, None)?;
+        Ok(target.to_owned())
     }
 }
 

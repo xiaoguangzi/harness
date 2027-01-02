@@ -185,6 +185,10 @@ impl Observer for Events {
         self.emit(report.event());
     }
 
+    fn on_instructions(&mut self, message: &str) {
+        self.emit(serde_json::json!({"type":"note","text":message}));
+    }
+
     fn on_hook(&mut self, message: &str) {
         self.emit(serde_json::to_value(protocol::Hook::new(message)).unwrap());
     }
@@ -199,7 +203,6 @@ impl Observer for Events {
             Outcome::Advice(advice) => {
                 json!({"type": "advisor_result", "status": "reviewed", "advice": advice})
             }
-            Outcome::Redacted => json!({"type": "advisor_result", "status": "reviewed"}),
             Outcome::Unavailable(code) => {
                 json!({"type": "advisor_result", "status": "unavailable", "error_code": code})
             }

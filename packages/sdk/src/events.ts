@@ -11,6 +11,9 @@ export type TokenUsage = {
   requests: number
   input_tokens: number; output_tokens: number
   cache_read_tokens: number; cache_write_tokens: number
+  /** Images sent (user uploads + tool previews), media Base64 bytes and cumulative transfer. */
+  images?: number; user_images?: number; tool_images?: number
+  media_bytes?: number; wire_bytes?: number
 }
 export type Question = { question: string; options: { label: string; description: string }[] }
 export type MediaBlock = {

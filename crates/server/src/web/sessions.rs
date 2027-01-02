@@ -142,7 +142,6 @@ impl SessionCreate {
             title: input["title"].as_str().map(str::to_string),
             worktree: false,
             isolation: None,
-            tool_mode: None,
             browser_mode: None,
             project_id,
             orchestrator: false,
@@ -270,7 +269,6 @@ impl crate::tools::Tool for SessionSend {
             &[],
             &client,
             task.def.as_ref(),
-            task.tool_mode,
         )
         .await;
         let (work, event) = match message {
@@ -1354,7 +1352,6 @@ mod tests {
             system: None,
             tools: None,
             effort: None,
-            tool_mode: None,
             browser_mode: None,
             project_id: Some("p1".into()),
             orchestrator: false,

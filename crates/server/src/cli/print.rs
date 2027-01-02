@@ -263,29 +263,24 @@ pub(super) fn sandbox(out: &Output) {
     );
 }
 
-/// About what the requests cost at list prices (or the configured ones),
-/// for the models whose price is known.
+/// Estimate only for models with explicit rates.
 pub(super) fn usage_cost(agent: &Agent) -> Option<String> {
     let providers = agent.client().providers();
     let models = agent.usage().models();
     let priced: Vec<f64> = models
         .iter()
-        .filter_map(|(model, t)| {
-            providers
-                .price(model)
-                .map(|(price, ttl)| price.cost(&t.usage, ttl))
-        })
+        .filter_map(|(model, t)| providers.price(model).map(|price| price.cost(&t.usage)))
         .collect();
     if priced.is_empty() {
         return None;
     }
     let left_out = if priced.len() < models.len() {
-        ", leaving out models without a known price"
+        ", leaving out models without configured prices"
     } else {
         ""
     };
     Some(format!(
-        "About ${:.2} at list prices{left_out}",
+        "About ${:.2} at configured prices{left_out}",
         priced.iter().sum::<f64>()
     ))
 }
@@ -485,17 +480,7 @@ pub(super) fn advisor(out: &Output, client: &llm::Client) {
             );
         }
     }
-    let aliases: Vec<String> = llm::advisor::aliases()
-        .iter()
-        .map(|(a, m)| format!("{a} = {m}"))
-        .collect();
-    out.line(out.paint(
-        DIM,
-        &format!(
-            "    /advisor <model>|off sets it; aliases: {}",
-            aliases.join(", ")
-        ),
-    ));
+    out.line(out.paint(DIM, "    /advisor <provider>/<model> or /advisor off"));
 }
 
 pub(super) const NO_MEMORY: &str =

@@ -212,10 +212,8 @@ pub(super) async fn run(input: Input, view: &View, env: &Env, skills: &[Skill], 
                 });
             said.push_str(view.later());
             if let llm::AdvisorState::Unused { reason, .. } = client.advisor_state() {
-                said.push_str(&out.paint(
-                    DIM,
-                    &format!(" · not used with {}: {reason}", client.spec()),
-                ));
+                print::failed(out, reason);
+                return;
             }
             print::done(out, said);
             if let Err(e) = save_advisor(model.as_deref()) {
@@ -501,21 +499,15 @@ fn save_advisor(model: Option<&str>) -> anyhow::Result<()> {
     })
 }
 
-/// `/advisor`: no advisor, one of the aliases, or the model set now.
+/// `/advisor`: no advisor, a configured model, or the model set now.
 async fn choose_advisor(view: &View, out: &Output) -> Option<Input> {
     let client = view.client();
     let current = client.advisor_model();
     let mut items = vec![Item::new("off", "No advisor")];
     let mut names = vec!["off".to_string()];
-    for (alias, model) in llm::advisor::aliases() {
-        let pairs = llm::advisor::accepts(client.spec(), model);
-        let about = if pairs {
-            model.to_string()
-        } else {
-            format!("{model} · cannot advise {}", client.spec())
-        };
-        items.push(Item::new(*alias, about));
-        names.push(model.to_string());
+    for model in client.providers().listed_models() {
+        items.push(Item::new(&model, "Consult this model"));
+        names.push(model);
     }
     if let Some(model) = current.filter(|m| !names.iter().any(|n| n == m)) {
         items.push(Item::new(model, "Set now"));
@@ -526,7 +518,7 @@ async fn choose_advisor(view: &View, out: &Output) -> Option<Input> {
         .position(|n| Some(n.as_str()) == current.or(Some("off")))
         .unwrap_or(0);
     items[chosen].mark = Mark::Check;
-    let about = "Consulted at decision points, on the Anthropic API; saved to the settings";
+    let about = "Send only the question and supplied context to this model";
     let keys = Keys {
         enter: "apply",
         esc: "cancel",
@@ -753,7 +745,10 @@ fn task_items(view: &View, running_only: bool) -> Vec<(String, Item)> {
             if let Some(report) = worktree["report"].as_object() {
                 if let Some(conflicts) = report["conflicts"].as_array().filter(|c| !c.is_empty()) {
                     let files: Vec<&str> = conflicts.iter().filter_map(|v| v.as_str()).collect();
-                    item = item.field("Merge", format!("potential conflicts: {}", files.join(", ")));
+                    item = item.field(
+                        "Merge",
+                        format!("potential conflicts: {}", files.join(", ")),
+                    );
                 } else if report["main_advanced"] == true {
                     item = item.field(
                         "Merge",

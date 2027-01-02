@@ -3,37 +3,11 @@
 
 use serde_json::Value;
 
-use super::style::{BOLD, DIM, GREEN, RED};
+use super::style::{DIM, GREEN, RED};
 use super::{Output, text};
 
 /// Lines of a tool result shown under its call.
 const RESULT_LINES: usize = 3;
-
-/// A `todo_write` call as a checklist.
-fn todo_lines(out: &Output, input: &Value) -> Vec<String> {
-    let items = crate::tools::todo::items(input);
-    let done = items
-        .iter()
-        .filter(|(status, _)| *status == "completed")
-        .count();
-    let mut lines = vec![format!(
-        "{} {}",
-        out.paint(GREEN, "●"),
-        out.paint(BOLD, &format!("Todos ({done}/{})", items.len()))
-    )];
-    let width = text::terminal_width().saturating_sub(8);
-    for (i, (status, content)) in items.iter().enumerate() {
-        let lead = out.paint(DIM, if i == 0 { "  ⎿ " } else { "    " });
-        let content = text::fit(&text::printable(content), width);
-        let item = match *status {
-            "completed" => out.paint(DIM, &format!("✔ {content}")),
-            "in_progress" => out.paint(BOLD, &format!("◼ {content}")),
-            _ => format!("☐ {content}"),
-        };
-        lines.push(format!("{lead}{item}"));
-    }
-    lines
-}
 
 /// A one-line view of a tool call: `bash(cargo test)`, `grep(foo · src)`.
 pub(super) fn call_label(name: &str, input: &Value, max: usize) -> String {
@@ -82,11 +56,8 @@ pub(super) fn call_label(name: &str, input: &Value, max: usize) -> String {
     }
 }
 
-/// How a tool call is shown: `● label`, or the todo list itself.
+/// How a tool call is shown: `● label`, followed by its result.
 pub(super) fn call_lines(out: &Output, name: &str, input: &Value, width: usize) -> Vec<String> {
-    if name == "todo_write" {
-        return todo_lines(out, input);
-    }
     vec![format!(
         "{} {}",
         out.paint(GREEN, "●"),
@@ -95,7 +66,6 @@ pub(super) fn call_lines(out: &Output, name: &str, input: &Value, width: usize) 
 }
 
 /// A tool result under its call, `⎿ ` then indented, red when it failed.
-/// A todo list was already shown with its call, so its result is not.
 pub(super) fn result_block(
     out: &Output,
     name: &str,
@@ -103,9 +73,6 @@ pub(super) fn result_block(
     is_error: bool,
     width: usize,
 ) -> Vec<String> {
-    if name == "todo_write" && !is_error {
-        return Vec::new();
-    }
     let color = if is_error { RED } else { DIM };
     result_lines(name, content, is_error, width.saturating_sub(6))
         .iter()

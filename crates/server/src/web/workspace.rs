@@ -13,19 +13,15 @@ use axum::{
 use harness_workspace::{
     documents::{
         ConflictInfo, DocError, DocOp, DocumentId, DocumentNotice, DocumentStore, LeaseAction,
-        ResolveAction,
+        NodeEngine, NodeEngineRequest, NodeOpOutcome, ResolveAction, TxnRequest, WriteBackend,
+        txn::{AffectedObject, EngineStatus, NodeEngineFuture},
     },
     files::{self, Files, MAX_BYTES},
     scheduling,
     terminal::Terminal,
     watch::{Change, Watch},
 };
-use std::{
-    collections::HashMap,
-    io::Write,
-    path::Path as FsPath,
-    time::Duration,
-};
+use std::{collections::HashMap, io::Write, path::Path as FsPath, time::Duration};
 use tokio::sync::broadcast;
 
 pub struct Workspace {
@@ -47,6 +43,10 @@ impl Workspace {
         let drafts_root = home.join("document-drafts").join(&files.id);
         let oplog_root = home.join("document-ops").join(&files.id);
         let leases_root = home.join("document-leases").join(&files.id);
+        let rollback_root = home.join("document-rollbacks").join(&files.id);
+        let switches = harness_workspace::documents::OfficeSwitches::new(
+            harness_workspace::documents::rollout::default_config_path_for(home),
+        );
         let events_tx = watch.events.clone();
         let notifier = Arc::new(move |notice: DocumentNotice| {
             let _ = events_tx.send(Change::document(&notice));
@@ -56,7 +56,10 @@ impl Workspace {
                 .with_drafts(drafts_root)
                 .with_oplog(oplog_root)
                 .with_leases(leases_root)
-                .with_notifier(notifier),
+                .with_rollbacks(rollback_root)
+                .with_switches(switches)
+                .with_notifier(notifier)
+                .with_engine(Arc::new(RestrictedNodeEngine)),
         );
         // After the watcher's stability window, reconcile open sessions with
         // disk changes. Self-saves already match disk_revision and are ignored.
@@ -75,7 +78,8 @@ impl Workspace {
                         {
                             let docs = docs.clone();
                             let path = change.path.clone();
-                            let _ = tokio::task::spawn_blocking(move || docs.check_path(&path)).await;
+                            let _ =
+                                tokio::task::spawn_blocking(move || docs.check_path(&path)).await;
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -121,6 +125,28 @@ pub fn routes(workspace: Option<&Ws>) -> Router<Shared> {
         .route("/files/move", post(move_file))
         .route("/documents", get(documents_open))
         .route("/documents/drafts", get(document_drafts))
+        .route("/documents/inspect", get(document_inspect))
+        .route("/documents/diagnose", get(document_diagnose))
+        .route("/documents/xlsx-view", get(document_xlsx_view))
+        .route("/documents/docx-view", get(document_docx_view))
+        .route("/documents/{doc}/inspect", post(document_inspect_doc))
+        .route("/documents/{doc}/txn", post(document_txn))
+        .route("/documents/{doc}/prepare", post(document_prepare))
+        .route("/documents/{doc}/commit", post(document_commit))
+        .route("/documents/{doc}/reject", post(document_reject))
+        .route("/documents/{doc}/undo", post(document_undo))
+        .route("/documents/{doc}/undo-last", post(document_undo_last))
+        .route("/documents/{doc}/backend", post(document_backend))
+        .route("/documents/{doc}/rollback", post(document_rollback))
+        .route(
+            "/documents/switches",
+            get(document_switches).post(document_set_switch),
+        )
+        .route("/documents/rollback", post(document_rollback_format))
+        .route("/documents/status", get(document_office_status))
+        .route("/artifacts/{id}/verify", get(artifact_verify))
+        .route("/artifacts/{id}/save-as", post(artifact_save_as))
+        .route("/artifacts/revisions", get(artifact_revisions))
         .route("/documents/{doc}/ops", post(document_ops))
         .route("/documents/{doc}/save", post(document_save))
         .route("/documents/{doc}/reload", post(document_reload))
@@ -153,8 +179,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn doc_api_error(error: DocError) -> (StatusCode, Json<Value>) {
-    let status =
-        StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(error.body()))
 }
 
@@ -221,6 +246,14 @@ fn read(ws: &Workspace, q: FileQuery) -> Result<(String, Vec<u8>)> {
         let (meta, bytes) = ws.archive.snapshot(&id)?;
         return Ok((meta.path, bytes));
     }
+    // P5 read switch: a format whose read capability is disabled must not be
+    // served (read-only preview for other formats still works). Published
+    // immutable snapshots above are independent of the working file.
+    if let Some(format) = harness_workspace::documents::p5::office_format_of(&q.path) {
+        if let Some(reason) = ws.documents.switches().read_block_reason(format) {
+            anyhow::bail!("{}（只读查看亦已停用）", reason.message);
+        }
+    }
     let bytes = ws.files.read(&q.path, MAX_BYTES)?;
     Ok((q.path, bytes))
 }
@@ -252,9 +285,108 @@ fn extract_office_text(ext: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn content(Extension(ws): Extension<Ws>, Query(q): Query<FileQuery>) -> ApiResult<Response> {
+    // P5 preview switch: PDF proof and slide canvas preview are gated per format.
+    if matches!(q.mode.as_deref(), Some("pdf") | Some("slides"))
+        && q.artifact.is_none()
+        && let Some(format) = harness_workspace::documents::p5::office_format_of(&q.path)
+        && !ws.documents.switches().preview_allowed(format)
+    {
+        let switch = ws.documents.switches().state(
+            format,
+            harness_workspace::documents::OfficeCapability::Preview,
+        );
+        return Err(bad_request(format!(
+            "{} 预览已被开关停用（{}）",
+            switch.format, switch.reason
+        )));
+    }
+    if q.mode.as_deref() == Some("slides") {
+        let (path, bytes) = blocking(move || {
+            if q.artifact.is_none()
+                && let Some(revision) = q.revision.as_deref()
+            {
+                let bytes = ws
+                    .documents
+                    .presentation_view(&q.path, revision)
+                    .map_err(|e| anyhow::anyhow!(e.message()))?;
+                Ok((q.path, bytes))
+            } else {
+                read(&ws, q)
+            }
+        })
+        .await?;
+        if !path.to_ascii_lowercase().ends_with(".pptx") {
+            return Err(bad_request("仅支持 PPTX"));
+        }
+        let revision = files::digest(&bytes);
+        let data = crate::tools::office_author::runtime::preview_slides(bytes)
+            .await
+            .map_err(|e| bad_request(e.to_string()))?;
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            [
+                ("x-revision", revision),
+                ("x-office-mode", "slides".to_string()),
+            ],
+            data,
+        )
+            .into_response());
+    }
+    if q.mode.as_deref() == Some("raw") {
+        let (path, bytes) = blocking(move || {
+            if q.artifact.is_none() {
+                if let Some(revision) = q.revision.as_deref() {
+                    if let Some(view) = ws.documents.session_bytes_for_revision(&q.path, revision) {
+                        return Ok((q.path.clone(), view));
+                    }
+                }
+            }
+            read(&ws, q)
+        })
+        .await?;
+        let mime = files::mime(&path);
+        let revision = files::digest(&bytes);
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            [
+                ("x-file-type", mime),
+                ("x-revision", revision),
+                ("x-office-mode", "raw".to_string()),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
     blocking(move || {
         let requested_mode = q.mode.clone();
-        let (path, bytes) = read(&ws, q)?;
+        let mut source_q = FileQuery {
+            path: q.path.clone(),
+            artifact: q.artifact.clone(),
+            image: q.image.clone(),
+            revision: q.revision.clone(),
+            mode: q.mode.clone(),
+            task: q.task,
+            turn: q.turn.clone(),
+        };
+        let session_bytes = if q.artifact.is_none() {
+            q.revision
+                .as_deref()
+                .and_then(|rev| ws.documents.session_bytes_for_revision(&q.path, rev))
+        } else {
+            None
+        };
+        let (path, bytes) = if let Some(view) = session_bytes {
+            source_q.mode = None;
+            (q.path.clone(), view)
+        } else {
+            read(&ws, source_q)?
+        };
         let ext = path.rsplit('.').next().unwrap_or_default().to_lowercase();
         let source_digest = files::digest(&bytes);
         let office_kind = crate::tools::office::kind_for(FsPath::new(&path));
@@ -588,14 +720,21 @@ async fn document_discard(
 ) -> ApiResult<Json<Value>> {
     let discard_doc = doc.clone();
     let ws_first = ws.clone();
-    match blocking_doc(move || ws_first.documents.discard(&discard_doc, req.client_id.as_deref())).await {
+    match blocking_doc(move || {
+        ws_first
+            .documents
+            .discard(&discard_doc, req.client_id.as_deref())
+    })
+    .await
+    {
         Ok(snapshot) => Ok(Json(json!(snapshot))),
         Err((StatusCode::NOT_FOUND, _)) => {
             let remove_doc = doc.clone();
-            let removed = tokio::task::spawn_blocking(move || ws.documents.remove_draft(&remove_doc))
-                .await
-                .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
-                .map_err(doc_api_error)?;
+            let removed =
+                tokio::task::spawn_blocking(move || ws.documents.remove_draft(&remove_doc))
+                    .await
+                    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                    .map_err(doc_api_error)?;
             if removed {
                 Ok(Json(json!({"doc_id": doc, "discarded": true})))
             } else {
@@ -702,9 +841,599 @@ async fn document_resolve(
     let path = ws.documents.path_of(&doc).map_err(doc_api_error)?;
     let access = file_access_for(&ws, &path);
     let _guard = scheduling::acquire(access).await.map_err(bad_request)?;
+    blocking_doc(move || ws.documents.resolve(&doc, action, req.client_id.as_deref()))
+        .await
+        .map(|snapshot| Json(json!(snapshot)))
+}
+
+/// Restricted Node/GenOffice write engine (PPT allow-listed actions). The
+/// runtime receives bytes and a validated action JSON through stdin only; no
+/// paths, scripts or network access ever leave Rust.
+struct RestrictedNodeEngine;
+
+impl NodeEngine for RestrictedNodeEngine {
+    fn status(&self) -> EngineStatus {
+        match harness_core::tools::office_author::runtime::resolve_node() {
+            Ok(_) => EngineStatus {
+                available: true,
+                reason: None,
+            },
+            Err(error) => EngineStatus {
+                available: false,
+                reason: Some(format!("运行时缺失：{error}")),
+            },
+        }
+    }
+
+    fn apply<'a>(&'a self, request: NodeEngineRequest) -> NodeEngineFuture<'a> {
+        Box::pin(async move {
+            // `txn.rs` already converted the op into the allow-listed action
+            // JSON (1-based slide part number, durable/creationId/shapeId).
+            if !request.action.is_object() {
+                return Err(DocError::InputRejected(
+                    "受限 Node 引擎请求缺少结构化 action".into(),
+                ));
+            }
+            // DOCX: docx-engine (docx.cjs). The op name decides which engine
+            // runs; the session format/backend never switches per request.
+            if request.op == "replace_text_range"
+                || request.op == "format_text_range"
+                || request.op == "replace_paragraph_runs"
+                || request.op == "merge_paragraphs"
+                || request.op == "set_image_size"
+                || request.op == "split_paragraph"
+                || request.op == "set_table_cell"
+                || request.op == "replace_table_cell_runs"
+                || request.op == "table_edit"
+                || request.op == "replace_paragraph_list"
+                || request.op == "set_paragraph_style"
+                || request.op == "set_run_format"
+                || request.op == "insert_paragraph"
+                || request.op == "delete_paragraph"
+            {
+                if request.action.get("action").and_then(|v| v.as_str()) == Some("applyCells") {
+                    return Err(DocError::InputRejected("动作与会话格式不匹配".into()));
+                }
+                let outcome = harness_core::tools::office_author::runtime::apply_docx_txn(
+                    request.bytes,
+                    &request.action,
+                )
+                .await
+                .map_err(|error| DocError::Unsupported(format!("受限 docx 引擎失败: {error}")))?;
+                return Ok(NodeOpOutcome {
+                    bytes: outcome.bytes,
+                    affected: Vec::new(),
+                    warnings: Vec::new(),
+                    meta: outcome.meta,
+                });
+            }
+            // XLSX: xlsx-gateway engine (xlsx.cjs). The session format decides
+            // which engine runs; clients never choose a backend per request.
+            if request.action.get("action").and_then(|v| v.as_str()) == Some("applyCells") {
+                let outcome = harness_core::tools::office_author::runtime::apply_xlsx_txn(
+                    request.bytes,
+                    &request.action,
+                )
+                .await
+                .map_err(|error| DocError::Unsupported(format!("受限 xlsx 引擎失败: {error}")))?;
+                return Ok(NodeOpOutcome {
+                    bytes: outcome.bytes,
+                    affected: Vec::new(),
+                    warnings: Vec::new(),
+                    meta: outcome.meta,
+                });
+            }
+            let slide = request.selection.slide.ok_or_else(|| {
+                DocError::InputRejected("选区缺少 slide，无法调用受限 Node 引擎".into())
+            })?;
+            let outcome = harness_core::tools::office_author::runtime::apply_slides_txn(
+                request.bytes,
+                &request.action,
+            )
+            .await
+            .map_err(|error| DocError::Unsupported(format!("受限 Node 引擎失败: {error}")))?;
+            let before = outcome
+                .meta
+                .get("before")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned);
+            let after = outcome
+                .meta
+                .get("after")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned);
+            let affected = vec![AffectedObject {
+                slide: Some(slide),
+                shape: request.selection.shape.clone(),
+                shape_id: request.selection.shape_id,
+                changed: before != after,
+                before,
+                after,
+                creation_id: request.selection.creation_id.clone(),
+                ..AffectedObject::default()
+            }];
+            let warnings = outcome
+                .meta
+                .get("warnings")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(NodeOpOutcome {
+                bytes: outcome.bytes,
+                affected,
+                warnings,
+                meta: serde_json::Value::Null,
+            })
+        })
+    }
+}
+
+/// Version-bound PPTX diagnosis: reads the session view (or the disk file when
+/// no session is open), asks the restricted Node engine for findings and
+/// returns the report tagged with the revision it was computed for. A request
+/// whose `revision` no longer matches returns `stale:true` and empty findings,
+/// so an old report can never overwrite a newer revision.
+#[derive(Deserialize, Default)]
+struct DocumentDiagnoseQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    doc: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    fonts: Option<String>,
+}
+
+async fn document_diagnose(
+    Extension(ws): Extension<Ws>,
+    Query(q): Query<DocumentDiagnoseQuery>,
+) -> ApiResult<Json<Value>> {
+    let path = if let Some(path) = q.path.clone() {
+        path
+    } else if let Some(doc) = q.doc.as_deref() {
+        ws.documents.path_of(doc).map_err(doc_api_error)?
+    } else {
+        return Err(bad_request("需要 path 或 doc 参数"));
+    };
+    if !path.to_ascii_lowercase().ends_with(".pptx") {
+        return Err(bad_request("仅支持 PPTX 诊断"));
+    }
+    let revision = q.revision.clone().unwrap_or_default();
+    let view = blocking_doc(move || {
+        ws.documents
+            .diagnostic_view(q.doc.as_deref(), &path, &revision)
+    })
+    .await?;
+    let fonts: Option<Vec<String>> = q.fonts.as_deref().map(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    let requested = view.requested_revision.clone().unwrap_or_default();
+    let mut options = serde_json::json!({
+        "revision": if requested.is_empty() { view.revision.clone() } else { requested.clone() },
+        "fonts": fonts,
+    });
+    if let Some(base) = view.base.clone() {
+        // Compare against the disk baseline only when it differs from the view.
+        if files::digest(&base) != view.revision {
+            options["_has_base"] = serde_json::json!(true);
+        }
+    }
+    if view.stale {
+        // Never run the engine for a stale revision; report it explicitly.
+        return Ok(Json(serde_json::json!({
+            "schema": "harness-office-ppt-diagnosis/1",
+            "revision": view.revision,
+            "requested_revision": view.requested_revision,
+            "disk_revision": view.disk_revision,
+            "stale": true,
+            "pages": [],
+            "summary": { "errors": 0, "warnings": 0, "pre_existing": 0, "introduced": 0 },
+        })));
+    }
+    let base = view.base.clone();
+    let base_for_compare = match (
+        options.get("_has_base").and_then(|v| v.as_bool()),
+        base.as_ref(),
+    ) {
+        (Some(true), Some(bytes)) => Some(bytes.clone()),
+        _ => None,
+    };
+    options.as_object_mut().map(|obj| obj.remove("_has_base"));
+    let bytes = view.bytes.clone();
+    let report = harness_core::tools::office_author::runtime::diagnose_slides(
+        bytes,
+        options,
+        base_for_compare,
+    )
+    .await
+    .map_err(|error| bad_request(error.to_string()))?;
+    let mut report = report;
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert(
+            "disk_revision".into(),
+            serde_json::json!(view.disk_revision),
+        );
+        obj.insert(
+            "requested_revision".into(),
+            serde_json::json!(view.requested_revision),
+        );
+    }
+    Ok(Json(report))
+}
+
+/// Read-only workbook view for the Excel grid (Univer adapter): sheets,
+/// cells, merges, styles, number formats, dimension, protection and the
+/// formula trust state per cell. Bound to a view revision like diagnosis:
+/// a request for an older revision returns `stale:true` with no view so the
+/// grid never renders bytes that no longer match the session.
+#[derive(Deserialize, Default)]
+struct XlsxViewQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    doc: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
+async fn document_xlsx_view(
+    Extension(ws): Extension<Ws>,
+    Query(q): Query<XlsxViewQuery>,
+) -> ApiResult<Json<Value>> {
+    let path = if let Some(path) = q.path.clone() {
+        path
+    } else if let Some(doc) = q.doc.as_deref() {
+        ws.documents.path_of(doc).map_err(doc_api_error)?
+    } else {
+        return Err(bad_request("需要 path 或 doc 参数"));
+    };
+    if !path.to_ascii_lowercase().ends_with(".xlsx") {
+        return Err(bad_request("仅支持 XLSX 网格视图"));
+    }
+    let revision = q.revision.clone().unwrap_or_default();
+    let source = blocking_doc(move || {
+        ws.documents
+            .xlsx_view_source(q.doc.as_deref(), &path, &revision)
+    })
+    .await?;
+    if source.stale {
+        return Ok(Json(serde_json::json!({
+            "schema": "harness-xlsx-view/1",
+            "revision": source.revision,
+            "requested_revision": source.requested_revision,
+            "disk_revision": source.disk_revision,
+            "stale": true,
+        })));
+    }
+    let mut view = harness_core::tools::office_author::runtime::load_xlsx_view(source.bytes)
+        .await
+        .map_err(|error| bad_request(error.to_string()))?;
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("revision".into(), serde_json::json!(source.revision));
+        obj.insert(
+            "disk_revision".into(),
+            serde_json::json!(source.disk_revision),
+        );
+        obj.insert("stale".into(), serde_json::json!(false));
+        obj.insert(
+            "base_revision".into(),
+            serde_json::json!(source.base_revision),
+        );
+    }
+    Ok(Json(view))
+}
+
+/// Read-only DOCX view for the Word editor: blocks, runs, styles, numbering,
+/// tables, media, hyperlinks, sections/header/footer and protection flags.
+/// Bound to a view revision like the XLSX view: an older revision returns
+/// `stale:true` with no blocks.
+#[derive(Deserialize, Default)]
+struct DocxViewQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    doc: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
+async fn document_docx_view(
+    Extension(ws): Extension<Ws>,
+    Query(q): Query<DocxViewQuery>,
+) -> ApiResult<Json<Value>> {
+    let path = if let Some(path) = q.path.clone() {
+        path
+    } else if let Some(doc) = q.doc.as_deref() {
+        ws.documents.path_of(doc).map_err(doc_api_error)?
+    } else {
+        return Err(bad_request("需要 path 或 doc 参数"));
+    };
+    if !path.to_ascii_lowercase().ends_with(".docx") {
+        return Err(bad_request("仅支持 DOCX 文档视图"));
+    }
+    let revision = q.revision.clone().unwrap_or_default();
+    let source = blocking_doc(move || {
+        ws.documents.view_source_for(
+            harness_workspace::documents::DocumentFormat::Docx,
+            q.doc.as_deref(),
+            &path,
+            &revision,
+        )
+    })
+    .await?;
+    if source.stale {
+        return Ok(Json(serde_json::json!({
+            "schema": "harness-docx-view/2",
+            "revision": source.revision,
+            "requested_revision": source.requested_revision,
+            "disk_revision": source.disk_revision,
+            "stale": true,
+        })));
+    }
+    let mut view = harness_core::tools::office_author::runtime::parse_docx_view(source.bytes)
+        .await
+        .map_err(|error| bad_request(error.to_string()))?;
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("revision".into(), serde_json::json!(source.revision));
+        obj.insert(
+            "disk_revision".into(),
+            serde_json::json!(source.disk_revision),
+        );
+        obj.insert("stale".into(), serde_json::json!(false));
+        obj.insert(
+            "base_revision".into(),
+            serde_json::json!(source.base_revision),
+        );
+    }
+    Ok(Json(view))
+}
+
+#[derive(Deserialize, Default)]
+struct DocumentInspectQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    doc: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn document_inspect(
+    Extension(ws): Extension<Ws>,
+    Query(q): Query<DocumentInspectQuery>,
+) -> ApiResult<Json<Value>> {
     blocking_doc(move || {
         ws.documents
-            .resolve(&doc, action, req.client_id.as_deref())
+            .inspect_doc(q.doc.as_deref(), q.path.as_deref(), q.client_id.as_deref())
+    })
+    .await
+    .map(|result| Json(json!(result)))
+}
+
+async fn document_inspect_doc(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentClientRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || {
+        ws.documents
+            .inspect_doc(Some(&doc), None, req.client_id.as_deref())
+    })
+    .await
+    .map(|result| Json(json!(result)))
+}
+
+async fn document_txn(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<TxnRequest>,
+) -> ApiResult<Json<Value>> {
+    ws.documents
+        .transaction(&doc, req)
+        .await
+        .map(|result| Json(json!(result)))
+        .map_err(doc_api_error)
+}
+
+async fn document_prepare(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<TxnRequest>,
+) -> ApiResult<Json<Value>> {
+    ws.documents
+        .prepare_candidate(&doc, req)
+        .await
+        .map(|result| Json(json!(result)))
+        .map_err(doc_api_error)
+}
+
+#[derive(Deserialize, Default)]
+struct DocumentOpIdRequest {
+    #[serde(default)]
+    op_id: String,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn document_commit(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentOpIdRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || {
+        ws.documents
+            .commit_candidate(&doc, &req.op_id, req.client_id.as_deref())
+    })
+    .await
+    .map(|result| Json(json!(result)))
+}
+
+async fn document_reject(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentOpIdRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || ws.documents.reject_candidate(&doc, &req.op_id))
+        .await
+        .map(|result| Json(json!(result)))
+}
+
+async fn document_undo(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentClientRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || ws.documents.undo_last_ai(&doc, req.client_id.as_deref()))
+        .await
+        .map(|result| Json(json!(result)))
+}
+
+/// Undo the most recent transaction (manual region batch or AI change) as a
+/// new version. Each apply_cells batch is one version, so this reverts a
+/// whole pasted/filled/cleared/style range in one step without touching any
+/// later edit (there is none: it only ever reverts the latest version).
+async fn document_undo_last(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentClientRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || {
+        ws.documents
+            .undo_last_change(&doc, req.client_id.as_deref())
+    })
+    .await
+    .map(|result| Json(json!(result)))
+}
+
+/// P5: read the effective rollout status (matrix, per-format switches with
+/// reasons, runtime availability, rollback log, compatibility notes).
+async fn document_office_status(Extension(ws): Extension<Ws>) -> ApiResult<Json<Value>> {
+    blocking(move || Ok(ws.documents.office_status()))
+        .await
+        .map(Json)
+}
+
+async fn document_switches(Extension(ws): Extension<Ws>) -> ApiResult<Json<Value>> {
+    blocking(move || Ok(ws.documents.office_status()))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct DocumentSwitchRequest {
+    format: String,
+    capability: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    remove: bool,
+}
+
+/// Change one switch (persisted to the config file; env vars still win).
+/// The response contains the admin-readable reason and the new matrix.
+async fn document_set_switch(
+    Extension(ws): Extension<Ws>,
+    Json(req): Json<DocumentSwitchRequest>,
+) -> ApiResult<Json<Value>> {
+    let state = match (&req.state, req.enabled) {
+        (Some(text), _) => Some(
+            harness_workspace::documents::SwitchState::parse(text).ok_or_else(|| {
+                doc_api_error(DocError::InvalidInput(format!(
+                    "未知开关状态: {text}（可用 enabled/disabled/trial）"
+                )))
+            })?,
+        ),
+        (None, Some(true)) => Some(harness_workspace::documents::SwitchState::Enabled),
+        (None, Some(false)) => Some(harness_workspace::documents::SwitchState::Disabled),
+        (None, None) => None,
+    };
+    blocking_doc(move || {
+        ws.documents
+            .set_switch(&req.format, &req.capability, state, req.remove)
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize, Default)]
+struct DocumentRollbackRequest {
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+/// Roll one session back to the legacy Rust write backend (refuses active
+/// sessions, pins their draft; reopens clean sessions from verified disk bytes).
+async fn document_rollback(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentRollbackRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || {
+        ws.documents
+            .rollback_session(&doc, req.client_id.as_deref())
+    })
+    .await
+    .map(|value| Json(json!(value)))
+}
+
+#[derive(Deserialize)]
+struct FormatRollbackRequest {
+    format: String,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+/// Format-level rollback: disable Node writeback for the format and roll back
+/// every open session of that format to the legacy Rust writer.
+async fn document_rollback_format(
+    Extension(ws): Extension<Ws>,
+    Json(req): Json<FormatRollbackRequest>,
+) -> ApiResult<Json<Value>> {
+    blocking_doc(move || {
+        ws.documents
+            .rollback_format(&req.format, req.client_id.as_deref())
+    })
+    .await
+    .map(|value| Json(json!(value)))
+}
+
+#[derive(Deserialize)]
+struct DocumentBackendRequest {
+    backend: String,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn document_backend(
+    Extension(ws): Extension<Ws>,
+    Path(doc): Path<String>,
+    Json(req): Json<DocumentBackendRequest>,
+) -> ApiResult<Json<Value>> {
+    let backend = match req.backend.as_str() {
+        "rust" => WriteBackend::Rust,
+        "node" => WriteBackend::Node,
+        other => {
+            return Err(doc_api_error(DocError::InvalidInput(format!(
+                "未知的写入后端: {other}"
+            ))));
+        }
+    };
+    blocking_doc(move || {
+        ws.documents
+            .set_backend(&doc, backend, req.client_id.as_deref())
     })
     .await
     .map(|snapshot| Json(json!(snapshot)))
@@ -716,7 +1445,8 @@ async fn events(
     let events = futures::stream::unfold(ws.watch.events.subscribe(), |mut rx| async move {
         let value = match rx.recv().await {
             Ok(change) => {
-                let mut value = json!({"type": format!("workspace.{}", change.kind), "path": change.path});
+                let mut value =
+                    json!({"type": format!("workspace.{}", change.kind), "path": change.path});
                 if let Some(doc_id) = change.doc_id {
                     value["doc_id"] = json!(doc_id);
                 }
@@ -760,7 +1490,7 @@ async fn project_changes(
             continue;
         }
         let mut paths = std::collections::BTreeSet::new();
-        for checkpoint in task.history.checkpoints() {
+        for checkpoint in task.history.review_checkpoints() {
             paths.extend(
                 checkpoint
                     .files
@@ -787,7 +1517,7 @@ async fn changes(
     let mut turns = Vec::new();
     if let Some(id) = q.task {
         let task = find_task(&state, id)?;
-        for checkpoint in task.history.checkpoints() {
+        for checkpoint in task.history.review_checkpoints() {
             for path in checkpoint.files.keys().filter_map(|p| ws.files.relative(p)) {
                 paths.insert(path, "agent");
             }
@@ -853,6 +1583,10 @@ struct Publish {
     task: Option<u64>,
     path: String,
     title: Option<String>,
+    /// P5: expected digest of the file being published (refuses a changed file).
+    revision: Option<String>,
+    /// P5: quality/diagnosis report (JSON) bound to the snapshot digest.
+    report: Option<Value>,
 }
 async fn publish(
     State(state): State<Shared>,
@@ -860,16 +1594,87 @@ async fn publish(
     Json(req): Json<Publish>,
 ) -> ApiResult<Json<artifacts::Artifact>> {
     let task = req.task.map(|id| find_task(&state, id)).transpose()?;
-    artifacts::publish(
-        ws.archive.clone(),
-        task,
-        req.path,
-        req.title,
-        "manual".into(),
-    )
+    let options = artifacts::PublishOptions {
+        report: req.report,
+        expected_revision: req.revision,
+    };
+    let session_id = task
+        .as_ref()
+        .and_then(|t| t.session_id())
+        .unwrap_or_default();
+    let archive = ws.archive.clone();
+    let path = req.path;
+    let title = req.title;
+    let item = tokio::task::spawn_blocking(move || {
+        archive.publish_with(path, title, session_id, "manual".into(), options)
+    })
+    .await
+    .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(bad_request)?;
+    if let Some(task) = task {
+        task.push(json!({"type":"artifact.published","artifact":item}));
+    }
+    Ok(Json(item))
+}
+
+#[derive(Deserialize)]
+struct ArtifactRevisionsQuery {
+    path: String,
+}
+
+/// List immutable publication snapshots for one workspace path (history).
+async fn artifact_revisions(
+    Extension(ws): Extension<Ws>,
+    Query(q): Query<ArtifactRevisionsQuery>,
+) -> ApiResult<Json<Vec<artifacts::Artifact>>> {
+    blocking(move || ws.archive.revisions(&q.path))
+        .await
+        .map(Json)
+}
+
+/// Verify a publication snapshot's digest and bound report digest.
+async fn artifact_verify(
+    Extension(ws): Extension<Ws>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    blocking(move || {
+        let (artifact, report_ok) = ws.archive.verify(&id)?;
+        Ok(json!({
+            "id": artifact.id,
+            "path": artifact.path,
+            "version": artifact.version,
+            "sha256": artifact.sha256,
+            "digest_ok": true,
+            "report_sha256": artifact.report_sha256,
+            "report_ok": report_ok,
+            "read_only": artifact.read_only,
+            "office_verified": artifact.office_verified,
+            "proof_read_only": artifact.proof_read_only,
+            "quality": artifact.quality,
+        }))
+    })
     .await
     .map(Json)
-    .map_err(bad_request)
+}
+
+#[derive(Deserialize)]
+struct ArtifactSaveAs {
+    path: String,
+}
+
+/// "另存历史版本": copy an immutable snapshot to a new workspace path
+/// (create-only; never overwrites the current original).
+async fn artifact_save_as(
+    Extension(ws): Extension<Ws>,
+    Path(id): Path<String>,
+    Json(req): Json<ArtifactSaveAs>,
+) -> ApiResult<Json<Value>> {
+    blocking(move || {
+        let target = ws.archive.save_snapshot_as(&id, &req.path)?;
+        Ok(json!({"path": target, "revision": files::digest(&ws.files.read(&target, MAX_BYTES)?)}))
+    })
+    .await
+    .map(Json)
 }
 
 async fn terminal(Extension(ws): Extension<Ws>, upgrade: WebSocketUpgrade) -> Response {

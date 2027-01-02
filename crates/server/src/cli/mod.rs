@@ -90,6 +90,7 @@ pub async fn run(
         None
     };
     if (!args.is_empty() || format != json::Format::Text)
+        && !args.first().is_some_and(|s| crate::prompt::is_init(s))
         && let Some(first) = initial.take()
     {
         let prompt = args.join(" ");
@@ -109,7 +110,6 @@ pub async fn run(
         .unwrap_or_default();
     let mut recorder = Store::default_location().map(|store| Recorder::new(store, cwd));
     if let Some(rec) = &recorder {
-        rec.set_tool_mode(Some(crate::tools::ToolMode::Full.as_str().into()));
         if worktree.is_some() {
             rec.set_worktree(worktree);
         }
@@ -572,16 +572,6 @@ impl<'a> Repl<'a> {
         };
         let resumed = match id {
             Ok(Some(id)) => {
-                // Validate before applying reloaded plugins or running any
-                // hooks. A rejected resume leaves this conversation intact.
-                if let Err(error) = rec
-                    .store()
-                    .load(&id)
-                    .and_then(|(meta, _)| sessions::check_tool_mode(&meta))
-                {
-                    self.out.error(format!("{error:#}"));
-                    return;
-                }
                 if self.env.has_pending() {
                     show_hook_notices(&self.out, self.agent.end_session("resume").await);
                     apply_reload(self.agent, self.env, &mut self.skills, self.editor.helper())

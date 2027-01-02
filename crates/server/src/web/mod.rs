@@ -49,7 +49,7 @@ use crate::llm::{Client, Effort, Providers};
 use crate::mentions;
 use crate::settings::{self, Settings};
 use crate::subagent::{AgentDef, AgentTool, Forks, MessageAgentTool, Reporter, StopAgentTool};
-use crate::tools::{BrowserMode, FileTracker, ToolMode, ToolRegistry};
+use crate::tools::{BrowserMode, FileTracker, ToolRegistry};
 
 use tasks::{Task, Work};
 
@@ -120,7 +120,15 @@ async fn report_activity(state: &AppState) {
 
     // Sync the parent with work that already exists when the reporter starts;
     // the desktop side defaults to inactive and would otherwise miss it.
-    let mut active = state.tasks.lock().unwrap().values().any(|t| t.is_active());
+    let busy = || {
+        state
+            .tasks
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| t.needs_power())
+    };
+    let mut active = busy();
     if active && writeln!(std::io::stdout(), "{}", json!({"active": active})).is_err() {
         return;
     }
@@ -130,14 +138,24 @@ async fn report_activity(state: &AppState) {
         let changed = TASK_STATUS_CHANGED.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        let busy = state.tasks.lock().unwrap().values().any(|t| t.is_active());
-        if busy != active {
-            active = busy;
+        // Keep the assertion across a child finishing and its orchestrator
+        // consuming the result. Recheck before sending an idle transition.
+        if active && !busy() {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        }
+        let next = busy();
+        if next != active {
+            active = next;
             if writeln!(std::io::stdout(), "{}", json!({"active": active})).is_err() {
                 break;
             }
         }
-        changed.await;
+        // Detached work may finish without another parent status transition.
+        if active {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), changed).await;
+        } else {
+            changed.await;
+        }
     }
 }
 
@@ -318,7 +336,6 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         schedules,
     });
 
-    memory::start(&state);
     let app = Router::new()
         .merge(workspace::routes(state.workspace.as_ref()))
         .merge(memory::routes())
@@ -337,7 +354,9 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         .route("/api/mcp-servers/{name}", delete(delete_mcp_server))
         .route(
             "/api/providers",
-            post(save_provider).put(save_provider).delete(delete_provider),
+            post(save_provider)
+                .put(save_provider)
+                .delete(delete_provider),
         )
         .route("/api/providers/enabled", post(set_provider_enabled))
         .route("/api/providers/models", post(list_provider_models))
@@ -345,6 +364,7 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         .route("/api/models", post(add_model).delete(delete_model))
         .route("/api/models/default", post(default_model))
         .route("/api/models/title", post(title_model))
+        .route("/api/models/advisor", post(advisor_model))
         .route("/api/config", post(save_config))
         .route("/api/deepseek", post(save_deepseek))
         .route("/api/tools", get(list_tools))
@@ -508,7 +528,6 @@ fn build_live(
 use crate::subagent::worktree::Worktree;
 
 fn coordinator_tools(tools: &mut ToolRegistry) {
-    tools.set_mode(ToolMode::Full);
     tools.retain(|tool| {
         let name = tool.name();
         sessions::TOOLS.contains(&name)
@@ -521,7 +540,7 @@ fn coordinator_tools(tools: &mut ToolRegistry) {
             )
             || matches!(
                 name,
-                "ask_user_question" | "read" | "glob" | "grep" | "tool_search"
+                "ask_user_question" | "advisor" | "read" | "glob" | "grep" | "tool_search"
             )
     });
 }
@@ -532,7 +551,6 @@ fn refresh_task_tools(state: &Shared, task: &Task, agent: &mut Agent) {
         agent.client(),
         task.def.as_ref(),
         &task.files,
-        task.tool_mode,
         &task.forks,
         Browsers::session(),
         &task.session_scope,
@@ -643,7 +661,6 @@ fn task_tools_with_browser(
     client: &Client,
     def: Option<&AgentDef>,
     files: &FileTracker,
-    mode: ToolMode,
     forks: &Forks,
     browsers: Browsers,
     scope: &Arc<sessions::Scope>,
@@ -659,7 +676,6 @@ fn task_tools_with_browser(
     if browsers.chrome {
         crate::chrome::tools::register(&mut base);
     }
-    base.set_mode(mode);
     if base.get("skill").is_some() {
         base.register(crate::extensions::skills::SkillTool::new(
             &extensions.skills,
@@ -678,7 +694,7 @@ fn task_tools_with_browser(
     } else {
         base
     };
-    if def.is_none() && subagent_tools_allowed(state, mode) {
+    if def.is_none() && subagents_enabled(state) {
         register_subagent_stack(&mut tools, &agent_tool, forks);
         sessions::register(&mut tools, state, scope);
     }
@@ -687,22 +703,13 @@ fn task_tools_with_browser(
         history::register(&mut tools, state, scope);
     }
     tools.track_files(files);
-    tools.set_mode(mode);
+    tools.renew_code();
     tools
-}
-
-fn default_tool_mode(state: &AppState) -> ToolMode {
-    state.desktop_config.tool_mode
 }
 
 /// Whether the desktop lets subagents run at all.
 fn subagents_enabled(state: &AppState) -> bool {
     state.desktop_config.subagents
-}
-
-/// Subagents need the desktop's opt-in and Full tool mode.
-fn subagent_tools_allowed(state: &AppState, mode: ToolMode) -> bool {
-    mode == ToolMode::Full && subagents_enabled(state)
 }
 
 /// Registers the `agent` tool and the tools that drive subagents.
@@ -1422,8 +1429,8 @@ fn check_multimodal(
 }
 
 /// Why `skill` cannot run in the current task, if its fork agent is missing
-/// or the task's mode lacks subagents. `None` when the skill can run.
-fn skill_unavailable(state: &AppState, skill: &Skill, mode: ToolMode) -> Option<String> {
+/// or subagents are disabled. `None` when the skill can run.
+fn skill_unavailable(state: &AppState, skill: &Skill) -> Option<String> {
     let fork = skill.fork.as_ref()?;
     if let Some(agent) = fork.agent.as_deref()
         && !state
@@ -1443,9 +1450,6 @@ fn skill_unavailable(state: &AppState, skill: &Skill, mode: ToolMode) -> Option<
     if !subagents_enabled(state) {
         return Some("needs subagents enabled in 设置 → 能力".into());
     }
-    if mode != ToolMode::Full {
-        return Some("needs Full tool mode (current task is not Full)".into());
-    }
     None
 }
 
@@ -1462,7 +1466,6 @@ async fn user_message(
     images: &[PastedImage],
     client: &Client,
     def: Option<&AgentDef>,
-    mode: ToolMode,
 ) -> ApiResult<(Work, Value)> {
     let model = client.spec();
     let multimodal = client.multimodal();
@@ -1498,9 +1501,6 @@ async fn user_message(
                 if args.trim().is_empty() {
                     return Err(bad_request(format!("Add a request after /{name}")));
                 }
-                if mode == ToolMode::Minimal {
-                    return Err(bad_request("Browser tools are unavailable in Minimal mode"));
-                }
                 if chrome && !crate::chrome::installed() {
                     return Err(bad_request(
                         "Chrome extension is not installed; run `harness chrome install`",
@@ -1511,7 +1511,6 @@ async fn user_message(
                     client,
                     def,
                     files,
-                    mode,
                     &Forks::default(),
                     Browsers {
                         builtin: !chrome,
@@ -1529,23 +1528,20 @@ async fn user_message(
                 turn_tools = Some(Box::new(tools));
                 line.to_owned()
             } else if name == "init" {
-                crate::prompt::init(args)
+                crate::prompt::init(args).map_err(bad_request)?
             } else if name == "memory" {
                 if args.trim() != "tidy" {
                     return Err(bad_request("Only /memory tidy is a request to the model"));
                 }
                 harness_core::memory::TIDY.into()
             } else {
-                if mode == ToolMode::Minimal {
-                    return Err(bad_request("Skills are unavailable in Minimal mode"));
-                }
                 let extensions = state.extensions();
                 let skill = extensions
                     .skills
                     .iter()
                     .find(|s| s.name == name && s.user_invocable)
                     .ok_or_else(|| bad_request(format!("unknown command /{name} (try /help)")))?;
-                if let Some(reason) = skill_unavailable(state, skill, mode) {
+                if let Some(reason) = skill_unavailable(state, skill) {
                     return Err(bad_request(format!("Command /{name} cannot run: {reason}")));
                 }
                 let expanded = expand(line)?;
@@ -1611,7 +1607,6 @@ async fn start_scheduled_task(
             title: Some(title),
             worktree: false,
             isolation: None,
-            tool_mode: None,
             browser_mode: None,
             orchestrator: false,
             parent: None,
@@ -1884,7 +1879,7 @@ async fn set_session_project(
 }
 
 /// The title limit, in Unicode characters.
-const TITLE_MAX_CHARS: usize = 10;
+const TITLE_MAX_CHARS: usize = 20;
 const PROJECT_TITLE_MAX_CHARS: usize = 40;
 
 /// Validates and normalizes a session title: trimmed, non-empty and at most
@@ -1894,13 +1889,21 @@ fn clean_session_title(title: &str) -> Result<String, String> {
 }
 
 fn clean_title(title: &str, limit: usize) -> Result<String, String> {
+    clean_title_within(title, Some(limit))
+}
+
+/// Trims a title and rejects empty or control-character titles; with a limit,
+/// also rejects titles longer than that many Unicode characters.
+fn clean_title_within(title: &str, limit: Option<usize>) -> Result<String, String> {
     let title = title.trim();
     if title.is_empty() {
         return Err("标题不能为空".into());
     }
-    let count = title.chars().count();
-    if count > limit {
-        return Err(format!("标题最多 {limit} 个字符（当前 {count} 个）"));
+    if let Some(limit) = limit {
+        let count = title.chars().count();
+        if count > limit {
+            return Err(format!("标题最多 {limit} 个字符（当前 {count} 个）"));
+        }
     }
     if title.chars().any(char::is_control) {
         return Err("标题不能包含控制字符".into());
@@ -2081,7 +2084,7 @@ fn title_client(
     }
 }
 
-const TITLE_SYSTEM: &str = "你为会话生成一个简短标题。只输出标题本身，不超过 10 个字符，使用中文或英文；不要引号、句号、冒号或其他标点，不要解释。";
+const TITLE_SYSTEM: &str = "你为会话生成一个简短标题。只输出标题本身，不超过 20 个字符，使用中文或英文；不要引号、句号、冒号或其他标点，不要解释。";
 
 /// Asks `client` to name a conversation whose first user message is `text`.
 async fn generate_title(client: &Client, text: &str) -> Result<String> {
@@ -2103,7 +2106,7 @@ async fn generate_title(client: &Client, text: &str) -> Result<String> {
 }
 
 /// Cleans a model's title reply: first non-empty line, no surrounding quotes
-/// or trailing punctuation, at most `TITLE_MAX_CHARS` characters.
+/// or trailing punctuation. Longer replies are kept whole; the UI scrolls them.
 fn clean_generated_title(raw: &str) -> Result<String, String> {
     let line = raw
         .lines()
@@ -2151,15 +2154,33 @@ fn clean_generated_title(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("模型返回的标题为空".into());
     }
-    // Cut by characters, without `ellipsize`'s trailing "…" making 11.
-    let title: String = trimmed.chars().take(TITLE_MAX_CHARS).collect();
-    clean_session_title(&title)
+    clean_title_within(trimmed, None)
 }
 
 /// Sets or clears the model that names conversations automatically.
 async fn title_model(
     State(state): State<Shared>,
-    Json(req): Json<SetTitleModel>,
+    Json(req): Json<SetOptionalModel>,
+) -> ApiResult<Json<Value>> {
+    set_optional_model(state, req, "title_model").await
+}
+
+async fn advisor_model(
+    State(state): State<Shared>,
+    Json(req): Json<SetOptionalModel>,
+) -> ApiResult<Json<Value>> {
+    if std::env::var("HARNESS_ADVISOR_MODEL").is_ok_and(|v| !v.is_empty()) {
+        return Err(bad_request(
+            "HARNESS_ADVISOR_MODEL 已覆盖顾问设置，请先取消环境变量。",
+        ));
+    }
+    set_optional_model(state, req, "advisor_model").await
+}
+
+async fn set_optional_model(
+    state: Shared,
+    req: SetOptionalModel,
+    key: &'static str,
 ) -> ApiResult<Json<Value>> {
     let spec = req
         .model
@@ -2181,10 +2202,10 @@ async fn title_model(
                 if !provider.is_some_and(|provider| provider.models.contains_key(model)) {
                     bail!("unknown configured model `{spec}`");
                 }
-                root.insert("title_model".into(), json!(spec));
+                root.insert(key.into(), json!(spec));
             }
             None => {
-                root.remove("title_model");
+                root.remove(key);
             }
         }
         Settings::parse(&serde_json::to_string(root)?)
@@ -2194,7 +2215,7 @@ async fn title_model(
 }
 
 #[derive(Deserialize)]
-struct SetTitleModel {
+struct SetOptionalModel {
     #[serde(default)]
     model: Option<String>,
 }
@@ -2261,13 +2282,6 @@ async fn restore_session(
         messages.push(crate::llm::Message::user(content));
     }
     let files = FileTracker::default();
-    let mode = meta
-        .tool_mode
-        .as_deref()
-        .map(ToolMode::parse)
-        .transpose()
-        .map_err(bad_request)?
-        .unwrap_or_else(|| default_tool_mode(state));
     let browser = meta
         .browser_mode
         .as_deref()
@@ -2336,7 +2350,6 @@ async fn restore_session(
             &client,
             None,
             &files,
-            mode,
             &forks,
             Browsers::session(),
             &resume_scope,
@@ -2348,8 +2361,18 @@ async fn restore_session(
             coordinator_tools(&mut tools);
         }
         let system = match &meta.system {
-            Some(system) => system.clone(),
-            None if meta.orchestrator => crate::prompt::orchestrator(&tools),
+            Some(system) => harness_workspace::workdir::sync(
+                worktree.as_ref().map(|t| t.workdir.clone()),
+                || {
+                    crate::prompt::instructions::Instructions::current()
+                        .refresh(system)
+                        .unwrap_or_else(|| system.clone())
+                },
+            ),
+            None if meta.orchestrator => harness_workspace::workdir::sync(
+                worktree.as_ref().map(|t| t.workdir.clone()),
+                || crate::prompt::orchestrator(&tools),
+            ),
             None => base_system_prompt(None, &tools, worktree.as_ref(), browser),
         };
         Agent::new(client, tools, system)
@@ -2465,7 +2488,6 @@ mod restore_tests {
             system: None,
             tools: None,
             effort: None,
-            tool_mode: None,
             browser_mode: None,
             project_id: project.map(str::to_string),
             orchestrator: false,
@@ -2813,7 +2835,6 @@ async fn fork_task(
                 .client()
                 .effort_override()
                 .map(|e| e.as_str().to_string()),
-            tool_mode: agent.tools().mode().map(|mode| mode.as_str().to_owned()),
             browser_mode: Some(task.browser_mode.lock().unwrap().as_str().to_owned()),
             project_id: task.project_id(),
             orchestrator: task.orchestrator,
@@ -2896,10 +2917,9 @@ async fn chrome_status(
     State(state): State<Shared>,
     Json(req): Json<ChromeStatus>,
 ) -> ApiResult<Json<Value>> {
-    let mut automatic = Browsers::session().chrome;
+    let automatic = Browsers::session().chrome;
     let lines = if let Some(id) = req.task {
         let task = find_task(&state, id)?;
-        automatic &= task.tool_mode != ToolMode::Minimal;
         if req.args.first().is_some_and(|arg| arg != "status") && task.is_active() {
             return Err(bad_request(
                 "Wait for the turn to finish before changing the Chrome connection",
@@ -2942,7 +2962,9 @@ async fn set_browser(
     task.ensure_loaded(&mut agent);
     validate_preference(agent.tools(), req.mode)?;
     let system = if task.orchestrator {
-        crate::prompt::orchestrator(agent.tools())
+        harness_workspace::workdir::sync(task.worktree.as_ref().map(|t| t.workdir.clone()), || {
+            crate::prompt::orchestrator(agent.tools())
+        })
     } else {
         base_system_prompt(
             task.def.as_ref(),
@@ -2987,7 +3009,6 @@ async fn set_mode(
 
 #[derive(Deserialize)]
 struct NewTask {
-    tool_mode: Option<ToolMode>,
     browser_mode: Option<BrowserMode>,
     prompt: String,
     /// `main` (default) or a subagent type.
@@ -3029,11 +3050,6 @@ async fn create_task(
     Json(req): Json<NewTask>,
 ) -> ApiResult<Json<Value>> {
     let submitted = crate::session::now();
-    let mode = if req.orchestrator {
-        ToolMode::Full
-    } else {
-        req.tool_mode.unwrap_or_else(|| default_tool_mode(&state))
-    };
     let prompt = req.prompt.trim();
     if prompt.is_empty() {
         return Err(bad_request("the prompt is empty"));
@@ -3055,15 +3071,14 @@ async fn create_task(
         ),
         None => None,
     };
-    if def.is_some() && !subagent_tools_allowed(&state, mode) {
-        return Err(bad_request(
-            "Subagents require enabled subagents and Full mode",
-        ));
+    if def.is_some() && !subagents_enabled(&state) {
+        return Err(bad_request("Subagents require enabled subagents"));
     }
     let expanded;
     let prompt = if let Some(first) = def
         .as_ref()
         .and_then(|d| d.profile.initial_prompt.as_deref())
+        .filter(|_| !crate::prompt::is_init(prompt))
     {
         expanded = format!("{first}\n{prompt}");
         expanded.trim()
@@ -3149,7 +3164,6 @@ async fn create_task(
             &client,
             def.as_ref(),
             &files,
-            mode,
             &forks,
             Browsers::session(),
             &scope,
@@ -3183,13 +3197,13 @@ async fn create_task(
     let intent = allocation.take_intent();
     let mut system;
     if orchestrator {
-        system = crate::prompt::orchestrator(&tools);
+        system =
+            harness_workspace::workdir::sync(worktree.as_ref().map(|t| t.workdir.clone()), || {
+                crate::prompt::orchestrator(&tools)
+            });
     } else {
         validate_preference(&tools, browser)?;
         system = base_system_prompt(def.as_ref(), &tools, worktree.as_ref(), browser);
-    }
-    if tools.get(history::RECALL).is_some() && let Some(history) = &state.history {
-        system.push_str(&memory::snapshot(history, project_id.as_deref().unwrap_or_default()));
     }
     if let Some(notice) = &notice {
         system.push_str("\n\n");
@@ -3214,7 +3228,6 @@ async fn create_task(
         &req.images,
         agent.client(),
         def.as_ref(),
-        mode,
     )
     .await?;
     let explicit_title = req
@@ -3251,10 +3264,9 @@ async fn create_task(
             .map_err(bad_request)?;
     }
     if allocation.attempted && !allocation.recorded {
-        task.runtime.manager().worktree_setup(
-            allocation.elapsed.unwrap_or_default(),
-            allocation.failed,
-        );
+        task.runtime
+            .manager()
+            .worktree_setup(allocation.elapsed.unwrap_or_default(), allocation.failed);
     }
     task.persist_worktree();
     if let Some(notice) = notice {
@@ -3352,7 +3364,6 @@ async fn send_message(
                 &req.images,
                 &client,
                 task.def.as_ref(),
-                task.tool_mode,
             )
             .await?
         }
@@ -3722,17 +3733,20 @@ mod title_tests {
     fn title_validation_trims_and_limits_unicode_chars() {
         assert_eq!(clean_session_title("  修复登录  ").unwrap(), "修复登录");
         assert_eq!(
-            clean_session_title("一二三四五六七八九十").unwrap(),
-            "一二三四五六七八九十"
+            clean_session_title("一二三四五六七八九十一二三四五六七八九十").unwrap(),
+            "一二三四五六七八九十一二三四五六七八九十"
         );
         assert!(clean_session_title("").is_err());
         assert!(clean_session_title("   ").is_err());
-        // 11 Unicode characters, even though 11 chars are 11 chars not 3
+        // 21 Unicode characters, even though 21 chars are 21 chars not 3
         // bytes-per-char: the limit counts characters, not bytes.
-        assert!(clean_session_title("一二三四五六七八九十一").is_err());
-        assert!(clean_session_title("abcdefghijk").is_err());
-        // 10 English characters are allowed, 5 CJK characters are allowed.
-        assert_eq!(clean_session_title("abcdefghij").unwrap(), "abcdefghij");
+        assert!(clean_session_title("一二三四五六七八九十一二三四五六七八九十一").is_err());
+        assert!(clean_session_title("abcdefghijklmnopqrstu").is_err());
+        // 20 English characters are allowed, as are 20 CJK characters.
+        assert_eq!(
+            clean_session_title("abcdefghijklmnopqrst").unwrap(),
+            "abcdefghijklmnopqrst"
+        );
         assert!(clean_session_title("ab\ncd").is_err());
     }
 
@@ -3750,9 +3764,11 @@ mod title_tests {
             "调试接口"
         );
         assert_eq!(clean_generated_title("**修复登录**：").unwrap(), "修复登录");
-        // A model that ignores the limit is cut to 10 characters, not 11 with "…".
-        let long = clean_generated_title("这是一个超过十个字符的标题").unwrap();
-        assert_eq!(long.chars().count(), 10);
+        // A longer reply is kept whole instead of being cut off.
+        assert_eq!(
+            clean_generated_title("这是一个超过二十个字符的很长很长的标题文字").unwrap(),
+            "这是一个超过二十个字符的很长很长的标题文字"
+        );
         assert!(clean_generated_title("   ").is_err());
         assert!(clean_generated_title("。。。").is_err());
     }

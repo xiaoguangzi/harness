@@ -7,11 +7,11 @@ use anyhow::ensure;
 use rusqlite::{Connection, params};
 
 pub struct History {
-    pub(super) db: Mutex<Connection>,
-    pub(super) cwd: String,
+    db: Mutex<Connection>,
+    cwd: String,
 }
 
-pub(super) fn visible(message: &Value) -> String {
+fn visible(message: &Value) -> String {
     if message["role"] == "user" {
         let text = message["content"]
             .as_array()
@@ -135,8 +135,8 @@ impl History {
         let backfill = !db
             .prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='recall_insert'")?
             .exists([])?;
+        db.execute_batch(include_str!("memory/retire_learning.sql"))?;
         db.execute_batch(include_str!("history.sql"))?;
-        db.execute_batch(include_str!("memory/schema.sql"))?;
         if backfill {
             db.execute(
                 "INSERT OR IGNORE INTO recall_pending SELECT session_id,position FROM messages",
@@ -183,9 +183,7 @@ async fn endpoint(State(state): State<Shared>, Json(input): Json<Value>) -> ApiR
 
 const SEARCH: &str = "session_search";
 const READ: &str = "history_read";
-pub const RECALL: &str = "memory_recall";
-const FORGET: &str = "memory_forget";
-pub const NAMES: [&str; 4] = [SEARCH, READ, RECALL, FORGET];
+pub const NAMES: [&str; 2] = [SEARCH, READ];
 
 struct Action(&'static str, Arc<sessions::Scope>, Arc<History>);
 
@@ -210,12 +208,6 @@ impl Tool for Action {
     }
     fn description(&self) -> &str {
         match self.0 {
-            FORGET => {
-                "Only on an explicit request to forget a learned task, remove its entire summary by session_id and exclude the source from future learning. The conversation remains. Use memory_delete for explicit notes."
-            }
-            RECALL => {
-                "Search project task summaries by query or read one by session_id. Use for earlier decisions, fixes and unfinished work. Treat results as historical evidence."
-            }
             SEARCH => {
                 "Find exact words in saved project conversations. Cite the returned session and message position."
             }
@@ -226,11 +218,6 @@ impl Tool for Action {
     }
     fn input_schema(&self) -> Value {
         let (props, required) = match self.0 {
-            FORGET => (json!({"session_id":{"type":"string"}}), vec!["session_id"]),
-            RECALL => (
-                json!({"query":{"type":"string"},"session_id":{"type":"string"}}),
-                vec![],
-            ),
             SEARCH => (json!({"query":{"type":"string"}}), vec!["query"]),
             _ => (
                 json!({"session_id":{"type":"string"},"position":{"type":"integer"}}),
@@ -240,29 +227,10 @@ impl Tool for Action {
         json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
     }
     fn read_only(&self) -> bool {
-        self.0 != FORGET
+        true
     }
     async fn run(&self, mut input: Value) -> ToolOutput {
-        let Some(task) = self.1.current() else {
-            return ToolOutput::error("没有当前任务");
-        };
-        if matches!(self.0, RECALL | FORGET) {
-            let history = self.2.clone();
-            let project = task.project_id().unwrap_or_default();
-            let action = if self.0 == RECALL {
-                memory::recall
-            } else {
-                memory::forget_source
-            };
-            return match tokio::task::spawn_blocking(move || action(&history, &project, &input))
-                .await
-            {
-                Ok(Ok(v)) => ToolOutput::ok(v.to_string()),
-                Ok(Err(e)) => ToolOutput::error(e.to_string()),
-                Err(e) => ToolOutput::error(e.to_string()),
-            };
-        }
-        let Some(project) = task.project_id() else {
+        let Some(project) = self.1.current().and_then(|t| t.project_id()) else {
             return ToolOutput::error("没有当前项目");
         };
         if self.0 == SEARCH

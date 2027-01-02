@@ -1,12 +1,11 @@
 export * from "./workspace.ts"
 export * from "./runtime.ts"
 import type { RuntimeTasks, RuntimeTask, RuntimeMetrics, RuntimeOutput, RuntimeWaitResult } from "./runtime"
-export type * from "./events"
-import type { TurnFile } from "./workspace"
 import type { ContextUsage, MediaBlock, TokenUsage } from "./events"
+import type { TaskEvent } from "./events"
+export type * from "./events"
 export type { ContextUsage, MediaBlock, Question, TaskEvent, TokenUsage } from "./events"
 export type BrowserMode = "auto" | "builtin" | "chrome"
-export type ToolMode = "minimal" | "standard" | "full"
 /** Who a runtime call, wait or resource claim belongs to. */
 export type RuntimeIdentity = {
   runtime_task?: string; session?: string; task?: number; agent?: string; agent_type?: string
@@ -93,7 +92,7 @@ export type Skill = { disabled?: boolean; plugin?: boolean; user_invocable?: boo
 export type McpStatus = { name: string; tools?: string[]; error?: string; connect_ms: number }
 export type McpServerConfig = { name: string; type?: string; command?: string; args?: string[]; cwd?: string; url?: string; env?: Record<string, string>; headers?: Record<string, string>; alwaysLoad?: boolean; enabled_tools?: string[]; disabled_tools?: string[]; default_tools_approval_mode?: string; enabledTools?: string[]; disabledTools?: string[] }
 export type McpServers = { servers: McpServerConfig[] }
-export type ExtensionConfig = { chrome: boolean; skills: boolean; mcp: boolean; subagents: boolean; tool_mode: ToolMode; full_access: boolean; plugins: boolean }
+export type ExtensionConfig = { chrome: boolean; skills: boolean; mcp: boolean; subagents: boolean; full_access: boolean; plugins: boolean }
 export type Extensions = { reload_required: boolean; disabled_mcp: string[]; config: ExtensionConfig; active: ExtensionConfig; restart_required: boolean }
 export type PluginOption = {
   key: string; title?: string; description?: string; kind: string; sensitive: boolean
@@ -116,9 +115,7 @@ export type MemoryScope = "user" | "project"
 export type MemoryType = "user" | "feedback" | "project" | "reference"
 export type MemoryDraft = { scope: MemoryScope; type: MemoryType; name: string; description: string; body: string }
 export type Memory = MemoryDraft & { id: string; version: string; updated: number; path: string }
-export type LearningConfig = { enabled: boolean; model: string | null; limit: number }
-export type LearnedTask = { id: number; session: string; project: string; updated: number; body: string }
-export type Memories = { learning?: LearningConfig & { calls: number; items: LearnedTask[]; digests: { project: string; body: string }[] }; enabled: boolean; project: string; folders: Record<MemoryScope, string>; memories: Memory[] }
+export type Memories = { enabled: boolean; project: string; folders: Record<MemoryScope, string>; memories: Memory[] }
 export type ScheduleInput = {
   title: string; prompt: string; model: string | null; next_run_at: number
   interval_seconds: number | null; enabled: boolean
@@ -154,7 +151,6 @@ export type Task = {
   queued?: { id: number; delivery?: Delivery; text: string; attachments?: string[] | null }[]
   context?: ContextUsage
   usage?: TokenUsage
-  tool_mode?: ToolMode
   browser_mode?: BrowserMode
   permission_mode?: string
   pending_tasks?: number
@@ -203,7 +199,6 @@ export type Info = {
     ssh_targets?: (string | { name: string; host?: string })[]
   }
 }
-import type { TaskEvent } from "./events"
 
 async function request<T>(path: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<T> {
   const url = path.startsWith("desktop/") ? "/" + path : "/api/" + path
@@ -250,7 +245,7 @@ export const api = {
     request<RuntimeTask>(`tasks/${id}/runtime/${encodeURIComponent(task)}/cancel`, {}),
   waitRuntimeTasks: (id: number, task_ids: string[], mode: "any" | "all" = "all", timeout_ms?: number) =>
     request<RuntimeWaitResult>(`tasks/${id}/runtime/wait`, { task_ids, mode, timeout_ms }),
-  start: (prompt: string, model: string, tool_mode?: ToolMode, images: PastedImage[] = [], effort?: string, worktree = false, browser_mode?: BrowserMode) => request<Task>("tasks", { prompt, model, tool_mode, images, effort, worktree, browser_mode }),
+  start: (prompt: string, model: string, images: PastedImage[] = [], effort?: string, worktree = false, browser_mode?: BrowserMode) => request<Task>("tasks", { prompt, model, images, effort, worktree, browser_mode }),
   resume: (id: string) => request<Task>(`sessions/${encodeURIComponent(id)}/resume`, {}),
   forkTask: (id: number, turn?: number) => request<Task>(`tasks/${id}/fork`, turn === undefined ? {} : { turn }),
   forkSession: (id: string, turn?: number) => request<Task>(`sessions/${encodeURIComponent(id)}/fork`, turn === undefined ? {} : { turn }),
@@ -285,6 +280,7 @@ export const api = {
   deleteModel: (provider: string, model: string) => request<{info: Info}>("models", { provider, model }, "DELETE"),
   listProviderModels: (provider: string) => request<{models: Array<Record<string, unknown>>}>("providers/models", { provider }),
   defaultModel: (model: string) => request<{info: Info}>("models/default", { model }),
+  setAdvisorModel: (model: string | null) => request<{info: Info}>("models/advisor", { model }),
   setTitleModel: (model: string | null) => request<{info: Info}>("models/title", { model }),
   renameSession: (id: string, title: string) => request<Session>(`sessions/${encodeURIComponent(id)}/title`, { title }),
   autoTitleSession: (id: string, model?: string | null) => request<Session>(`sessions/${encodeURIComponent(id)}/auto-title`, model ? { model } : {}),
@@ -320,9 +316,6 @@ export const api = {
   addMarketplace: (source: string, autoUpdate = false) => request<{lines: string[]}>("plugins/marketplaces/add", { source, auto_update: autoUpdate }),
   removeMarketplace: (name: string) => request<{lines: string[]}>("plugins/marketplaces/remove", { name }),
   memory: () => request<Memories>("memory"),
-  configureLearning: (config: LearningConfig) => request<Memories>("memory/learning", config),
-  learnMemory: () => request<Memories>("memory/run", {}),
-  forgetTask: (id: number) => request<{ deleted: boolean }>("memory/forget", { id }),
   saveMemory: (memory: MemoryDraft, original?: Memory) => request<Memory>("memory", {
     memory, original: original && { scope: original.scope, id: original.id, version: original.version },
   }, "PUT"),

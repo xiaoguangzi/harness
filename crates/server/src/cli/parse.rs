@@ -59,11 +59,7 @@ pub(super) const BUILTINS: [Builtin; 29] = [
         "",
         "Go back to before an earlier prompt (Esc Esc)",
     ),
-    builtin(
-        "/init",
-        "[notes]",
-        "Have the model write AGENTS.md, or improve it",
-    ),
+    builtin("/init", "", "Create or update AGENTS.md"),
     builtin(
         "/memory",
         "[tidy|on|off]",
@@ -264,7 +260,10 @@ pub(super) fn parse_input_with(line: &str, skills: &[Skill], agents: &[String]) 
         "resume" => Input::Resume(arg),
         "fork" => Input::Fork(arg),
         "rewind" => Input::Rewind,
-        "init" => Input::Prompt(crate::prompt::init(args)),
+        "init" => match crate::prompt::init(args) {
+            Ok(prompt) => Input::Prompt(prompt),
+            Err(message) => Input::Error(message.into()),
+        },
         "skills" => Input::ListSkills,
         "tools" => Input::ListTools,
         "output" => Input::ToolOutput,

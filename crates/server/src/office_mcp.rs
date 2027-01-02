@@ -59,7 +59,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "office_verify",
-            "description": "Validate OOXML integrity, recalculate Excel formulas via LibreOffice (zero-error scan), audit PPTX/DOCX/PDF layout & CJK fonts, and return rendered contact-sheet PNGs.",
+            "description": "Validate OOXML integrity, recalculate Excel formulas via LibreOffice (zero-error scan), audit PPTX/DOCX/PDF layout & CJK fonts, and optionally return previews with render=true or explicit pages.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
@@ -75,7 +75,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "office_render",
-            "description": "Render specific pages or slides of a docx/pptx/xlsx/pdf to PNG images for visual inspection.",
+            "description": "Render specific pages or slides of a docx/pptx/xlsx/pdf to images for visual inspection.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],

@@ -15,7 +15,7 @@ pub(super) async fn get_extensions(State(state): State<Shared>) -> ApiResult<Jso
         "config": config,
         "active": active,
         "restart_required": config.chrome != active.chrome || config.subagents != active.subagents
-            || config.full_access != active.full_access || config.tool_mode != active.tool_mode,
+            || config.full_access != active.full_access,
         "reload_required": config.skills != active.skills
             || config.plugins != active.plugins || config.mcp != active.mcp,
         "disabled_mcp": settings.desktop_disabled_mcp_servers,
@@ -260,8 +260,8 @@ pub(crate) fn mcp_statuses<'a>(statuses: impl Iterator<Item = &'a mcp::Status>) 
     )
 }
 
-/// Only extension opt-ins change live. Permission, subagent and tool-mode
-/// settings keep their startup values even when saved in the same file.
+/// Only extension opt-ins change live. Permission and subagent settings
+/// keep their startup values even when saved in the same file.
 pub(super) async fn reload_extensions(State(state): State<Shared>) -> ApiResult<Json<Value>> {
     let _guard = state.reload_lock.lock().await;
     let mut active = state.desktop_config;

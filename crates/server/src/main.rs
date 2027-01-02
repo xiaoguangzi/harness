@@ -49,7 +49,7 @@ Options:
       --worktree[=NAME]  Work in a git worktree of the repository, on branch harness/NAME
       --permission-mode MODE  default, acceptEdits, plan or bypassPermissions (see the permissions settings)
       --agent NAME    Use an available agent definition for this CLI conversation
-      --advisor MODEL The model to consult at decision points for this run (opus, fable, sonnet, a model id, or off)
+      --advisor MODEL Consult a provider/model for this run, or off
       --output-format FORMAT  One-shot output: text (default), json or stream-json
   -h, --help          Print this help
   -V, --version       Print the version
@@ -125,6 +125,7 @@ async fn run_harness() -> Result<ExitCode> {
     let (plugin_dirs, args) = plugins::parse_flag(args)?;
     let (worktree_flag, args) = subagent::worktree::parse_flag(args)?;
     let mut settings = Settings::load()?;
+    harness_core::prompt::instructions::configure(settings.project_doc_fallback_filenames.clone())?;
     let desktop_config = desktop.then(|| settings.desktop_config());
     // Hide MCP credential references even while their connections are disabled.
     tools::bash::hide_env(settings.credential_vars());
@@ -151,6 +152,7 @@ async fn run_harness() -> Result<ExitCode> {
         // and applies its own extension policy in Extensions::desktop.
         util::set_bare();
         if !desktop {
+            harness_core::prompt::instructions::disable();
             settings.strip_for_bare();
         }
     }
@@ -317,7 +319,14 @@ async fn run_harness() -> Result<ExitCode> {
         agent.set_profile(def);
     }
     let worktree_checkout = worktree.as_ref().map(|tree| tree.checkout());
-    let run = Box::pin(cli::run(&mut agent, args, prompt, &mut env, out, worktree_checkout));
+    let run = Box::pin(cli::run(
+        &mut agent,
+        args,
+        prompt,
+        &mut env,
+        out,
+        worktree_checkout,
+    ));
     let result = match &worktree {
         Some(tree) => subagent::worktree::scope(tree, run).await,
         None => run.await,
@@ -335,7 +344,9 @@ async fn run_harness() -> Result<ExitCode> {
                 let files: Vec<&str> = conflicts.iter().filter_map(Value::as_str).collect();
                 eprintln!(
                     "Potential merge conflicts with {}{}: {}",
-                    report["main_branch"].as_str().unwrap_or("the main checkout"),
+                    report["main_branch"]
+                        .as_str()
+                        .unwrap_or("the main checkout"),
                     report["main_commits"]
                         .as_u64()
                         .filter(|_| report["main_advanced"] == true)
@@ -352,7 +363,9 @@ async fn run_harness() -> Result<ExitCode> {
                 tree.branch
             );
             eprintln!("{message}");
-            eprintln!("Its changes are not in your current checkout; review or merge them there. Nothing was merged automatically.");
+            eprintln!(
+                "Its changes are not in your current checkout; review or merge them there. Nothing was merged automatically."
+            );
         } else {
             eprintln!("Worktree removed (no changes).");
         }

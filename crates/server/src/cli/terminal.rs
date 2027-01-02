@@ -427,6 +427,11 @@ impl Observer for Terminal {
         self.enter(Phase::Waiting, "Compacting the conversation…");
     }
 
+    fn on_instructions(&mut self, message: &str) {
+        self.end_text();
+        self.out.note(message);
+    }
+
     fn on_hook(&mut self, message: &str) {
         if !self.out.presented() {
             eprintln!("hook: {message}");
@@ -471,7 +476,6 @@ impl Observer for Terminal {
         let summary = outcome.summary();
         let output = match outcome {
             Outcome::Advice(advice) => ToolOutput::ok(format!("{summary}\n{advice}")),
-            Outcome::Redacted => ToolOutput::ok(summary),
             Outcome::Unavailable(_) => ToolOutput::error(summary),
         };
         let Some(index) = self.advising.take() else {
@@ -497,8 +501,7 @@ impl Observer for Terminal {
     }
 
     fn on_advisor_refused(&mut self, reason: &str) {
-        let note =
-            format!("The API refused the advisor for this model; going on without it ({reason})");
+        let note = format!("Advisor unavailable ({reason})");
         if !self.out.presented() {
             eprintln!("warning: {note}");
             return;

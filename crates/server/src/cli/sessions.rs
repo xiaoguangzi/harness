@@ -13,7 +13,6 @@ use crate::agent::{Agent, INTERRUPTED};
 use crate::llm::Message;
 use crate::session::checkpoint;
 use crate::session::{self, Recorder};
-use crate::tools::ToolMode;
 
 /// Saved conversations offered by `/resume`.
 const LISTED: usize = 20;
@@ -117,12 +116,7 @@ pub(super) async fn resume(
     out: &Output,
     show: bool,
 ) -> Result<()> {
-    let (mut meta, messages) = rec.store().load(id)?;
-    check_tool_mode(&meta)?;
-    // Legacy terminal sessions exposed the full configured registry. Record
-    // that explicitly on their next save. Limited desktop modes are refused
-    // before changing the running agent or invoking its session-end hooks.
-    meta.tool_mode = Some(ToolMode::Full.as_str().into());
+    let (meta, messages) = rec.store().load(id)?;
     show_hook_notices(out, agent.end_session("resume").await);
     agent.restore(messages);
     let conversation = agent.conversation();
@@ -143,6 +137,8 @@ pub(super) async fn resume(
             )),
         }
     }
+    let mut meta = meta;
+    meta.system = Some(agent.system().to_owned());
     rec.resume(meta);
     attach(agent, rec);
     if let Err(e) = agent.subagents().resume() {
@@ -167,25 +163,6 @@ pub(super) async fn resume(
     for note in notes {
         out.warn(&note);
     }
-    Ok(())
-}
-
-/// Terminal skills and plugin reloads still use a shared full registry.
-/// Until those paths are scoped per conversation, limited desktop sessions
-/// must stay in the desktop client. A resume must never widen exposure.
-pub(super) fn check_tool_mode(meta: &session::Meta) -> Result<()> {
-    let mode = meta
-        .tool_mode
-        .as_deref()
-        .map(ToolMode::parse)
-        .transpose()?
-        .unwrap_or(ToolMode::Full);
-    anyhow::ensure!(
-        mode == ToolMode::Full,
-        "Session `{}` uses {} tool mode. The CLI cannot preserve that limited tool set yet. Continue this session in the desktop client.",
-        meta.id,
-        mode.as_str()
-    );
     Ok(())
 }
 
