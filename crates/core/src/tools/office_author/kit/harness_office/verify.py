@@ -194,6 +194,19 @@ def audit_pptx(path: Path) -> Dict[str, Any]:
     slide_issues: List[Dict[str, Any]] = []
     a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
+    layout = None
+    try:
+        worker = Path(__file__).with_name("slides.cjs")
+        proc = subprocess.run([os.environ.get("HARNESS_OFFICE_NODE", "node"), str(worker), "audit", str(path.resolve())],
+                              capture_output=True, timeout=30, check=True)
+        layout = json.loads(proc.stdout)
+        for page in layout:
+            for finding in page["findings"]:
+                target = errors if finding["code"] == "off_slide" else warnings
+                target.append(f"Slide {page['slide'] + 1} [{finding['code']}] {finding['message']}")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        warnings.append(f"GenOffice layout audit unavailable: {exc}")
+
     # Check CJK <a:ea> presence in raw slide XML
     missing_ea_slides: List[int] = []
     with ZipFile(path, "r") as zf:
@@ -309,6 +322,7 @@ def audit_pptx(path: Path) -> Dict[str, Any]:
 
     stats = {
         "slides": len(prs.slides),
+        "genoffice": layout,
         "width_in": round(slide_w, 3),
         "height_in": round(slide_h, 3),
         "flagged_slides": [s["slide"] for s in slide_issues],
@@ -507,20 +521,25 @@ def render_document(
                 "error": "Poppler `pdftoppm` not found on PATH (macOS: `brew install poppler`)",
             }
 
-        prefix = out_dir / "page"
-        if pages:
-            for pno in sorted(set(pages)):
-                cmd = [pdftoppm, "-png", "-r", str(dpi), "-f", str(pno), "-l", str(pno), str(pdf_path), str(prefix)]
-                subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=True)
-        else:
-            cmd = [pdftoppm, "-png", "-r", str(dpi), str(pdf_path), str(prefix)]
-            subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True)
+        # Only collect files produced by this invocation. A persistent output
+        # directory may contain other documents or earlier page selections.
+        with tempfile.TemporaryDirectory(dir=out_dir, prefix=".render-") as tmp:
+            stage = Path(tmp)
+            prefix = stage / "page"
+            if pages:
+                for pno in sorted(set(pages)):
+                    cmd = [pdftoppm, "-png", "-r", str(dpi), "-f", str(pno), "-l", str(pno), str(pdf_path), str(prefix)]
+                    subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=True)
+            else:
+                cmd = [pdftoppm, "-png", "-r", str(dpi), str(pdf_path), str(prefix)]
+                subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True)
 
-        def _page_sort_key(p: Path) -> Tuple[int, str]:
-            m = re.search(r"-(\d+)\.png$", p.name)
-            return (int(m.group(1)) if m else 0, p.name)
+            def _page_sort_key(p: Path) -> Tuple[int, str]:
+                m = re.search(r"-(\d+)\.png$", p.name)
+                return (int(m.group(1)) if m else 0, p.name)
 
-        page_pngs = sorted(out_dir.glob("page-*.png"), key=_page_sort_key)
+            page_pngs = sorted(stage.glob("page-*.png"), key=_page_sort_key)
+            page_pngs = [page.replace(out_dir / page.name) for page in page_pngs]
         contact_sheets = _make_contact_sheets(page_pngs, out_dir) if (make_montage and not pages) else []
         return {
             "rendered": True,

@@ -1,0 +1,609 @@
+{
+  "schema": "harness-office-p0-capabilities/1",
+  "reviewed_at": "2026-12-30",
+  "scope": "Second-phase Office plan P0 baseline: working tree on codex/harness-refactor with uncommitted inline Office code. P1 (document transactions/selection) is being implemented in a parallel session; entries marked p1_in_progress are assumptions, not verified behavior.",
+  "status_legend": {
+    "implemented": "exists in the current working tree and was exercised or read in source",
+    "partial": "exists with documented limits",
+    "not_supported": "explicitly rejected or absent",
+    "not_evaluated": "P0 did not test this; no claim"
+  },
+  "shared": {
+    "writable_formats": [
+      "pptx",
+      "xlsx",
+      "docx"
+    ],
+    "read_only_preview_formats": [
+      "docm",
+      "xlsm",
+      "pptm",
+      "odt",
+      "ods",
+      "odp"
+    ],
+    "format_gate": "crates/workspace/src/documents/mod.rs:63-83",
+    "format_gate_reason": "DocumentFormat::from_path returns DocError::UnsupportedFormat(\"{ext} 仅支持只读预览\"); P1 capabilities.rs::format_read_only_reason adds code unsupported_format",
+    "limits": [
+      {
+        "name": "file_size_bytes",
+        "value": 33554432,
+        "ref": "crates/workspace/src/documents/mod.rs:428-430"
+      },
+      {
+        "name": "edits_per_replace",
+        "value": 2000,
+        "ref": "crates/workspace/src/documents/office.rs:359"
+      },
+      {
+        "name": "edit_text_bytes",
+        "value": 1000000,
+        "ref": "crates/workspace/src/documents/office.rs:367"
+      },
+      {
+        "name": "xml_budget_bytes",
+        "value": 16777216,
+        "ref": "crates/workspace/src/documents/office.rs:7"
+      },
+      {
+        "name": "blocks",
+        "value": 50000,
+        "ref": "crates/workspace/src/documents/office.rs:437"
+      },
+      {
+        "name": "slides_preview_pages",
+        "value": 150,
+        "ref": "crates/core/src/tools/office_author/kit/harness_office/slides.cjs:75"
+      },
+      {
+        "name": "slides_preview_output_bytes",
+        "value": 25165824,
+        "ref": "crates/core/src/tools/office_author/kit/harness_office/slides.cjs:82"
+      },
+      {
+        "name": "slides_preview_image_bytes",
+        "value": 8388608,
+        "ref": "crates/core/src/tools/office_author/kit/harness_office/slides.cjs:79"
+      },
+      {
+        "name": "slides_preview_timeout_seconds",
+        "value": 20,
+        "ref": "crates/core/src/tools/office_author/runtime.rs:666"
+      },
+      {
+        "name": "slides_preview_node_heap_mb",
+        "value": 384,
+        "ref": "crates/core/src/tools/office_author/runtime.rs:663"
+      },
+      {
+        "name": "slides_preview_concurrency",
+        "value": 2,
+        "ref": "crates/core/src/tools/office_author/runtime.rs:652"
+      },
+      {
+        "name": "frontend_autosave_pause_bytes",
+        "value": 8388608,
+        "ref": "apps/web/src/workspace/documents.ts:23"
+      }
+    ],
+    "write_backends": {
+      "rust": {
+        "status": "implemented",
+        "description": "In-process OOXML editing via crates/workspace/src/documents/{office.rs,office_ops.rs}; default for every format."
+      },
+      "node": {
+        "status": "partial",
+        "description": "Restricted GenOffice engine declared in crates/workspace/src/documents/capabilities.rs: PPTX allow-lists only set_text; XLSX/DOCX report 尚未接入. P1 record; not exercised end-to-end by P0."
+      }
+    },
+    "protocol": {
+      "web_routes": "GET /api/workspaces/{id}/documents?path=&client_id=, POST /documents/{doc}/{ops,save,close,reload,discard,resolve,lease,restore} (crates/server/src/web/workspace.rs:124-141); inspect/txn/prepare/commit/reject/undo/backend routes exist in source and are P1 in progress.",
+      "agent_tools": "doc_open, doc_list, doc_read, doc_apply, doc_save (crates/core/src/tools/documents.rs)",
+      "cli": "harness office status|setup|slides|verify; harness office-mcp"
+    },
+    "expected_unverified_errors": {
+      "note": "Observed in P0 probes against target/debug/harness built 2026-12-30 09:25 (before P1 source edits). P1 may change messages; see docs/office-p0/acceptance.md.",
+      "items": [
+        "open (GET /documents?path=) on a non-zip or malformed OOXML returns 400 {code: invalid_input}",
+        "default GET files/content for a non-zip pptx/xlsx/docx falls back to LibreOffice and may still return 200 PDF; default mode for xlsx returns x-office-mode: table text",
+        "missing [Content_Types].xml is not rejected by DocumentStore (opens 200)",
+        "missing xl/workbook.xml opens 200 in DocumentStore; text export returns 400 missing part"
+      ]
+    },
+    "p1_in_progress_note": "P1 is editing apps/web/src/workspace/{OfficeEditor,Preview,documents}.tsx/ts and crates/workspace/src/documents/*; UI copy lines above were re-checked against the working tree at review time and may shift with P1 commits. P0 did not change those files."
+  },
+  "formats": {
+    "pptx": {
+      "label": "PowerPoint (PPTX)",
+      "operations": {
+        "inspect": {
+          "status": "implemented",
+          "backend": "rust",
+          "entry": "GET /documents?path= -> blocks with slide, shape, shape_id, bounds_emu; GET /documents/inspect?path= (or POST /documents/{doc}/inspect) -> backend, capabilities.allowed_ops, unsupported_ops, read_only_reason, engine/pending/history",
+          "limits": [
+            "Blocks are text paragraphs inside shapes; non-text shapes produce no blocks",
+            "Only top-level p:sp under spTree expose bounds_emu (crates/workspace/src/documents/office.rs:319-334)"
+          ],
+          "notes": "Verified on baseline 2026-12-30: backend=rust, allowed_ops=[set_text,set_shape_bounds,replace_office_blocks]; see docs/office-p0/generated/fixture-behavior.json"
+        },
+        "read": {
+          "status": "implemented",
+          "backend": "rust + LibreOffice fallback",
+          "entry": "GET files/content?path=&mode=text (x-office-mode: text) or mode=slides (JSON)",
+          "notes": "Default GET files/content tries LibreOffice PDF first and falls back to text/markdown."
+        },
+        "preview": {
+          "status": "partial",
+          "backend": "GenOffice Node bundle (slides.cjs preview via preview_slides) + LibreOffice PDF",
+          "entry": "files/content?mode=slides -> JSON scene for SVG canvas; default -> PDF (x-file-type); CLI harness office verify renders PNG contact sheets",
+          "limits": [
+            "<=150 slides, <=24 MiB output, <=8 MiB images",
+            "Complex slides set complex=true and fall back to compatibility text view (Slides.tsx:257)",
+            "Shapes with multiple runs, breaks, fields, hyperlinks, bullets, or per-paragraph alignment set protectedText (slides.cjs:38-53) and are not editable on canvas",
+            "SVG + approximate font metrics; not an Office print proof"
+          ],
+          "p1_in_progress": true
+        },
+        "edit": {
+          "status": "partial",
+          "backend": "rust",
+          "entry": "POST /documents/{doc}/ops kind=set_shape_text (shape or shape_id), set_shape_bounds (slide, shape_id, x,y,cx,cy EMU), replace_office_blocks",
+          "limits": [
+            "set_shape_text rejects mixed-format runs, line breaks, hyperlinks, missing txBody, non-unique shape (crates/workspace/src/documents/office_ops.rs:1653-1698)",
+            "set_shape_bounds rejects groups, locked shapes, inherited layout transforms (crates/workspace/src/documents/office_ops.rs:1579-1583)",
+            "Canvas undo/redo is per-session (Slides.tsx), not server-side history"
+          ],
+          "assumptions": [
+            "P1 restricted Node backend declares set_text only; P2 will wire runTxn; P0 did not exercise Node writeback"
+          ]
+        },
+        "writeback": {
+          "status": "partial",
+          "backend": "rust",
+          "entry": "POST /documents/{doc}/save (revision checked, atomic replace; conflict -> 409 code=conflict)",
+          "limits": [
+            "Only the edited OOXML part is rewritten; other zip entries preserved",
+            "LibreOffice-derived bytes are never written back by Harness (P5 to verify enforcement)"
+          ]
+        },
+        "audit": {
+          "status": "partial",
+          "backend": "GenOffice bundle auditDeck/auditSlideFindings + Python verify.py",
+          "entry": "slides JSON findings (overlap, off_slide, out_of_bounds, text_overflow, text_overflow_width); CLI harness office verify <file>; auditDeck in slides.cjs",
+          "limits": [
+            "Findings are heuristic; canvas shows count and messages only (Slides.tsx:249,282-290)",
+            "No version-bound report or baseline/new issue distinction yet (A1 future work)"
+          ]
+        }
+      },
+      "unsupported": [
+        {
+          "area": "Rich text / multi-run editing on canvas",
+          "reason": "protectedText opens compatibility text list; set_shape_text rejects mixed runs/breaks/links",
+          "ref": "apps/web/src/workspace/Slides.tsx:267, crates/workspace/src/documents/office_ops.rs:1698"
+        },
+        {
+          "area": "Chart / table / SmartArt / media structure editing",
+          "reason": "No semantic ops; GenOffice office tool authoring path only",
+          "ref": "tools/pptx/README.md:31"
+        },
+        {
+          "area": "Node (GenOffice runTxn) writeback in DocumentStore",
+          "reason": "capabilities.rs only allows set_text on node backend; editDeck exists in slides.cjs but is not wired to web/agent ops (P2)",
+          "ref": "crates/workspace/src/documents/capabilities.rs:98-102, crates/core/src/tools/office_author/kit/harness_office/slides.cjs:20-22"
+        },
+        {
+          "area": "Move/resize group, locked or inherited-layout shapes",
+          "reason": "explicit unsupported error 不能移动组合、锁定或不唯一的形状 / 无法修改继承的布局",
+          "ref": "crates/workspace/src/documents/office_ops.rs:1579-1583"
+        },
+        {
+          "area": "Selection-scoped AI operations",
+          "reason": "P1 protocol only",
+          "ref": "crates/core/src/tools/documents.rs doc_apply selection"
+        }
+      ],
+      "read_only_reasons": [
+        {
+          "code": "unsupported_format",
+          "when": "pptm/odp and other non-writable extensions",
+          "message": "{ext} 仅支持只读预览",
+          "ref": "crates/workspace/src/documents/mod.rs:73-75"
+        },
+        {
+          "code": "lease_conflict",
+          "when": "another client holds the owner lease",
+          "message": "文档正由另一个窗口编辑（只读）",
+          "ref": "apps/web/src/workspace/documents.ts:155"
+        },
+        {
+          "code": "too_large",
+          "when": "file > 32 MiB",
+          "message": "文件不能超过 32 MiB",
+          "ref": "crates/workspace/src/documents/mod.rs:428-430"
+        },
+        {
+          "code": "read_only_reason",
+          "when": "P1 inspect returns read_only_reason for read-only sessions (unsupported_format, non-utf8 text, protected sheet)",
+          "message": "see capabilities.rs::format_read_only_reason and mod.rs::read_only_reason",
+          "ref": "crates/workspace/src/documents/capabilities.rs:141-153"
+        }
+      ],
+      "ui_copy": [
+        {
+          "text": "此页含复杂对象，使用兼容视图。",
+          "file": "apps/web/src/workspace/Slides.tsx",
+          "line": 280,
+          "behavior": "slide.complex -> fallback PptxEditor text list"
+        },
+        {
+          "text": "画布暂不可用，已切换到兼容模式",
+          "file": "apps/web/src/workspace/Slides.tsx",
+          "line": 120,
+          "behavior": "slides preview query error -> fallback"
+        },
+        {
+          "text": "复杂文本保留原始排版，请用外部应用修改文字",
+          "file": "apps/web/src/workspace/Slides.tsx",
+          "line": 290,
+          "behavior": "protected shape title; double-click not editable"
+        },
+        {
+          "text": "兼容文本",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 491,
+          "behavior": "fallback text list for block without block_id"
+        },
+        {
+          "text": "缺少形状标识，使用兼容文本编辑",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 642,
+          "behavior": "fallback text list for shape without cNvPr metadata"
+        },
+        {
+          "text": "只列出包含文本的形状",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 635,
+          "behavior": "fallback editor hint"
+        },
+        {
+          "text": "没有包含文本的形状",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 628,
+          "behavior": "blank deck fallback"
+        },
+        {
+          "text": "文件较大（超过 8 MB），已暂停自动保存",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 131,
+          "behavior": "autosave paused above 8 MiB"
+        },
+        {
+          "text": "文档正由另一个窗口编辑（只读）",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 133,
+          "behavior": "lease read-only bar with 接管"
+        },
+        {
+          "text": "该格式暂不支持富编辑",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 178,
+          "behavior": "readOnlyFormat hint"
+        },
+        {
+          "text": "排版失败，已显示文本",
+          "file": "apps/web/src/workspace/Preview.tsx",
+          "line": 231,
+          "behavior": "officeMode text fallback label"
+        },
+        {
+          "text": "只读格式（编辑仅支持 docx/xlsx/pptx）",
+          "file": "apps/web/src/workspace/Preview.tsx",
+          "line": 232,
+          "behavior": "non-editable extension hint"
+        }
+      ]
+    },
+    "xlsx": {
+      "label": "Excel (XLSX)",
+      "operations": {
+        "inspect": {
+          "status": "partial",
+          "backend": "rust",
+          "entry": "GET /documents?path= -> blocks per cell with sheet, sheet_index, cell, formula, sheet_protected",
+          "limits": [
+            "An empty worksheet yields one skeleton block (editable=false, empty label)",
+            "Formula cells expose the formula text; cached value is not separately shown (baseline D2 =SUM(B2:C2) prints '(no cached value)' in text export)"
+          ],
+          "notes": "Verified on baseline 2026-12-30: backend=rust, allowed_ops=[set_cell,set_formula,replace_office_blocks]"
+        },
+        "read": {
+          "status": "implemented",
+          "backend": "rust text export + LibreOffice fallback",
+          "entry": "GET files/content?path=&mode=text -> x-office-mode: table as '## Sheet: name' markdown table",
+          "limits": [
+            "Boolean cells render TRUE, errors #N/A, dates as raw serial numbers (no 1900/1904 conversion)",
+            "Missing shared string shows [shared string #N] placeholder",
+            "Empty sheet text shows only the sheet heading"
+          ]
+        },
+        "preview": {
+          "status": "partial",
+          "backend": "LibreOffice PDF",
+          "entry": "GET files/content?path= default -> x-file-type application/pdf",
+          "limits": [
+            "No recalculation on preview; cached values only"
+          ]
+        },
+        "edit": {
+          "status": "partial",
+          "backend": "rust",
+          "entry": "POST /documents/{doc}/ops set_cell {sheet,cell,value:string|number|bool}, set_formula {sheet,cell,formula}, replace_office_blocks",
+          "limits": [
+            "Protected worksheets return read_only (crates/workspace/src/documents/office_ops.rs:554)",
+            "set_formula clears cached value and sets fullCalcOnLoad=1; Harness has no formula engine",
+            "shared/array/dataTable formulas cannot be overwritten by set_formula (crates/workspace/src/documents/office_ops.rs:921)",
+            "Frontend grid is a 40x12 moving window (apps/web/src/workspace/OfficeEditor.tsx:283)"
+          ],
+          "assumptions": [
+            "P3 will add xlsx-gateway / Univer; not implemented in P0"
+          ]
+        },
+        "writeback": {
+          "status": "partial",
+          "backend": "rust",
+          "entry": "POST /documents/{doc}/save",
+          "limits": [
+            "No recalc on save; original bytes kept except edited parts"
+          ]
+        },
+        "audit": {
+          "status": "partial",
+          "backend": "Python verify.py (openpyxl + LibreOffice recalc)",
+          "entry": "harness office verify <file> [--no-recalc]",
+          "limits": [
+            "CLI verify requires <file> immediately after verify; flags before the file are rejected by manage() args.get(1)"
+          ]
+        }
+      },
+      "unsupported": [
+        {
+          "area": "Formula evaluation in Harness",
+          "reason": "No recalculator; cache cleared on edit, fullCalcOnLoad=1; frontend shows expression (OfficeEditor.tsx:325)",
+          "ref": "crates/workspace/src/documents/office_ops.rs set_formula"
+        },
+        {
+          "area": "Editing protected worksheets",
+          "reason": "read_only 工作表受保护，无法编辑",
+          "ref": "crates/workspace/src/documents/office_ops.rs:554"
+        },
+        {
+          "area": "Overwriting shared/array/dataTable formula cells",
+          "reason": "unsupported",
+          "ref": "crates/workspace/src/documents/office_ops.rs:921"
+        },
+        {
+          "area": "Row/column resize, insert, merge, styles, freeze panes",
+          "reason": "no semantic ops",
+          "ref": "crates/workspace/src/documents/mod.rs DocOpKind"
+        },
+        {
+          "area": "Date serial conversion (1900/1904)",
+          "reason": "raw numeric value shown",
+          "ref": "tests/fixtures/office-p0/edge/xlsx/date1904.xlsx"
+        },
+        {
+          "area": "Node xlsx-gateway backend",
+          "reason": "capabilities.rs: XLSX 受限 Node 引擎尚未接入 (P3)",
+          "ref": "crates/workspace/src/documents/capabilities.rs:108-110"
+        }
+      ],
+      "read_only_reasons": [
+        {
+          "code": "read_only",
+          "when": "worksheet has sheetProtection",
+          "message": "工作表受保护，无法编辑",
+          "ref": "crates/workspace/src/documents/office_ops.rs:554"
+        },
+        {
+          "code": "unsupported_format",
+          "when": "xlsm/ods",
+          "message": "{ext} 仅支持只读预览",
+          "ref": "crates/workspace/src/documents/mod.rs:73-75"
+        },
+        {
+          "code": "lease_conflict",
+          "when": "another client owns the session",
+          "message": "文档正由另一个窗口编辑（只读）",
+          "ref": "apps/web/src/workspace/documents.ts:155"
+        }
+      ],
+      "ui_copy": [
+        {
+          "text": "只读",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 332,
+          "behavior": "locked formula bar for protected sheet"
+        },
+        {
+          "text": "定位单元格",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 323,
+          "behavior": "cell address jump input"
+        },
+        {
+          "text": "公式由 Excel 打开时重算",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 352,
+          "behavior": "formula cell title"
+        },
+        {
+          "text": "电子表格预览",
+          "file": "apps/web/src/workspace/Preview.tsx",
+          "line": 231,
+          "behavior": "preview mode label"
+        },
+        {
+          "text": "文档或工作表不可修改",
+          "file": "apps/web/src/workspace/documents.ts",
+          "line": 156,
+          "behavior": "describeDocumentError read_only"
+        }
+      ]
+    },
+    "docx": {
+      "label": "Word (DOCX)",
+      "operations": {
+        "inspect": {
+          "status": "partial",
+          "backend": "rust",
+          "entry": "GET /documents?path= -> blocks per top-level w:p with block_id (w14:paraId or sha content hash + occurrence suffix), style, bold/italic/underline/color, table_ref, editable",
+          "limits": [
+            "Only top-level p elements outside nested p; sdt content traversed via descendants",
+            "Hyperlink/break/field paragraphs may be non-editable or lose inline structure",
+            "Duplicate paragraph texts get -N suffix in block_id"
+          ],
+          "notes": "Verified on baseline 2026-12-30: backend=rust, allowed_ops=[insert_paragraph,delete_paragraph,set_paragraph_style,set_run_format,set_table_cell,replace_office_blocks]"
+        },
+        "read": {
+          "status": "implemented",
+          "backend": "rust + LibreOffice fallback",
+          "entry": "GET files/content?path=&mode=text -> x-office-mode: text",
+          "limits": [
+            "styles.xml is not required for reading; corrupt styles.xml still opens"
+          ]
+        },
+        "preview": {
+          "status": "partial",
+          "backend": "LibreOffice PDF",
+          "entry": "GET files/content?path= default -> PDF",
+          "limits": [
+            "The white-paper editor view is not a print proof; LibreOffice PDF is the only visual proof"
+          ]
+        },
+        "edit": {
+          "status": "partial",
+          "backend": "rust",
+          "entry": "POST /documents/{doc}/ops insert_paragraph, delete_paragraph (alias delete_block), set_paragraph_style, set_run_format (b/i/u/color), set_table_cell, replace_office_blocks",
+          "limits": [
+            "Run formatting applies to all runs of the paragraph; no per-run span formatting",
+            "No table row/col insert, delete or merge",
+            "Cannot delete the final paragraph or a paragraph containing sectPr",
+            "Paragraph in unsupported container returns 不支持在该结构中编辑段落",
+            "Comments, fields, footnotes, images, tracked changes unsupported"
+          ],
+          "assumptions": [
+            "P4 will add docx-engine/Tiptap; not implemented in P0"
+          ]
+        },
+        "writeback": {
+          "status": "partial",
+          "backend": "rust",
+          "entry": "POST /documents/{doc}/save",
+          "limits": [
+            "Only word/document.xml rewritten; other parts preserved byte-for-byte"
+          ]
+        },
+        "audit": {
+          "status": "partial",
+          "backend": "Python verify.py (python-docx)",
+          "entry": "harness office verify <file>",
+          "limits": [
+            "P0 did not run verify on every docx fixture"
+          ]
+        }
+      },
+      "unsupported": [
+        {
+          "area": "Per-run rich text selection",
+          "reason": "whole-paragraph run formatting only",
+          "ref": "crates/workspace/src/documents/office_ops.rs set_run_format"
+        },
+        {
+          "area": "Table structure edits",
+          "reason": "only set_table_cell exists",
+          "ref": "crates/workspace/src/documents/mod.rs DocOpKind"
+        },
+        {
+          "area": "Comments, tracked changes, fields, footnotes, images",
+          "reason": "not represented; future P4 protected placeholders",
+          "ref": "Harness-Office-v2.md 4.3"
+        },
+        {
+          "area": "Interactive pagination",
+          "reason": "LibreOffice proof only",
+          "ref": "Harness-Office-v2.md 4.3"
+        },
+        {
+          "area": "Node docx-engine backend",
+          "reason": "capabilities.rs: DOCX 受限 Node 引擎尚未接入 (P4)",
+          "ref": "crates/workspace/src/documents/capabilities.rs:119-121"
+        }
+      ],
+      "read_only_reasons": [
+        {
+          "code": "unsupported_format",
+          "when": "docm/odt",
+          "message": "{ext} 仅支持只读预览",
+          "ref": "crates/workspace/src/documents/mod.rs:73-75"
+        },
+        {
+          "code": "read_only_block",
+          "when": "hyperlink/break/field paragraph marked non-editable",
+          "message": "block editable=false in document blocks",
+          "ref": "tests/fixtures/office-p0/edge/docx/hyperlink-and-breaks.docx"
+        },
+        {
+          "code": "lease_conflict",
+          "when": "another client owns the session",
+          "message": "文档正由另一个窗口编辑（只读）",
+          "ref": "apps/web/src/workspace/documents.ts:155"
+        }
+      ],
+      "ui_copy": [
+        {
+          "text": "没有可编辑的段落",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 480,
+          "behavior": "empty docx blocks"
+        },
+        {
+          "text": "正在编辑表格单元格",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 479,
+          "behavior": "table cell focus context"
+        },
+        {
+          "text": "此操作无法在界面中撤销",
+          "file": "apps/web/src/workspace/OfficeEditor.tsx",
+          "line": 425,
+          "behavior": "delete paragraph confirm; no global undo for docx/xlsx"
+        },
+        {
+          "text": "文档为只读，请先接管编辑权",
+          "file": "apps/web/src/workspace/documents.ts",
+          "line": 904,
+          "behavior": "save blocked while read-only"
+        }
+      ]
+    }
+  },
+  "unverified_in_p0": [
+    "Real Microsoft PowerPoint / Excel / Word opening of edited outputs",
+    "LibreOffice visual fidelity (font substitution, CJK wrapping) beyond PDF success",
+    "GenOffice bundle rebuild from the pinned commit (no local checkout)",
+    "Node write backend (P1 restricted set_text) end-to-end through web/agent ops",
+    "P1 inspect/txn/prepare/commit/undo routes in target/debug/harness (binary built 09:25, before P1 source edits)",
+    "Desktop UI end-to-end interactions and new screenshots (P0 ran HTTP probes and node tests only)",
+    "harness office verify on every fixture (recorded where run)",
+    "Formula recalculation after edit via LibreOffice",
+    "Large file/grid behaviour at the 32 MiB / 50k-block limits"
+  ],
+  "verified_by_p0": {
+    "generated_at": "2026-12-30",
+    "harness_binary": "target/debug/harness rebuilt 10:25 CST; sha256 recorded in docs/office-p0/generated/fixture-behavior.json and performance-baseline.json",
+    "probe_output": "docs/office-p0/generated/fixture-behavior.json (28 fixtures live HTTP behavior, open/text/slides/default/inspect)",
+    "bench_output": "docs/office-p0/generated/performance-baseline.json (baseline + blank + edge cases)",
+    "note": "P1 inspect routes exist in the rebuilt binary; selection/txn/prepare/commit were not exercised in P0."
+  }
+}

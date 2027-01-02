@@ -1,0 +1,39 @@
+{
+  "schema": "harness-office-p5-fixtures/1",
+  "generated_by": "python3 scripts/office-p5/generate-fixtures.py",
+  "fixture_root": "tests/fixtures/office-p5",
+  "counts": {
+    "total": 2
+  },
+  "files": [
+    {
+      "path": "xlsx/青禾试点-P5-混合单位.xlsx",
+      "format": "xlsx",
+      "category": "supplemental",
+      "bytes": 2235,
+      "sha256": "966a0afa9b4a69887a9de6ee67c5526d1405321139d0e6b27b8d6c492f266c55",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p5/generate-fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01；不修改 P0 基线"
+      },
+      "notes": "P5 样本池补充（混合中文/单位/公式/表格），用于发布前只读检查"
+    },
+    {
+      "path": "docx/青禾试点-P5-混合文本.docx",
+      "format": "docx",
+      "category": "supplemental",
+      "bytes": 1588,
+      "sha256": "db3b4780ebd8173b05a10a6f8c6943daeff8842eafc7db59e0225686e3858f7e",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p5/generate-fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01；不修改 P0 基线"
+      },
+      "notes": "P5 样本池补充（混合中文/单位/公式/表格），用于发布前只读检查"
+    }
+  ],
+  "note": "P5 仅新增补充样本；docs/office-p0 基线结论与 tests/fixtures/office-p0 未改动。"
+}

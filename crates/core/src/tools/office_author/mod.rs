@@ -30,10 +30,10 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 const DESCRIPTION: &str = "\
 Create, edit, recalculate, audit, and visually verify Office documents (.docx, .pptx, .xlsx) and PDFs (.pdf). \
 Workflow (target 3-5 rounds): \
-(1) Call `action: \"guide\"` with `format` (`docx`|`pptx`|`xlsx`|`pdf`) to load typography, design, CJK-font, formula, and helper API rules. \
+(1) Call `action: \"guide\"` with `format` (`docx`|`pptx`|`xlsx`|`pdf`) to load typography, design, CJK-font, formula, and Python helper signatures. Use office(action=\"run\", runtime=\"python\") even for import checks and introspection. Shell Python may lack Kit dependencies. \
 (2) If packages are missing, call `action: \"setup\"` once to provision the isolated Python/Node Office runtime. \
-(3) Author or edit the file with `action: \"run\"` (`runtime: \"python\"` or `\"node\"`, passing `code` or `script_path`, plus `output_path` for tracking). \
-(4) Call `action: \"verify\"` on the output file (set `recalc: true` for `.xlsx`) to validate OOXML/formulas/geometry and receive rendered contact-sheet PNGs directly for visual inspection; zoom into flagged pages with `action: \"render\"` (`pages: [2, 4]`). \
+(3) For new PPTX prefer `pptxgenjs` via `office(action=\"run\", runtime=\"node\", code=..., output_path=...)` (rich layout freedom, native charts/tables; call `harness_office.pptx_helpers` / `pptx_helpers.js` `finalizePptxCjk` if available) OR the built-in `harness_office/slides.cjs` createDeck helper — for createDeck you MUST call `action=\"guide\", format=\"pptx\"` first for the exact element schema (types are ONLY `text|shape|table|chart|image|row|column`, never `rect` as type), because invalid types are dropped by the parser. Editing an existing file happens on its current objects (never by replaying the old deck spec). Author or edit the file with `action: \"run\"` (`runtime: \"python\"` or `\"node\"`, passing `code` or `script_path`, plus `output_path` for tracking); diagnose an existing PPTX with `harness office diagnose <file.pptx>`. \
+(4) Call `action: \"verify\"` on the output file (set `recalc: true` for `.xlsx`) to validate structure without images. Before delivery visually inspect the final layout with render:true on verify or use render separately. In scripts use showMedia(\"office\", {action:\"verify\",path,render:true}) to see previews; pass output_dir to keep rendered PNGs, otherwise temporary preview files are removed after the call. After a change inspect affected pages with `action: \"render\"` (`pages: [2, 4]`). \
 (5) Apply at most 1-2 targeted fix passes before delivering. When available, use `artifact_publish` once per verified final workspace file. Include each final workspace-relative path in backticks in the reply. \
 Also supports `unpack` / `pack` for surgical OOXML template/comment/redline edits, `status` for runtime diagnostics, and `install_skills` to install `/docx`, `/pptx`, `/xlsx`, `/pdf` skills. \
 If the target file is already open in a document session, writing it with `run`/`pack` is refused; use the `doc_*` tools (doc_read/doc_apply/doc_save) instead. `verify`/`render`/`unpack` stay available for read-only inspection.";
@@ -119,21 +119,71 @@ fn check_read_allowed(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn attach_pngs(paths: &[String], multimodal: bool) -> Vec<Value> {
+impl Input {
+    fn wants_preview(&self) -> bool {
+        self.action == "render"
+            || self
+                .render
+                .unwrap_or_else(|| self.pages.as_ref().is_some_and(|pages| !pages.is_empty()))
+    }
+}
+
+// Preserve attachment indices, especially when a requested page is missing.
+// Stop at the first omission and tell the caller which previews to request.
+async fn attach_pngs(paths: &[String], multimodal: bool, zoomed: bool) -> Vec<Value> {
     if !multimodal {
         return Vec::new();
     }
     let mut blocks = Vec::new();
     for raw in paths.iter().take(MAX_ATTACHED_IMAGES) {
-        let p = Path::new(raw);
-        let Ok(meta) = std::fs::metadata(p) else {
-            continue;
+        let path = Path::new(raw);
+        let Ok(meta) = std::fs::metadata(path) else {
+            break;
         };
-        if let Some(Ok((_, block))) = crate::mentions::media_block(p, raw, meta.len()) {
+        if meta.len() > crate::mentions::MAX_IMAGE_BYTES {
+            let Some(block) = super::media::oversized_preview(path.to_owned(), !zoomed).await
+            else {
+                break;
+            };
             blocks.push(block);
+        } else if let Some(Ok((_, block))) = crate::mentions::media_block(path, raw, meta.len()) {
+            blocks.push(block);
+        } else {
+            break;
         }
     }
+    super::media::prepare(&mut blocks, !zoomed).await;
     blocks
+}
+
+/// Temporary render files are removed when the call ends. Replace their
+/// paths with a note: the previews themselves still travel as attachments,
+/// and only a caller-chosen output_dir keeps files the model can read later.
+fn scrub_ephemeral_previews(parsed: &mut Value, action: &str, images: usize, rendered: usize) {
+    if !parsed.is_object() {
+        return;
+    }
+    let target = if action == "render" {
+        &mut *parsed
+    } else {
+        &mut parsed["render"]
+    };
+    if let Some(object) = target.as_object_mut() {
+        object.remove("page_images");
+        object.remove("contact_sheets");
+        object.insert("previews".into(), json!(images));
+    }
+    parsed["preview_count"] = json!(images);
+    parsed["preview_generated"] = json!(rendered);
+    parsed["preview_ephemeral"] = json!(true);
+    let detail = if images < rendered {
+        format!("{images} of {rendered} preview(s)")
+    } else {
+        format!("{images} preview(s)")
+    };
+    parsed["preview_notice"] = json!(format!(
+        "{detail} returned as attachments of this result. Temporary render files were removed after this call: in code mode use showMedia(\"office\", ...) instead of reading paths, or pass `output_dir` to keep the PNGs."
+    ));
 }
 
 fn extract_string_array(value: Option<&Value>) -> Vec<String> {
@@ -170,7 +220,7 @@ impl Tool for OfficeTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["guide", "status", "setup", "run", "verify", "render", "unpack", "pack", "install_skills"],
+                    "enum": ["guide", "status", "manifest", "setup", "run", "verify", "render", "unpack", "pack", "install_skills"],
                     "description": "Operation to perform."
                 },
                 "format": {
@@ -213,7 +263,7 @@ impl Tool for OfficeTool {
                 },
                 "render": {
                     "type": "boolean",
-                    "description": "For verify: render pages/slides to PNGs + contact sheet (default true)."
+                    "description": "For verify: render pages/slides to PNGs + contact sheet (default false, enabled by explicit pages)."
                 },
                 "dpi": {
                     "type": "integer",
@@ -295,6 +345,17 @@ impl Tool for OfficeTool {
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
                 .clamp(5_000, MAX_TIMEOUT_MS),
         );
+        // P5 per-format rollout switches also gate the authoring tool (not
+        // just UI buttons): create/edit for run/pack, audit/preview for
+        // verify/render. Safe default keeps the existing behavior unless an
+        // admin disables the capability for the format.
+        if let Some(reason) = office_switch_block(
+            input.action.as_str(),
+            input.output_path.as_deref().or(input.path.as_deref()),
+            input.format.as_deref(),
+        ) {
+            return ToolOutput::error(reason);
+        }
 
         match input.action.as_str() {
             "guide" => {
@@ -319,6 +380,20 @@ impl Tool for OfficeTool {
                     .with_value(val),
                 Err(e) => ToolOutput::error(format!("office status failed: {e:#}")),
             },
+            "manifest" => {
+                // P5 offline deployment manifest: embedded kit files + digests
+                // + NOTICE + no runtime npm fetch. No network access.
+                let val = runtime::kit_manifest();
+                let verified = runtime::verify_kit().ok();
+                let mut out = val.clone();
+                if let Some(v) = verified
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.insert("materialized".into(), v);
+                }
+                ToolOutput::ok(serde_json::to_string_pretty(&out).unwrap_or_default())
+                    .with_value(out)
+            }
             "setup" => {
                 let py = input.install_python.unwrap_or(true);
                 let node = input.install_node.unwrap_or(true);
@@ -462,7 +537,7 @@ impl Tool for OfficeTool {
                     if do_recalc {
                         cli_args.push("--recalc".into());
                     }
-                    if input.render == Some(false) {
+                    if !input.wants_preview() {
                         cli_args.push("--no-render".into());
                     }
                 }
@@ -515,13 +590,14 @@ impl Tool for OfficeTool {
                     }
                 };
 
-                let parsed: Value = serde_json::from_str(res.stdout.trim()).unwrap_or_else(|_| {
-                    json!({
-                        "ok": res.exit_code == 0,
-                        "stdout": res.stdout.trim(),
-                        "stderr": res.stderr.trim(),
-                    })
-                });
+                let mut parsed: Value =
+                    serde_json::from_str(res.stdout.trim()).unwrap_or_else(|_| {
+                        json!({
+                            "ok": res.exit_code == 0,
+                            "stdout": res.stdout.trim(),
+                            "stderr": res.stderr.trim(),
+                        })
+                    });
 
                 // Prefer contact sheets when rendering whole document; attach zoomed pages when `pages` specified.
                 let render_obj = if input.action == "render" {
@@ -540,7 +616,29 @@ impl Tool for OfficeTool {
                         sheets
                     }
                 };
-                let images = attach_pngs(&image_paths, self.multimodal);
+                let images = attach_pngs(&image_paths, self.multimodal, requested_specific).await;
+                if !image_paths.is_empty() && parsed.is_object() {
+                    if temp_render_dir.is_some() {
+                        // The temporary PNGs are about to be removed; keep the
+                        // previews as attachments and never advertise dead paths.
+                        scrub_ephemeral_previews(
+                            &mut parsed,
+                            &input.action,
+                            images.len(),
+                            image_paths.len(),
+                        );
+                    } else {
+                        parsed["preview_count"] = json!(images.len());
+                        parsed["preview_generated"] = json!(image_paths.len());
+                        if images.len() < image_paths.len() {
+                            parsed["preview_notice"] = json!(format!(
+                                "Attached {} of {} previews. Use render with specific pages in smaller batches or lower dpi if needed.",
+                                images.len(),
+                                image_paths.len()
+                            ));
+                        }
+                    }
+                }
                 drop(temp_render_dir);
 
                 let ok = if input.action == "render" {
@@ -633,12 +731,70 @@ impl Tool for OfficeTool {
     }
 }
 
+/// Map an Office extension (or explicit format name) to a rollout format.
+fn rollout_format(
+    path: Option<&str>,
+    explicit: Option<&str>,
+) -> Option<harness_workspace::documents::DocumentFormat> {
+    use harness_workspace::documents::DocumentFormat;
+    let name = explicit
+        .map(str::to_ascii_lowercase)
+        .or_else(|| path.and_then(|path| path.rsplit('.').next().map(str::to_ascii_lowercase)))?;
+    match name.as_str() {
+        "pptx" | "ppt" | "slides" => Some(DocumentFormat::Pptx),
+        "xlsx" | "xls" | "sheets" => Some(DocumentFormat::Xlsx),
+        "docx" | "doc" | "word" => Some(DocumentFormat::Docx),
+        _ => None,
+    }
+}
+
+/// P5 rollout gate for the authoring tool. Returns an error message when the
+/// switch disables the requested capability for the target format.
+fn office_switch_block(action: &str, path: Option<&str>, format: Option<&str>) -> Option<String> {
+    use harness_workspace::documents::rollout::{Capability, OfficeSwitches, SwitchState};
+    let capability = match action {
+        "run" | "pack" => Capability::Edit,
+        "verify" => Capability::Audit,
+        "render" => Capability::Preview,
+        "unpack" | "guide" | "status" | "setup" | "install_skills" | "manifest" => return None,
+        _ => return None,
+    };
+    let format = rollout_format(path, format)?;
+    let switches = OfficeSwitches::from_env();
+    // Create is separately gated for new-file outputs.
+    if matches!(action, "run" | "pack") {
+        let create = switches.state(format, Capability::Create);
+        // Only refuse create when the output path does not yet exist and the
+        // format's create switch is disabled.
+        if matches!(create.state, SwitchState::Disabled)
+            && path.is_some_and(|p| !PathBuf::from(workdir::resolve(p)).exists())
+        {
+            return Some(format!(
+                "office {action} 被开关停用：{} 新建/生成未启用（{}）",
+                create.format, create.reason
+            ));
+        }
+    }
+    let switch = switches.state(format, capability);
+    match switch.state {
+        SwitchState::Disabled => Some(format!(
+            "office {action} 被开关停用：{} {} 已停用（{}）",
+            switch.format, switch.capability, switch.reason
+        )),
+        _ => None,
+    }
+}
+
 /// CLI subcommand: `harness office <status|setup|install-skills|verify <file>>`
 pub async fn manage(args: &[String]) -> Result<Vec<String>> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
     match sub {
         "status" => {
             let val = runtime::probe_status().await?;
+            Ok(vec![serde_json::to_string_pretty(&val)?])
+        }
+        "manifest" => {
+            let val = runtime::kit_manifest();
             Ok(vec![serde_json::to_string_pretty(&val)?])
         }
         "setup" => {
@@ -651,6 +807,42 @@ pub async fn manage(args: &[String]) -> Result<Vec<String>> {
             let mut lines = vec!["Installed Office skills:".to_string()];
             lines.extend(paths.into_iter().map(|p| format!("  {}", p.display())));
             Ok(lines)
+        }
+        "slides" => {
+            if args.len() != 3 || !args[2].to_ascii_lowercase().ends_with(".pptx") {
+                bail!("usage: harness office slides <deck.json> <new.pptx>");
+            }
+            let kit = runtime::ensure_kit()?;
+            let worker = kit.join("harness_office/slides.cjs");
+            let result = runtime::exec_with_timeout(
+                &runtime::resolve_node()?,
+                [worker.as_os_str(), std::ffi::OsStr::new("create"), args[1].as_ref(), args[2].as_ref()],
+                None, &[], Duration::from_secs(90),
+            ).await?;
+            if result.exit_code != 0 { bail!("{}", result.stderr.trim()); }
+            Ok(vec![result.stdout])
+        }
+        "diagnose" => {
+            let Some(file) = args.get(1) else {
+                bail!("usage: harness office diagnose <file.pptx> [--revision <sha256>]");
+            };
+            let bytes = std::fs::read(file)?;
+            let revision = args
+                .iter()
+                .position(|a| a == "--revision")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_else(|| {
+                    use sha2::Digest;
+                    format!("{:x}", sha2::Sha256::digest(&bytes))
+                });
+            let report = runtime::diagnose_slides(
+                bytes,
+                serde_json::json!({ "revision": revision }),
+                None,
+            )
+            .await?;
+            Ok(vec![serde_json::to_string_pretty(&report)?])
         }
         "verify" => {
             let Some(file) = args.get(1) else {
@@ -678,11 +870,55 @@ pub async fn manage(args: &[String]) -> Result<Vec<String>> {
             "  status                Inspect Python/Node Office packages and LibreOffice/Poppler".into(),
             "  setup                 Provision isolated ~/.harness/office Python venv & Node packages".into(),
             "  install-skills        Install docx/pptx/xlsx/pdf SKILL.md into ~/.harness/skills (--project for ./.harness/skills)".into(),
+            "  slides <deck.json> <new.pptx>  Build and audit a native GenOffice deck (outline/stage checks + review repairs)".into(),
+            "  diagnose <file.pptx>  Version-bound slide diagnosis (findings, structure, font status)".into(),
             "  verify <file>         Validate OOXML/formulas/geometry and render QA contact sheets".into(),
             "".into(),
             "MCP server:".into(),
             "  harness office-mcp    Run the stdio MCP server exposing all Office authoring & QA tools".into(),
         ]),
         other => bail!("unknown `harness office` subcommand `{other}` (run `harness office help`)"),
+    }
+}
+
+#[test]
+fn ephemeral_preview_paths_are_not_advertised() {
+    let mut parsed = json!({
+        "ok": true,
+        "render": {
+            "rendered": true,
+            "page_count": 2,
+            "page_images": ["/tmp/harness-office-qa-x/page-1.png", "/tmp/harness-office-qa-x/page-2.png"],
+            "contact_sheets": ["/tmp/harness-office-qa-x/contact_sheet_01.png"]
+        }
+    });
+    scrub_ephemeral_previews(&mut parsed, "verify", 1, 1);
+    assert!(parsed["render"].get("page_images").is_none());
+    assert!(parsed["render"].get("contact_sheets").is_none());
+    assert_eq!(parsed["render"]["previews"], json!(1));
+    assert_eq!(parsed["preview_count"], json!(1));
+    assert!(
+        parsed["preview_notice"]
+            .as_str()
+            .unwrap()
+            .contains("showMedia")
+    );
+    assert!(!parsed.to_string().contains("harness-office-qa-x"));
+}
+
+#[test]
+fn office_previews_require_an_explicit_request() {
+    for (v, expected) in [
+        (json!({"action":"verify"}), false),
+        (json!({"action":"verify","pages":[]}), false),
+        (json!({"action":"verify","pages":[1]}), true),
+        (json!({"action":"verify","pages":[1],"render":false}), false),
+        (json!({"action":"verify","render":true}), true),
+        (json!({"action":"render"}), true),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<Input>(v).unwrap().wants_preview(),
+            expected
+        );
     }
 }

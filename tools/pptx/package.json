@@ -1,0 +1,5 @@
+{
+  "name":"harness-pptx-build","private":true,
+  "scripts":{"build":"node build.mjs"},
+  "dependencies":{"esbuild":"0.28.2","jszip":"3.10.1","fast-xml-parser":"5.12.1","opentype.js":"2.0.0","bidi-js":"1.0.3","polygon-clipping":"0.15.7","utif2":"4.1.0"}
+}

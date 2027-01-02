@@ -251,20 +251,24 @@ def add_heading(doc: Document, text: str, level: int = 1, palette: Optional[Pale
     return p
 
 
-def add_body(doc: Document, text: str, bold_prefix: Optional[str] = None, space_after: float = 6.0):
+def add_body(doc: Document, text: str, bold_prefix: Optional[str] = None, space_after: float = 6.0, *, palette: Optional[Palette] = None):
     latin, cjk, _ = resolve_fonts()
     p = doc.add_paragraph()
     p.paragraph_format.space_after = Pt(space_after)
     if bold_prefix:
         b = p.add_run(bold_prefix)
         b.bold = True
+        if palette:
+            b.font.color.rgb = _rgb(palette.ink)
         set_element_fonts(b._r.get_or_add_rPr(), latin, cjk)
     r = p.add_run(text)
+    if palette:
+        r.font.color.rgb = _rgb(palette.ink)
     set_element_fonts(r._r.get_or_add_rPr(), latin, cjk)
     return p
 
 
-def add_bullets(doc: Document, items: Iterable[str], numbered: bool = False) -> None:
+def add_bullets(doc: Document, items: Iterable[str], numbered: bool = False, *, palette: Optional[Palette] = None) -> None:
     latin, cjk, _ = resolve_fonts()
     style_name = "List Number" if numbered else "List Bullet"
     for item in items:
@@ -273,6 +277,8 @@ def add_bullets(doc: Document, items: Iterable[str], numbered: bool = False) -> 
         p.paragraph_format.space_after = Pt(3)
         p.paragraph_format.line_spacing = 1.2
         r = p.add_run(str(item))
+        if palette:
+            r.font.color.rgb = _rgb(palette.ink)
         set_element_fonts(r._r.get_or_add_rPr(), latin, cjk)
 
 

@@ -1,0 +1,11 @@
+{
+  "name": "harness-xlsx-build",
+  "private": true,
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "jszip": "3.10.1",
+    "numfmt": "3.2.6",
+    "zod": "4.6.7"
+  }
+}

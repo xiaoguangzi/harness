@@ -1,0 +1,3643 @@
+{
+  "schema": "harness-office-p0-performance/1",
+  "generated_by": "node scripts/office-p0/bench-office.mjs",
+  "generated_at": "2026-12-30T02:26:44.141Z",
+  "methodology": "HTTP API against local harness --desktop with temp HOME/project; each iteration copies the fixture fresh, runs open -> preview -> edit -> save -> close -> reopen -> text. Per-iteration latency includes only the measured request, not process startup. Medians are warm; first_iteration.* keeps the cold numbers (LibreOffice/Node first call, temp dir creation). No desktop/Electron UI and no full test suite is run.",
+  "iterations_per_case": 5,
+  "harness_binary": {
+    "path": "target/debug/harness",
+    "bytes": 158427432,
+    "modified": "2026-12-30T02:25:08.460Z",
+    "sha256": "31d04adab510a9ca8c7656802f5d27ac52cfaa9f45cefa03d6c6a498d35b5473"
+  },
+  "environment": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "node": "v24.12.0",
+    "cwd": "/Users/guang/claude-guang/harness",
+    "harness_source_note": "binary built from working tree with uncommitted Office code (see git status in acceptance.md)"
+  },
+  "cases": {
+    "baseline-pptx": {
+      "fixture": "baseline/青禾图书馆延时开放试点.pptx",
+      "kind": "pptx",
+      "edit": "pptx",
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 8.1,
+          "median": 8.4,
+          "p95": 24.9,
+          "max": 24.9,
+          "samples": [
+            8.1,
+            8.2,
+            8.4,
+            8.6,
+            24.9
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 15.2,
+          "median": 17.2,
+          "p95": 18.2,
+          "max": 18.2,
+          "samples": [
+            15.2,
+            17.2,
+            17.2,
+            18.1,
+            18.2
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 3.9,
+          "median": 4.1,
+          "p95": 4.4,
+          "max": 4.4,
+          "samples": [
+            3.9,
+            4.1,
+            4.1,
+            4.1,
+            4.4
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 2.8,
+          "median": 3.3,
+          "p95": 3.4,
+          "max": 3.4,
+          "samples": [
+            2.8,
+            2.9,
+            3.3,
+            3.3,
+            3.4
+          ]
+        },
+        "edit": {
+          "n": 5,
+          "min": 19.2,
+          "median": 19.9,
+          "p95": 20.8,
+          "max": 20.8,
+          "samples": [
+            19.2,
+            19.7,
+            19.9,
+            20.3,
+            20.8
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "slides": {
+          "n": 5,
+          "min": 92.4,
+          "median": 92.6,
+          "p95": 94.3,
+          "max": 94.3,
+          "samples": [
+            92.4,
+            92.4,
+            92.6,
+            93.2,
+            94.3
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            61834
+          ]
+        },
+        "pdf": {
+          "n": 5,
+          "min": 1,
+          "median": 1.1,
+          "p95": 1121.4,
+          "max": 1121.4,
+          "samples": [
+            1,
+            1,
+            1.1,
+            1.2,
+            1121.4
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            108749
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 3.4,
+          "median": 3.8,
+          "p95": 4,
+          "max": 4,
+          "samples": [
+            3.4,
+            3.5,
+            3.8,
+            3.8,
+            4
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            1109
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 24.9,
+        "preview": {
+          "slides": 94.3,
+          "pdf": 1121.4,
+          "text": 3.8
+        },
+        "edit": 19.7,
+        "save": 18.1,
+        "reopen": 4.4
+      },
+      "edit_persisted_after_reopen": true,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 24.89504199999999,
+              "status": 200,
+              "doc_id": "c22252d135c4fdad988f823032907e97",
+              "blocks": 22,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772"
+            },
+            "preview": {
+              "slides": {
+                "ms": 94.30829100000001,
+                "status": 200,
+                "len": 61834,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 3.7687910000000215,
+                "status": 200,
+                "len": 1109,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 1121.444167,
+                "status": 200,
+                "len": 108749,
+                "fileType": "application/pdf"
+              }
+            },
+            "edit": {
+              "ms": 19.651916999999912,
+              "status": 200,
+              "kind": "set_shape_text",
+              "dirty": true,
+              "view_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "target": {
+                "kind": "set_shape_text",
+                "shape_id": 3,
+                "text": "青禾图书馆    试点提案（模拟案例）（P0 基准）"
+              }
+            },
+            "save": {
+              "ms": 18.067874999999958,
+              "status": 200,
+              "disk_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "bytes": 17017
+            },
+            "reopen": {
+              "ms": 4.36891700000001,
+              "status": 200,
+              "blocks": 22,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 3.2701670000001286,
+              "status": 200,
+              "len": 1124
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 8.235374999999976,
+              "status": 200,
+              "doc_id": "f1697cc53e65a4ca06ac2100bb9bb901",
+              "blocks": 22,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772"
+            },
+            "preview": {
+              "slides": {
+                "ms": 92.62804099999994,
+                "status": 200,
+                "len": 61834,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 3.4426670000000286,
+                "status": 200,
+                "len": 1109,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 1.0361669999999776,
+                "status": 200,
+                "len": 108749,
+                "fileType": "application/pdf"
+              }
+            },
+            "edit": {
+              "ms": 19.158416999999872,
+              "status": 200,
+              "kind": "set_shape_text",
+              "dirty": true,
+              "view_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "target": {
+                "kind": "set_shape_text",
+                "shape_id": 3,
+                "text": "青禾图书馆    试点提案（模拟案例）（P0 基准）"
+              }
+            },
+            "save": {
+              "ms": 18.215458000000126,
+              "status": 200,
+              "disk_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "bytes": 17017
+            },
+            "reopen": {
+              "ms": 4.14774999999986,
+              "status": 200,
+              "blocks": 22,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 3.2729589999999007,
+              "status": 200,
+              "len": 1124
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 8.440082999999959,
+              "status": 200,
+              "doc_id": "1a91456d75bfbc63e3631666730ce7e2",
+              "blocks": 22,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772"
+            },
+            "preview": {
+              "slides": {
+                "ms": 93.19266700000003,
+                "status": 200,
+                "len": 61834,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 3.508624999999938,
+                "status": 200,
+                "len": 1109,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 1.099375000000009,
+                "status": 200,
+                "len": 108749,
+                "fileType": "application/pdf"
+              }
+            },
+            "edit": {
+              "ms": 19.916332999999895,
+              "status": 200,
+              "kind": "set_shape_text",
+              "dirty": true,
+              "view_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "target": {
+                "kind": "set_shape_text",
+                "shape_id": 3,
+                "text": "青禾图书馆    试点提案（模拟案例）（P0 基准）"
+              }
+            },
+            "save": {
+              "ms": 17.19899999999984,
+              "status": 200,
+              "disk_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "bytes": 17017
+            },
+            "reopen": {
+              "ms": 3.876916000000165,
+              "status": 200,
+              "blocks": 22,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 3.3814169999998285,
+              "status": 200,
+              "len": 1124
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 8.554666999999881,
+              "status": 200,
+              "doc_id": "608496c3f48ae4cfee6321a3c1776979",
+              "blocks": 22,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772"
+            },
+            "preview": {
+              "slides": {
+                "ms": 92.35837500000002,
+                "status": 200,
+                "len": 61834,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 3.7775830000000497,
+                "status": 200,
+                "len": 1109,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 1.0244580000000951,
+                "status": 200,
+                "len": 108749,
+                "fileType": "application/pdf"
+              }
+            },
+            "edit": {
+              "ms": 20.779333999999835,
+              "status": 200,
+              "kind": "set_shape_text",
+              "dirty": true,
+              "view_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "target": {
+                "kind": "set_shape_text",
+                "shape_id": 3,
+                "text": "青禾图书馆    试点提案（模拟案例）（P0 基准）"
+              }
+            },
+            "save": {
+              "ms": 15.16599999999994,
+              "status": 200,
+              "disk_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "bytes": 17017
+            },
+            "reopen": {
+              "ms": 4.080124999999953,
+              "status": 200,
+              "blocks": 22,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 2.8737499999999727,
+              "status": 200,
+              "len": 1124
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 8.101208999999926,
+              "status": 200,
+              "doc_id": "e5d213928bfd16c35777158def715d10",
+              "blocks": 22,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772"
+            },
+            "preview": {
+              "slides": {
+                "ms": 92.44737499999997,
+                "status": 200,
+                "len": 61834,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 4.017749999999978,
+                "status": 200,
+                "len": 1109,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 1.2045000000000528,
+                "status": 200,
+                "len": 108749,
+                "fileType": "application/pdf"
+              }
+            },
+            "edit": {
+              "ms": 20.28233299999988,
+              "status": 200,
+              "kind": "set_shape_text",
+              "dirty": true,
+              "view_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "target": {
+                "kind": "set_shape_text",
+                "shape_id": 3,
+                "text": "青禾图书馆    试点提案（模拟案例）（P0 基准）"
+              }
+            },
+            "save": {
+              "ms": 17.202166999999918,
+              "status": 200,
+              "disk_revision": "ebd0c910e67273d9be16efc1b7858b8ef32d4efe7a88b5918a1e5308e5ac7c07",
+              "bytes": 17017
+            },
+            "reopen": {
+              "ms": 4.1261670000003505,
+              "status": 200,
+              "blocks": 22,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 2.8368329999998423,
+              "status": 200,
+              "len": 1124
+            }
+          },
+          "errors": []
+        }
+      ]
+    },
+    "baseline-xlsx": {
+      "fixture": "baseline/青禾试点.xlsx",
+      "kind": "xlsx",
+      "edit": "xlsx",
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 5.9,
+          "median": 6.2,
+          "p95": 7.9,
+          "max": 7.9,
+          "samples": [
+            5.9,
+            6.1,
+            6.2,
+            6.5,
+            7.9
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 14.1,
+          "median": 14.9,
+          "p95": 15.9,
+          "max": 15.9,
+          "samples": [
+            14.1,
+            14.3,
+            14.9,
+            15.2,
+            15.9
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 1.8,
+          "median": 2,
+          "p95": 2.3,
+          "max": 2.3,
+          "samples": [
+            1.8,
+            1.9,
+            2,
+            2.2,
+            2.3
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 1.3,
+          "median": 1.5,
+          "p95": 1.6,
+          "max": 1.6,
+          "samples": [
+            1.3,
+            1.5,
+            1.5,
+            1.6,
+            1.6
+          ]
+        },
+        "edit": {
+          "n": 5,
+          "min": 12.7,
+          "median": 14.5,
+          "p95": 16,
+          "max": 16,
+          "samples": [
+            12.7,
+            14.2,
+            14.5,
+            15,
+            16
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "pdf": {
+          "n": 5,
+          "min": 1.3,
+          "median": 1.4,
+          "p95": 1.8,
+          "max": 1.8,
+          "samples": [
+            1.3,
+            1.3,
+            1.4,
+            1.4,
+            1.8
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            450
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 1.2,
+          "median": 1.3,
+          "p95": 1.4,
+          "max": 1.4,
+          "samples": [
+            1.2,
+            1.3,
+            1.3,
+            1.4,
+            1.4
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            450
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 6.5,
+        "preview": {
+          "slides": null,
+          "pdf": 1.3,
+          "text": 1.2
+        },
+        "edit": 16,
+        "save": 15.9,
+        "reopen": 1.8
+      },
+      "edit_persisted_after_reopen": true,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 6.462666999999783,
+              "status": 200,
+              "doc_id": "4d3b4b29b7d540feb84342c116ba1681",
+              "blocks": 28,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1.310334000000239,
+                "status": 200,
+                "len": 450,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 1.1687080000001515,
+                "status": 200,
+                "len": 450,
+                "officeMode": "table"
+              }
+            },
+            "edit": {
+              "ms": 15.998374999999669,
+              "status": 200,
+              "kind": "set_cell",
+              "dirty": true,
+              "view_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "target": {
+                "kind": "set_cell",
+                "cell": "A1",
+                "value": "试点周次 P0",
+                "sheet": "到馆记录"
+              }
+            },
+            "save": {
+              "ms": 15.913708999999926,
+              "status": 200,
+              "disk_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "bytes": 5698
+            },
+            "reopen": {
+              "ms": 1.7857500000000073,
+              "status": 200,
+              "blocks": 28,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 1.2904170000001614,
+              "status": 200,
+              "len": 453
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 7.9074999999998,
+              "status": 200,
+              "doc_id": "02cd459ddd9dd484750d5d11933635ec",
+              "blocks": 28,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1.758708999999726,
+                "status": 200,
+                "len": 450,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 1.4271249999997053,
+                "status": 200,
+                "len": 450,
+                "officeMode": "table"
+              }
+            },
+            "edit": {
+              "ms": 14.980749999999716,
+              "status": 200,
+              "kind": "set_cell",
+              "dirty": true,
+              "view_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "target": {
+                "kind": "set_cell",
+                "cell": "A1",
+                "value": "试点周次 P0",
+                "sheet": "到馆记录"
+              }
+            },
+            "save": {
+              "ms": 14.949666000000434,
+              "status": 200,
+              "disk_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "bytes": 5698
+            },
+            "reopen": {
+              "ms": 1.8588339999996606,
+              "status": 200,
+              "blocks": 28,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 1.6166669999997794,
+              "status": 200,
+              "len": 453
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 6.249166999999943,
+              "status": 200,
+              "doc_id": "30dcec329cbc86a1677f8b97650c0640",
+              "blocks": 28,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1.3563749999998436,
+                "status": 200,
+                "len": 450,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 1.2680420000001504,
+                "status": 200,
+                "len": 450,
+                "officeMode": "table"
+              }
+            },
+            "edit": {
+              "ms": 14.528124999999818,
+              "status": 200,
+              "kind": "set_cell",
+              "dirty": true,
+              "view_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "target": {
+                "kind": "set_cell",
+                "cell": "A1",
+                "value": "试点周次 P0",
+                "sheet": "到馆记录"
+              }
+            },
+            "save": {
+              "ms": 14.308083000000352,
+              "status": 200,
+              "disk_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "bytes": 5698
+            },
+            "reopen": {
+              "ms": 2.2108750000002146,
+              "status": 200,
+              "blocks": 28,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 1.4731249999999818,
+              "status": 200,
+              "len": 453
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 6.1082500000002256,
+              "status": 200,
+              "doc_id": "12a66e8301a1057eb1df4ee8a86a3ade",
+              "blocks": 28,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1.329124999999749,
+                "status": 200,
+                "len": 450,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 1.3121250000003783,
+                "status": 200,
+                "len": 450,
+                "officeMode": "table"
+              }
+            },
+            "edit": {
+              "ms": 14.158374999999978,
+              "status": 200,
+              "kind": "set_cell",
+              "dirty": true,
+              "view_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "target": {
+                "kind": "set_cell",
+                "cell": "A1",
+                "value": "试点周次 P0",
+                "sheet": "到馆记录"
+              }
+            },
+            "save": {
+              "ms": 14.088624999999865,
+              "status": 200,
+              "disk_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "bytes": 5698
+            },
+            "reopen": {
+              "ms": 2.3040420000002086,
+              "status": 200,
+              "blocks": 28,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 1.5232080000000678,
+              "status": 200,
+              "len": 453
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 5.8586669999999685,
+              "status": 200,
+              "doc_id": "9c3cd553ffe55ede76bc7bf66589fbeb",
+              "blocks": 28,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1.3947920000000522,
+                "status": 200,
+                "len": 450,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 1.3552500000000691,
+                "status": 200,
+                "len": 450,
+                "officeMode": "table"
+              }
+            },
+            "edit": {
+              "ms": 12.719916999999896,
+              "status": 200,
+              "kind": "set_cell",
+              "dirty": true,
+              "view_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "target": {
+                "kind": "set_cell",
+                "cell": "A1",
+                "value": "试点周次 P0",
+                "sheet": "到馆记录"
+              }
+            },
+            "save": {
+              "ms": 15.201833000000079,
+              "status": 200,
+              "disk_revision": "a01bd93019c1f65249cfcc6b62f52805e703a5d7695a8ab6ed5c914bfea13bf7",
+              "bytes": 5698
+            },
+            "reopen": {
+              "ms": 1.9698330000001079,
+              "status": 200,
+              "blocks": 28,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 1.6241249999998217,
+              "status": 200,
+              "len": 453
+            }
+          },
+          "errors": []
+        }
+      ]
+    },
+    "baseline-docx": {
+      "fixture": "baseline/青禾试点.docx",
+      "kind": "docx",
+      "edit": "docx",
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 6.3,
+          "median": 9.4,
+          "p95": 12.2,
+          "max": 12.2,
+          "samples": [
+            6.3,
+            8,
+            9.4,
+            9.4,
+            12.2
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 16.5,
+          "median": 17.9,
+          "p95": 20,
+          "max": 20,
+          "samples": [
+            16.5,
+            17.1,
+            17.9,
+            19,
+            20
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 2.8,
+          "median": 3.1,
+          "p95": 3.2,
+          "max": 3.2,
+          "samples": [
+            2.8,
+            2.9,
+            3.1,
+            3.1,
+            3.2
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 18.6,
+          "median": 19,
+          "p95": 20,
+          "max": 20,
+          "samples": [
+            18.6,
+            18.9,
+            19,
+            19.5,
+            20
+          ]
+        },
+        "edit": {
+          "n": 5,
+          "min": 34.8,
+          "median": 36.3,
+          "p95": 37.6,
+          "max": 37.6,
+          "samples": [
+            34.8,
+            35.3,
+            36.3,
+            37.2,
+            37.6
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "pdf": {
+          "n": 5,
+          "min": 1.6,
+          "median": 1.7,
+          "p95": 1098.4,
+          "max": 1098.4,
+          "samples": [
+            1.6,
+            1.7,
+            1.7,
+            2.1,
+            1098.4
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            32923
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 18.3,
+          "median": 19,
+          "p95": 21.2,
+          "max": 21.2,
+          "samples": [
+            18.3,
+            18.8,
+            19,
+            20,
+            21.2
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            445
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 8,
+        "preview": {
+          "slides": null,
+          "pdf": 1098.4,
+          "text": 21.2
+        },
+        "edit": 37.6,
+        "save": 16.5,
+        "reopen": 3.1
+      },
+      "edit_persisted_after_reopen": true,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 7.979041999999936,
+              "status": 200,
+              "doc_id": "a8b2c4ded0bc6957517895f1233dc679",
+              "blocks": 14,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1098.413666,
+                "status": 200,
+                "len": 32923,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 21.2424589999996,
+                "status": 200,
+                "len": 445,
+                "officeMode": "text"
+              }
+            },
+            "edit": {
+              "ms": 37.64133299999958,
+              "status": 200,
+              "kind": "insert_paragraph",
+              "dirty": true,
+              "view_revision": "850015c0725585461c8afcce67564147c105f0b259f3c4f1f762c9d174c5d170",
+              "target": {
+                "kind": "insert_paragraph",
+                "text": "P0 性能基准段落 1"
+              }
+            },
+            "save": {
+              "ms": 16.46633299999985,
+              "status": 200,
+              "disk_revision": "850015c0725585461c8afcce67564147c105f0b259f3c4f1f762c9d174c5d170",
+              "bytes": 37155
+            },
+            "reopen": {
+              "ms": 3.1108330000001843,
+              "status": 200,
+              "blocks": 15,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 19.955291000000216,
+              "status": 200,
+              "len": 469
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 6.3120420000000195,
+              "status": 200,
+              "doc_id": "2a4db0eb457333969638cf405b5670e7",
+              "blocks": 14,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1.692916000000423,
+                "status": 200,
+                "len": 32923,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 18.98629200000005,
+                "status": 200,
+                "len": 445,
+                "officeMode": "text"
+              }
+            },
+            "edit": {
+              "ms": 35.300750000000335,
+              "status": 200,
+              "kind": "insert_paragraph",
+              "dirty": true,
+              "view_revision": "e2fa5e9e8a433a4d9247192644bafbd4be5bf6ba000d2d710ce8f83a64af53be",
+              "target": {
+                "kind": "insert_paragraph",
+                "text": "P0 性能基准段落 2"
+              }
+            },
+            "save": {
+              "ms": 18.95229100000006,
+              "status": 200,
+              "disk_revision": "e2fa5e9e8a433a4d9247192644bafbd4be5bf6ba000d2d710ce8f83a64af53be",
+              "bytes": 37155
+            },
+            "reopen": {
+              "ms": 2.856583000000228,
+              "status": 200,
+              "blocks": 15,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 19.50025000000005,
+              "status": 200,
+              "len": 469
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 9.36324999999988,
+              "status": 200,
+              "doc_id": "bd380e8a22236ad969abd51c5a73d1d1",
+              "blocks": 14,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1.7115420000000086,
+                "status": 200,
+                "len": 32923,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 18.757666999999856,
+                "status": 200,
+                "len": 445,
+                "officeMode": "text"
+              }
+            },
+            "edit": {
+              "ms": 37.17650000000003,
+              "status": 200,
+              "kind": "insert_paragraph",
+              "dirty": true,
+              "view_revision": "f1ed8bf2c94562fa3ec5c2a9bb180cc03a36e256344c2f70ae0af8b10a195dfd",
+              "target": {
+                "kind": "insert_paragraph",
+                "text": "P0 性能基准段落 3"
+              }
+            },
+            "save": {
+              "ms": 20.04066600000033,
+              "status": 200,
+              "disk_revision": "f1ed8bf2c94562fa3ec5c2a9bb180cc03a36e256344c2f70ae0af8b10a195dfd",
+              "bytes": 37155
+            },
+            "reopen": {
+              "ms": 3.137083999999959,
+              "status": 200,
+              "blocks": 15,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 18.936916999999994,
+              "status": 200,
+              "len": 469
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 9.37433400000009,
+              "status": 200,
+              "doc_id": "93def15ac4d950e29ea0ce358ac0147f",
+              "blocks": 14,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1.6402090000001408,
+                "status": 200,
+                "len": 32923,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 18.34970800000019,
+                "status": 200,
+                "len": 445,
+                "officeMode": "text"
+              }
+            },
+            "edit": {
+              "ms": 34.76250000000027,
+              "status": 200,
+              "kind": "insert_paragraph",
+              "dirty": true,
+              "view_revision": "3cf44c2837333536671024654867049a67eb285ebdb4f32af34b083b3f563cfe",
+              "target": {
+                "kind": "insert_paragraph",
+                "text": "P0 性能基准段落 4"
+              }
+            },
+            "save": {
+              "ms": 17.12429199999997,
+              "status": 200,
+              "disk_revision": "3cf44c2837333536671024654867049a67eb285ebdb4f32af34b083b3f563cfe",
+              "bytes": 37155
+            },
+            "reopen": {
+              "ms": 3.2094170000000304,
+              "status": 200,
+              "blocks": 15,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 18.970291999999972,
+              "status": 200,
+              "len": 469
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 12.241916000000401,
+              "status": 200,
+              "doc_id": "313a68d369c36b05d22fb44efc8ea5bc",
+              "blocks": 14,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 2.1031669999997575,
+                "status": 200,
+                "len": 32923,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 20.001792000000023,
+                "status": 200,
+                "len": 445,
+                "officeMode": "text"
+              }
+            },
+            "edit": {
+              "ms": 36.30441699999983,
+              "status": 200,
+              "kind": "insert_paragraph",
+              "dirty": true,
+              "view_revision": "42e634d06a00b79c8ff1d1ada4f9a18d4c2cf1ec9d0b701d3c700af926f823c8",
+              "target": {
+                "kind": "insert_paragraph",
+                "text": "P0 性能基准段落 5"
+              }
+            },
+            "save": {
+              "ms": 17.92504199999985,
+              "status": 200,
+              "disk_revision": "42e634d06a00b79c8ff1d1ada4f9a18d4c2cf1ec9d0b701d3c700af926f823c8",
+              "bytes": 37155
+            },
+            "reopen": {
+              "ms": 2.8069580000001224,
+              "status": 200,
+              "blocks": 15,
+              "persisted": true
+            },
+            "post_save_text": {
+              "ms": 18.568459000000075,
+              "status": 200,
+              "len": 469
+            }
+          },
+          "errors": []
+        }
+      ]
+    },
+    "blank-pptx": {
+      "fixture": "blank/pptx/blank.pptx",
+      "kind": "pptx",
+      "edit": null,
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 4.2,
+          "median": 5.5,
+          "p95": 5.8,
+          "max": 5.8,
+          "samples": [
+            4.2,
+            4.9,
+            5.5,
+            5.7,
+            5.8
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 5.2,
+          "median": 5.6,
+          "p95": 19.4,
+          "max": 19.4,
+          "samples": [
+            5.2,
+            5.5,
+            5.6,
+            7.2,
+            19.4
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 0.6,
+          "median": 0.6,
+          "p95": 0.9,
+          "max": 0.9,
+          "samples": [
+            0.6,
+            0.6,
+            0.6,
+            0.7,
+            0.9
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 0.6,
+          "median": 0.7,
+          "p95": 2.7,
+          "max": 2.7,
+          "samples": [
+            0.6,
+            0.7,
+            0.7,
+            0.8,
+            2.7
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "slides": {
+          "n": 5,
+          "min": 65.7,
+          "median": 69.2,
+          "p95": 81.5,
+          "max": 81.5,
+          "samples": [
+            65.7,
+            66.2,
+            69.2,
+            70.4,
+            81.5
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            126
+          ]
+        },
+        "pdf": {
+          "n": 5,
+          "min": 0.4,
+          "median": 0.4,
+          "p95": 1032.5,
+          "max": 1032.5,
+          "samples": [
+            0.4,
+            0.4,
+            0.4,
+            0.6,
+            1032.5
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            6640
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 1,
+          "median": 1.1,
+          "p95": 1.2,
+          "max": 1.2,
+          "samples": [
+            1,
+            1,
+            1.1,
+            1.2,
+            1.2
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            10
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 5.8,
+        "preview": {
+          "slides": 70.4,
+          "pdf": 1032.5,
+          "text": 1
+        },
+        "edit": null,
+        "save": 19.4,
+        "reopen": 0.7
+      },
+      "edit_persisted_after_reopen": null,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 5.824540999999954,
+              "status": 200,
+              "doc_id": "7e5474f3d15b92c7fabcb95f26433143",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e"
+            },
+            "preview": {
+              "slides": {
+                "ms": 70.43504200000007,
+                "status": 200,
+                "len": 126,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.0087499999999636,
+                "status": 200,
+                "len": 10,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 1032.5216669999995,
+                "status": 200,
+                "len": 6640,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 19.355458,
+              "status": 200,
+              "disk_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e",
+              "bytes": 1606
+            },
+            "reopen": {
+              "ms": 0.6715830000002825,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.7960419999999431,
+              "status": 200,
+              "len": 10
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 5.7234159999998155,
+              "status": 200,
+              "doc_id": "397f53c405f7c0b3b096d4b1fa809f7f",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e"
+            },
+            "preview": {
+              "slides": {
+                "ms": 81.52495799999997,
+                "status": 200,
+                "len": 126,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.0659999999998035,
+                "status": 200,
+                "len": 10,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 0.43387499999971624,
+                "status": 200,
+                "len": 6640,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 7.214249999999993,
+              "status": 200,
+              "disk_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e",
+              "bytes": 1606
+            },
+            "reopen": {
+              "ms": 0.9022500000000946,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 2.665208999999777,
+              "status": 200,
+              "len": 10
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 4.916583000000173,
+              "status": 200,
+              "doc_id": "0ba4fdf9c13fa9a876085eec8c5d2b3f",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e"
+            },
+            "preview": {
+              "slides": {
+                "ms": 69.15616599999976,
+                "status": 200,
+                "len": 126,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.0306250000003274,
+                "status": 200,
+                "len": 10,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 0.364875000000211,
+                "status": 200,
+                "len": 6640,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 5.19787499999984,
+              "status": 200,
+              "disk_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e",
+              "bytes": 1606
+            },
+            "reopen": {
+              "ms": 0.5631249999996726,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.6377920000004451,
+              "status": 200,
+              "len": 10
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 5.509500000000116,
+              "status": 200,
+              "doc_id": "b66a1205d9da931f3d2351173e249de4",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e"
+            },
+            "preview": {
+              "slides": {
+                "ms": 66.15483399999994,
+                "status": 200,
+                "len": 126,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.1888749999998254,
+                "status": 200,
+                "len": 10,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 0.6165420000006634,
+                "status": 200,
+                "len": 6640,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 5.503249999999753,
+              "status": 200,
+              "disk_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e",
+              "bytes": 1606
+            },
+            "reopen": {
+              "ms": 0.6117920000006052,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.6750839999995151,
+              "status": 200,
+              "len": 10
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 4.157749999999396,
+              "status": 200,
+              "doc_id": "09ece67a89f6724ceda558e5b2f137ae",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e"
+            },
+            "preview": {
+              "slides": {
+                "ms": 65.71895799999947,
+                "status": 200,
+                "len": 126,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.1677079999999478,
+                "status": 200,
+                "len": 10,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 0.43370800000047893,
+                "status": 200,
+                "len": 6640,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 5.560958000000028,
+              "status": 200,
+              "disk_revision": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e",
+              "bytes": 1606
+            },
+            "reopen": {
+              "ms": 0.5678749999997308,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.6667500000003201,
+              "status": 200,
+              "len": 10
+            }
+          },
+          "errors": []
+        }
+      ]
+    },
+    "blank-xlsx": {
+      "fixture": "blank/xlsx/blank.xlsx",
+      "kind": "xlsx",
+      "edit": null,
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 2.5,
+          "median": 4.4,
+          "p95": 5.6,
+          "max": 5.6,
+          "samples": [
+            2.5,
+            2.8,
+            4.4,
+            5.4,
+            5.6
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 3.5,
+          "median": 4.9,
+          "p95": 5.8,
+          "max": 5.8,
+          "samples": [
+            3.5,
+            3.8,
+            4.9,
+            5,
+            5.8
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 0.7,
+          "median": 0.7,
+          "p95": 0.8,
+          "max": 0.8,
+          "samples": [
+            0.7,
+            0.7,
+            0.7,
+            0.7,
+            0.8
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 0.6,
+          "median": 0.7,
+          "p95": 0.7,
+          "max": 0.7,
+          "samples": [
+            0.6,
+            0.6,
+            0.7,
+            0.7,
+            0.7
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "pdf": {
+          "n": 5,
+          "min": 0.6,
+          "median": 0.7,
+          "p95": 0.7,
+          "max": 0.7,
+          "samples": [
+            0.6,
+            0.6,
+            0.7,
+            0.7,
+            0.7
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            24
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 0.6,
+          "median": 0.6,
+          "p95": 0.7,
+          "max": 0.7,
+          "samples": [
+            0.6,
+            0.6,
+            0.6,
+            0.7,
+            0.7
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            24
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 5.6,
+        "preview": {
+          "slides": null,
+          "pdf": 0.7,
+          "text": 0.7
+        },
+        "edit": null,
+        "save": 5.8,
+        "reopen": 0.8
+      },
+      "edit_persisted_after_reopen": null,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 5.586790999999721,
+              "status": 200,
+              "doc_id": "a7c412b4cb5c74e1a7a2187ec85a1a65",
+              "blocks": 1,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.700832999999875,
+                "status": 200,
+                "len": 24,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.7336249999998472,
+                "status": 200,
+                "len": 24,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 5.76141699999971,
+              "status": 200,
+              "disk_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd",
+              "bytes": 1542
+            },
+            "reopen": {
+              "ms": 0.8173329999999623,
+              "status": 200,
+              "blocks": 1,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.6772080000000642,
+              "status": 200,
+              "len": 24
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 2.5479169999998703,
+              "status": 200,
+              "doc_id": "d2f74de7d79d51a4969ae1717166e0db",
+              "blocks": 1,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.5915420000001177,
+                "status": 200,
+                "len": 24,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.5882920000003651,
+                "status": 200,
+                "len": 24,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 3.8260840000002645,
+              "status": 200,
+              "disk_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd",
+              "bytes": 1542
+            },
+            "reopen": {
+              "ms": 0.710957999999664,
+              "status": 200,
+              "blocks": 1,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.658582999999453,
+              "status": 200,
+              "len": 24
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 2.7749170000006416,
+              "status": 200,
+              "doc_id": "548e45b2797926ab764760487b3f56e6",
+              "blocks": 1,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.7387500000004366,
+                "status": 200,
+                "len": 24,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.6297910000002958,
+                "status": 200,
+                "len": 24,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 4.988667000000532,
+              "status": 200,
+              "disk_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd",
+              "bytes": 1542
+            },
+            "reopen": {
+              "ms": 0.6780829999997877,
+              "status": 200,
+              "blocks": 1,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.6548339999999371,
+              "status": 200,
+              "len": 24
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 4.383875000000444,
+              "status": 200,
+              "doc_id": "d09c0cd2aa3d4575c5545233e8d2ffdc",
+              "blocks": 1,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.6195829999996931,
+                "status": 200,
+                "len": 24,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.6047919999991791,
+                "status": 200,
+                "len": 24,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 4.875750000000153,
+              "status": 200,
+              "disk_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd",
+              "bytes": 1542
+            },
+            "reopen": {
+              "ms": 0.6752919999998994,
+              "status": 200,
+              "blocks": 1,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.6277919999993173,
+              "status": 200,
+              "len": 24
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 5.429583000000093,
+              "status": 200,
+              "doc_id": "3187f1660c8f927232064ae05b2e5049",
+              "blocks": 1,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.6542080000008355,
+                "status": 200,
+                "len": 24,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.6937079999997877,
+                "status": 200,
+                "len": 24,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 3.530999999999949,
+              "status": 200,
+              "disk_revision": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd",
+              "bytes": 1542
+            },
+            "reopen": {
+              "ms": 0.7247919999999795,
+              "status": 200,
+              "blocks": 1,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.6453750000000582,
+              "status": 200,
+              "len": 24
+            }
+          },
+          "errors": []
+        }
+      ]
+    },
+    "blank-docx": {
+      "fixture": "blank/docx/blank.docx",
+      "kind": "docx",
+      "edit": null,
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 3.6,
+          "median": 5,
+          "p95": 5.5,
+          "max": 5.5,
+          "samples": [
+            3.6,
+            3.9,
+            5,
+            5.1,
+            5.5
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 3.4,
+          "median": 5.2,
+          "p95": 5.5,
+          "max": 5.5,
+          "samples": [
+            3.4,
+            5.2,
+            5.2,
+            5.3,
+            5.5
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 0.5,
+          "median": 0.6,
+          "p95": 0.6,
+          "max": 0.6,
+          "samples": [
+            0.5,
+            0.6,
+            0.6,
+            0.6,
+            0.6
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 0.5,
+          "median": 0.6,
+          "p95": 0.6,
+          "max": 0.6,
+          "samples": [
+            0.5,
+            0.5,
+            0.6,
+            0.6,
+            0.6
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "pdf": {
+          "n": 5,
+          "min": 0.3,
+          "median": 0.3,
+          "p95": 1167.8,
+          "max": 1167.8,
+          "samples": [
+            0.3,
+            0.3,
+            0.3,
+            0.3,
+            1167.8
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            6464
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 0.5,
+          "median": 0.5,
+          "p95": 0.9,
+          "max": 0.9,
+          "samples": [
+            0.5,
+            0.5,
+            0.5,
+            0.6,
+            0.9
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            0
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 5,
+        "preview": {
+          "slides": null,
+          "pdf": 1167.8,
+          "text": 0.9
+        },
+        "edit": null,
+        "save": 5.5,
+        "reopen": 0.6
+      },
+      "edit_persisted_after_reopen": null,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 5.048041999999441,
+              "status": 200,
+              "doc_id": "c7eca70a70f77ad49ce183bca5eb127d",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1167.803167,
+                "status": 200,
+                "len": 6464,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.8711659999999029,
+                "status": 200,
+                "len": 0,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 5.518333999999413,
+              "status": 200,
+              "disk_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73",
+              "bytes": 917
+            },
+            "reopen": {
+              "ms": 0.6264170000004015,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.5583329999999478,
+              "status": 200,
+              "len": 0
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 5.094542000000729,
+              "status": 200,
+              "doc_id": "4f2a9963a2c93d4738510716dee76a74",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.30600000000049477,
+                "status": 200,
+                "len": 6464,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.5524999999997817,
+                "status": 200,
+                "len": 0,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 5.277333999999428,
+              "status": 200,
+              "disk_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73",
+              "bytes": 917
+            },
+            "reopen": {
+              "ms": 0.5645839999997406,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.5301669999998921,
+              "status": 200,
+              "len": 0
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 3.6058750000001965,
+              "status": 200,
+              "doc_id": "149b34899fb98ea6a841befe4dd72a7e",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.3400000000001455,
+                "status": 200,
+                "len": 6464,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.5067500000004657,
+                "status": 200,
+                "len": 0,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 5.207416999999623,
+              "status": 200,
+              "disk_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73",
+              "bytes": 917
+            },
+            "reopen": {
+              "ms": 0.4635410000000775,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.5246669999996811,
+              "status": 200,
+              "len": 0
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 3.916667000000416,
+              "status": 200,
+              "doc_id": "c99c33b04d45065ff0e9d52e6b67cd66",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.27520800000002055,
+                "status": 200,
+                "len": 6464,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.4585000000006403,
+                "status": 200,
+                "len": 0,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 3.4315829999995913,
+              "status": 200,
+              "disk_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73",
+              "bytes": 917
+            },
+            "reopen": {
+              "ms": 0.5829169999997248,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.5737500000004729,
+              "status": 200,
+              "len": 0
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 5.455832999999984,
+              "status": 200,
+              "doc_id": "c480df4a6f8e98f1cf6c1949fc547cef",
+              "blocks": 0,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.27624999999989086,
+                "status": 200,
+                "len": 6464,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.49266699999952834,
+                "status": 200,
+                "len": 0,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 5.189583999999741,
+              "status": 200,
+              "disk_revision": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73",
+              "bytes": 917
+            },
+            "reopen": {
+              "ms": 0.5557909999997719,
+              "status": 200,
+              "blocks": 0,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.5705419999994774,
+              "status": 200,
+              "len": 0
+            }
+          },
+          "errors": []
+        }
+      ]
+    },
+    "edge-pptx-complex": {
+      "fixture": "edge/pptx/complex-text.pptx",
+      "kind": "pptx",
+      "edit": null,
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 4.3,
+          "median": 5.2,
+          "p95": 5.9,
+          "max": 5.9,
+          "samples": [
+            4.3,
+            4.5,
+            5.2,
+            5.3,
+            5.9
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 5.3,
+          "median": 5.8,
+          "p95": 6.4,
+          "max": 6.4,
+          "samples": [
+            5.3,
+            5.7,
+            5.8,
+            6,
+            6.4
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 0.8,
+          "median": 1,
+          "p95": 1.1,
+          "max": 1.1,
+          "samples": [
+            0.8,
+            0.8,
+            1,
+            1,
+            1.1
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 0.8,
+          "median": 0.9,
+          "p95": 0.9,
+          "max": 0.9,
+          "samples": [
+            0.8,
+            0.9,
+            0.9,
+            0.9,
+            0.9
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "slides": {
+          "n": 5,
+          "min": 70.2,
+          "median": 72.2,
+          "p95": 74,
+          "max": 74,
+          "samples": [
+            70.2,
+            70.8,
+            72.2,
+            73.2,
+            74
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            3755
+          ]
+        },
+        "pdf": {
+          "n": 5,
+          "min": 0.4,
+          "median": 0.5,
+          "p95": 1113.2,
+          "max": 1113.2,
+          "samples": [
+            0.4,
+            0.4,
+            0.5,
+            0.5,
+            1113.2
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            13659
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 1.1,
+          "median": 1.3,
+          "p95": 1.9,
+          "max": 1.9,
+          "samples": [
+            1.1,
+            1.1,
+            1.3,
+            1.3,
+            1.9
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            67
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 4.5,
+        "preview": {
+          "slides": 74,
+          "pdf": 1113.2,
+          "text": 1.1
+        },
+        "edit": null,
+        "save": 6.4,
+        "reopen": 1.1
+      },
+      "edit_persisted_after_reopen": null,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 4.460708999999952,
+              "status": 200,
+              "doc_id": "5f7afd184907426cf4a2f2e803b1e579",
+              "blocks": 3,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f"
+            },
+            "preview": {
+              "slides": {
+                "ms": 73.96641700000055,
+                "status": 200,
+                "len": 3755,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.13799999999992,
+                "status": 200,
+                "len": 67,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 1113.2290000000003,
+                "status": 200,
+                "len": 13659,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 6.447291000000405,
+              "status": 200,
+              "disk_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f",
+              "bytes": 1980
+            },
+            "reopen": {
+              "ms": 1.10620900000049,
+              "status": 200,
+              "blocks": 3,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.9412089999996169,
+              "status": 200,
+              "len": 67
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 5.212083999999777,
+              "status": 200,
+              "doc_id": "6dab6619799b31d5f0d9d80925df7581",
+              "blocks": 3,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f"
+            },
+            "preview": {
+              "slides": {
+                "ms": 73.22245800000019,
+                "status": 200,
+                "len": 3755,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.9097919999994701,
+                "status": 200,
+                "len": 67,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 0.5494580000004134,
+                "status": 200,
+                "len": 13659,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 5.339332999999897,
+              "status": 200,
+              "disk_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f",
+              "bytes": 1980
+            },
+            "reopen": {
+              "ms": 0.7874160000001211,
+              "status": 200,
+              "blocks": 3,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.8131249999996726,
+              "status": 200,
+              "len": 67
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 5.8634170000004815,
+              "status": 200,
+              "doc_id": "fda7b324a342a4eaabd29242c5b69bc0",
+              "blocks": 3,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f"
+            },
+            "preview": {
+              "slides": {
+                "ms": 72.1752919999999,
+                "status": 200,
+                "len": 3755,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.0503749999998035,
+                "status": 200,
+                "len": 67,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 0.4593750000003638,
+                "status": 200,
+                "len": 13659,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 6.018874999999753,
+              "status": 200,
+              "disk_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f",
+              "bytes": 1980
+            },
+            "reopen": {
+              "ms": 0.7961670000004233,
+              "status": 200,
+              "blocks": 3,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.9246249999996508,
+              "status": 200,
+              "len": 67
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 4.317791999999827,
+              "status": 200,
+              "doc_id": "3e7c8118e6ccf323a4ac4f0ad0f8a0b5",
+              "blocks": 3,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f"
+            },
+            "preview": {
+              "slides": {
+                "ms": 70.2182499999999,
+                "status": 200,
+                "len": 3755,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.2800000000006548,
+                "status": 200,
+                "len": 67,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 0.4210000000002765,
+                "status": 200,
+                "len": 13659,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 5.718916000001627,
+              "status": 200,
+              "disk_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f",
+              "bytes": 1980
+            },
+            "reopen": {
+              "ms": 0.9865829999998823,
+              "status": 200,
+              "blocks": 3,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.8530839999984892,
+              "status": 200,
+              "len": 67
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 5.273750000000291,
+              "status": 200,
+              "doc_id": "8f3a5ceaaab5a56858afeedcc6be5f43",
+              "blocks": 3,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f"
+            },
+            "preview": {
+              "slides": {
+                "ms": 70.75208399999974,
+                "status": 200,
+                "len": 3755,
+                "mime": "application/octet-stream",
+                "officeMode": "slides",
+                "fileType": null
+              },
+              "text": {
+                "ms": 1.3106669999997393,
+                "status": 200,
+                "len": 67,
+                "officeMode": "text"
+              },
+              "pdf": {
+                "ms": 0.40262500000062573,
+                "status": 200,
+                "len": 13659,
+                "fileType": "application/pdf"
+              }
+            },
+            "save": {
+              "ms": 5.798584000000119,
+              "status": 200,
+              "disk_revision": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f",
+              "bytes": 1980
+            },
+            "reopen": {
+              "ms": 0.9762919999993755,
+              "status": 200,
+              "blocks": 3,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.880209000000832,
+              "status": 200,
+              "len": 67
+            }
+          },
+          "errors": []
+        }
+      ]
+    },
+    "edge-xlsx-protected": {
+      "fixture": "edge/xlsx/unicode-protected-formulas.xlsx",
+      "kind": "xlsx",
+      "edit": null,
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 4.5,
+          "median": 5.5,
+          "p95": 6.3,
+          "max": 6.3,
+          "samples": [
+            4.5,
+            4.5,
+            5.5,
+            6,
+            6.3
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 4.5,
+          "median": 5.3,
+          "p95": 5.5,
+          "max": 5.5,
+          "samples": [
+            4.5,
+            5.2,
+            5.3,
+            5.5,
+            5.5
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 1.2,
+          "median": 1.3,
+          "p95": 1.4,
+          "max": 1.4,
+          "samples": [
+            1.2,
+            1.3,
+            1.3,
+            1.4,
+            1.4
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 0.8,
+          "median": 0.9,
+          "p95": 0.9,
+          "max": 0.9,
+          "samples": [
+            0.8,
+            0.8,
+            0.9,
+            0.9,
+            0.9
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "pdf": {
+          "n": 5,
+          "min": 0.8,
+          "median": 0.9,
+          "p95": 0.9,
+          "max": 0.9,
+          "samples": [
+            0.8,
+            0.8,
+            0.9,
+            0.9,
+            0.9
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            342
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 0.8,
+          "median": 0.8,
+          "p95": 1,
+          "max": 1,
+          "samples": [
+            0.8,
+            0.8,
+            0.8,
+            0.9,
+            1
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            342
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 6.3,
+        "preview": {
+          "slides": null,
+          "pdf": 0.9,
+          "text": 0.9
+        },
+        "edit": null,
+        "save": 5.5,
+        "reopen": 1.4
+      },
+      "edit_persisted_after_reopen": null,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 6.276750000000902,
+              "status": 200,
+              "doc_id": "4e6d28ae93d8404fd3fff4ff99baf7c5",
+              "blocks": 20,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.9455000000016298,
+                "status": 200,
+                "len": 342,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.8634999999994761,
+                "status": 200,
+                "len": 342,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 5.531417000000147,
+              "status": 200,
+              "disk_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202",
+              "bytes": 2588
+            },
+            "reopen": {
+              "ms": 1.4005830000005517,
+              "status": 200,
+              "blocks": 20,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.9278750000012224,
+              "status": 200,
+              "len": 342
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 6.038083999999799,
+              "status": 200,
+              "doc_id": "9e54580267a6cfeb826c97b5a52ec5ab",
+              "blocks": 20,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.884582999999111,
+                "status": 200,
+                "len": 342,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.8131670000002487,
+                "status": 200,
+                "len": 342,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 5.529624999999214,
+              "status": 200,
+              "disk_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202",
+              "bytes": 2588
+            },
+            "reopen": {
+              "ms": 1.2695839999996679,
+              "status": 200,
+              "blocks": 20,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.8474580000001879,
+              "status": 200,
+              "len": 342
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 5.497916000000259,
+              "status": 200,
+              "doc_id": "b0c348e7d855c3416c0b1a12e6771aaa",
+              "blocks": 20,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.902750000001106,
+                "status": 200,
+                "len": 342,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 1.0252920000002632,
+                "status": 200,
+                "len": 342,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 5.221833999999944,
+              "status": 200,
+              "disk_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202",
+              "bytes": 2588
+            },
+            "reopen": {
+              "ms": 1.3062079999999696,
+              "status": 200,
+              "blocks": 20,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.8965419999985897,
+              "status": 200,
+              "len": 342
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 4.497124999999869,
+              "status": 200,
+              "doc_id": "b17608dff573a23bca0d15c038fa7c2c",
+              "blocks": 20,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.8477920000004815,
+                "status": 200,
+                "len": 342,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.8013750000009168,
+                "status": 200,
+                "len": 342,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 4.501832999998442,
+              "status": 200,
+              "disk_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202",
+              "bytes": 2588
+            },
+            "reopen": {
+              "ms": 1.3606249999993452,
+              "status": 200,
+              "blocks": 20,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.8487499999991996,
+              "status": 200,
+              "len": 342
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 4.532333000001017,
+              "status": 200,
+              "doc_id": "4a62b6610bf46e6aef1365d6dd0a4dc9",
+              "blocks": 20,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.8427090000004682,
+                "status": 200,
+                "len": 342,
+                "mime": "application/octet-stream",
+                "officeMode": "table",
+                "fileType": "application/x-harness-office"
+              },
+              "text": {
+                "ms": 0.8389160000006086,
+                "status": 200,
+                "len": 342,
+                "officeMode": "table"
+              }
+            },
+            "save": {
+              "ms": 5.280207999998311,
+              "status": 200,
+              "disk_revision": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202",
+              "bytes": 2588
+            },
+            "reopen": {
+              "ms": 1.2067499999993743,
+              "status": 200,
+              "blocks": 20,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.8949169999996229,
+              "status": 200,
+              "len": 342
+            }
+          },
+          "errors": []
+        }
+      ]
+    },
+    "edge-docx-hyperlink": {
+      "fixture": "edge/docx/hyperlink-and-breaks.docx",
+      "kind": "docx",
+      "edit": null,
+      "iterations": 5,
+      "steps": {
+        "open": {
+          "n": 5,
+          "min": 4.1,
+          "median": 5.2,
+          "p95": 5.5,
+          "max": 5.5,
+          "samples": [
+            4.1,
+            4.6,
+            5.2,
+            5.3,
+            5.5
+          ]
+        },
+        "save": {
+          "n": 5,
+          "min": 3.9,
+          "median": 4.8,
+          "p95": 6.6,
+          "max": 6.6,
+          "samples": [
+            3.9,
+            3.9,
+            4.8,
+            5.1,
+            6.6
+          ]
+        },
+        "reopen": {
+          "n": 5,
+          "min": 0.7,
+          "median": 0.8,
+          "p95": 1,
+          "max": 1,
+          "samples": [
+            0.7,
+            0.7,
+            0.8,
+            0.9,
+            1
+          ]
+        },
+        "post_save_text": {
+          "n": 5,
+          "min": 0.5,
+          "median": 0.6,
+          "p95": 1.2,
+          "max": 1.2,
+          "samples": [
+            0.5,
+            0.6,
+            0.6,
+            0.6,
+            1.2
+          ]
+        }
+      },
+      "errors": [],
+      "preview": {
+        "pdf": {
+          "n": 5,
+          "min": 0.3,
+          "median": 0.4,
+          "p95": 1059.5,
+          "max": 1059.5,
+          "samples": [
+            0.3,
+            0.4,
+            0.4,
+            0.4,
+            1059.5
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            17792
+          ]
+        },
+        "text": {
+          "n": 5,
+          "min": 0.5,
+          "median": 0.6,
+          "p95": 0.9,
+          "max": 0.9,
+          "samples": [
+            0.5,
+            0.6,
+            0.6,
+            0.6,
+            0.9
+          ],
+          "statuses": [
+            200
+          ],
+          "bytes": [
+            100
+          ]
+        }
+      },
+      "first_iteration": {
+        "open": 5.5,
+        "preview": {
+          "slides": null,
+          "pdf": 1059.5,
+          "text": 0.9
+        },
+        "edit": null,
+        "save": 6.6,
+        "reopen": 0.9
+      },
+      "edit_persisted_after_reopen": null,
+      "runs": [
+        {
+          "iteration": 1,
+          "steps": {
+            "open": {
+              "ms": 5.483917000001384,
+              "status": 200,
+              "doc_id": "9ea32d70c77397acc99f78d786b2ea99",
+              "blocks": 6,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 1059.4962090000008,
+                "status": 200,
+                "len": 17792,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.9390829999993002,
+                "status": 200,
+                "len": 100,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 6.6380000000008295,
+              "status": 200,
+              "disk_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f",
+              "bytes": 1409
+            },
+            "reopen": {
+              "ms": 0.8820419999992737,
+              "status": 200,
+              "blocks": 6,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 1.1653750000004948,
+              "status": 200,
+              "len": 100
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 2,
+          "steps": {
+            "open": {
+              "ms": 5.248792000000321,
+              "status": 200,
+              "doc_id": "008a06c736aadef653d5726e997ff7f3",
+              "blocks": 6,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.37699999999858846,
+                "status": 200,
+                "len": 17792,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.6105840000000171,
+                "status": 200,
+                "len": 100,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 4.796999999998661,
+              "status": 200,
+              "disk_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f",
+              "bytes": 1409
+            },
+            "reopen": {
+              "ms": 0.7870839999995951,
+              "status": 200,
+              "blocks": 6,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.5657920000012382,
+              "status": 200,
+              "len": 100
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 3,
+          "steps": {
+            "open": {
+              "ms": 4.148624999999811,
+              "status": 200,
+              "doc_id": "1db3b03bc1d319cac2692a4ed102b49d",
+              "blocks": 6,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.3669580000005226,
+                "status": 200,
+                "len": 17792,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.625292000000627,
+                "status": 200,
+                "len": 100,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 3.856999999999971,
+              "status": 200,
+              "disk_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f",
+              "bytes": 1409
+            },
+            "reopen": {
+              "ms": 0.7413329999999405,
+              "status": 200,
+              "blocks": 6,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.5054170000003069,
+              "status": 200,
+              "len": 100
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 4,
+          "steps": {
+            "open": {
+              "ms": 4.610958000001119,
+              "status": 200,
+              "doc_id": "e03e55f617f831b13b2bf6c51be621a6",
+              "blocks": 6,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.35708299999896553,
+                "status": 200,
+                "len": 17792,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.5754999999990105,
+                "status": 200,
+                "len": 100,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 3.9390000000003056,
+              "status": 200,
+              "disk_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f",
+              "bytes": 1409
+            },
+            "reopen": {
+              "ms": 0.7353339999990567,
+              "status": 200,
+              "blocks": 6,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.5709999999999127,
+              "status": 200,
+              "len": 100
+            }
+          },
+          "errors": []
+        },
+        {
+          "iteration": 5,
+          "steps": {
+            "open": {
+              "ms": 5.320374999999331,
+              "status": 200,
+              "doc_id": "a1c704ddbf8c8d0add597f263ab4b04f",
+              "blocks": 6,
+              "read_only": false,
+              "backend": "rust",
+              "view_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f"
+            },
+            "preview": {
+              "pdf": {
+                "ms": 0.30245800000011513,
+                "status": 200,
+                "len": 17792,
+                "mime": "application/octet-stream",
+                "officeMode": "pdf",
+                "fileType": "application/pdf"
+              },
+              "text": {
+                "ms": 0.5317500000001019,
+                "status": 200,
+                "len": 100,
+                "officeMode": "text"
+              }
+            },
+            "save": {
+              "ms": 5.111000000000786,
+              "status": 200,
+              "disk_revision": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f",
+              "bytes": 1409
+            },
+            "reopen": {
+              "ms": 1.0251250000001164,
+              "status": 200,
+              "blocks": 6,
+              "persisted": null
+            },
+            "post_save_text": {
+              "ms": 0.6259590000008757,
+              "status": 200,
+              "len": 100
+            }
+          },
+          "errors": []
+        }
+      ]
+    }
+  }
+}

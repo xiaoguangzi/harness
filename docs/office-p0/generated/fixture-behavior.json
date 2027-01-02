@@ -1,0 +1,3725 @@
+{
+  "schema": "harness-office-p0-behavior/1",
+  "generated_by": "node scripts/office-p0/probe-behavior.mjs",
+  "generated_at": "2026-12-30T02:25:39.662Z",
+  "harness_binary": {
+    "path": "target/debug/harness",
+    "bytes": 158427432,
+    "modified": "2026-12-30T02:25:08.460Z",
+    "sha256": "31d04adab510a9ca8c7656802f5d27ac52cfaa9f45cefa03d6c6a498d35b5473"
+  },
+  "note": "Live HTTP behavior against the built binary; binary may predate P1 source edits. Times are single cold-ish requests, not benchmark samples (see performance-baseline.json).",
+  "fixtures": [
+    {
+      "path": "baseline/青禾图书馆延时开放试点.pptx",
+      "format": "pptx",
+      "category": "baseline",
+      "open": {
+        "status": 200,
+        "ms": 28.1,
+        "format": "pptx",
+        "doc_id": "e6d6b16c4c471b8a067e6913266d972b",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 22,
+        "editable": 22,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "幻灯片 1",
+            "text": "青禾图书馆    试点提案（模拟案例）",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 3
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "闭馆时间推迟两小时",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 4
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "每周三、周五开放至 21:00，试行四周",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 5
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "读者服务组    2026 年 12 月",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 6
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 4.6,
+        "len": 1109,
+        "officeMode": "text",
+        "preview": "## Slide 1\n青禾图书馆    试点提案（模拟案例）\n闭馆时间推迟两小时\n每周三、周五开放至 21:00，试行四周\n读者服务组    2026 年 12 月\n\n## Slide 2\n下班后，读者还能在馆里待多久？\n以一位 18:45 到馆的读者为例\n目前 19:00 闭馆\n15 分钟\n试点日 21:00 闭馆\n135 分钟\n晚到的读者可以参加一场 90 分钟的读书会，结束后"
+      },
+      "slides": {
+        "status": 200,
+        "ms": 108.9,
+        "pages": 4,
+        "complex_pages": 0,
+        "findings": [],
+        "nodes": 23,
+        "protected_text_nodes": 0,
+        "editable_nodes_with_id": 22
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1630.1,
+        "len": 108749,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "baseline/青禾试点.docx",
+      "format": "docx",
+      "category": "baseline",
+      "open": {
+        "status": 200,
+        "ms": 9.6,
+        "format": "docx",
+        "doc_id": "cf70c2ca67d9e2c701ce50e58b104510",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 14,
+        "editable": 14,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [],
+        "tables": [
+          0
+        ],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "段落 1",
+            "text": "青禾图书馆延时开放试点",
+            "editable": true,
+            "block_id": "p-7f0107c26e4b"
+          },
+          {
+            "label": "段落 2",
+            "text": "试点为期四周，每周三、周五延长开放至 21:00。",
+            "editable": true,
+            "block_id": "p-627bbd2de9ff"
+          },
+          {
+            "label": "段落 3",
+            "text": "一、开放安排",
+            "editable": true,
+            "block_id": "p-6ae6eb6055c7"
+          },
+          {
+            "label": "表格",
+            "text": "开放日",
+            "editable": true,
+            "block_id": "p-447d94fc1eaf"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 19.3,
+        "len": 445,
+        "officeMode": "text",
+        "preview": "# 青禾图书馆延时开放试点\n试点为期四周，每周三、周五延长开放至 21:00。\n# 一、开放安排\n| 开放日 | 开放时间 | 值班人数 |\n| --- | --- | --- |\n| 周三 | 18:00 – 21:00 | 2 人 |\n| 周五 | 18:00 – 21:00 | 3 人 |\n# 二、如何评估\n值班馆员记录每晚入馆人数、读者停留时长和新增工时。四周后，馆长将结合读者反馈与排"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1106.4,
+        "len": 32923,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "baseline/青禾试点.xlsx",
+      "format": "xlsx",
+      "category": "baseline",
+      "open": {
+        "status": 200,
+        "ms": 9,
+        "format": "xlsx",
+        "doc_id": "f78291026edb5d8d630683c73c7d64d9",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 28,
+        "editable": 24,
+        "readonly": 4,
+        "protected_sheets": [],
+        "sheets": [
+          "到馆记录",
+          "读者反馈"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 4,
+        "sample_blocks": [
+          {
+            "label": "工作表 1 · A1",
+            "text": "试点周次",
+            "editable": true,
+            "cell": "A1"
+          },
+          {
+            "label": "工作表 1 · B1",
+            "text": "周三到馆",
+            "editable": true,
+            "cell": "B1"
+          },
+          {
+            "label": "工作表 1 · C1",
+            "text": "周五到馆",
+            "editable": true,
+            "cell": "C1"
+          },
+          {
+            "label": "工作表 1 · D1",
+            "text": "合计人次",
+            "editable": true,
+            "cell": "D1"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 1.4,
+        "len": 450,
+        "officeMode": "table",
+        "preview": "## Sheet: 到馆记录\nA1: 试点周次\nB1: 周三到馆\nC1: 周五到馆\nD1: 合计人次\nE1: 值班工时\nF1: 备注\nA2: 第1周\nB2: 38\nC2: 29\nD2: =SUM(B2:C2) (no cached value)\nE2: 10\nF2: 正常\nA3: 第2周\nB3: 23\nC3: 31\nD3: =SUM(B3:C3) (no cached value)\nE3: 10\n"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1.3,
+        "len": 450,
+        "mime": "application/octet-stream",
+        "officeMode": "table",
+        "fileType": "application/x-harness-office",
+        "error": null
+      }
+    },
+    {
+      "path": "blank/docx/blank.docx",
+      "format": "docx",
+      "category": "blank",
+      "open": {
+        "status": 200,
+        "ms": 5.3,
+        "format": "docx",
+        "doc_id": "1713cdd5add35acbd2bdecc584fe9771",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 0,
+        "editable": 0,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": []
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.6,
+        "len": 0,
+        "officeMode": "text",
+        "preview": ""
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1048.8,
+        "len": 6464,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "blank/docx/single-empty-paragraph.docx",
+      "format": "docx",
+      "category": "blank",
+      "open": {
+        "status": 200,
+        "ms": 6.6,
+        "format": "docx",
+        "doc_id": "1b5e328f91c0433c30d6ae43bd93d7bb",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 1,
+        "editable": 1,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "段落 1",
+            "text": "",
+            "editable": true,
+            "block_id": "p-e3b0c44298fc"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.9,
+        "len": 0,
+        "officeMode": "text",
+        "preview": ""
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1096.3,
+        "len": 6464,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "blank/pptx/blank.pptx",
+      "format": "pptx",
+      "category": "blank",
+      "open": {
+        "status": 200,
+        "ms": 6.1,
+        "format": "pptx",
+        "doc_id": "ba2fffbe5932dba9d9ce493758735db8",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 0,
+        "editable": 0,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": []
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.9,
+        "len": 10,
+        "officeMode": "text",
+        "preview": "## Slide 1"
+      },
+      "slides": {
+        "status": 200,
+        "ms": 67.6,
+        "pages": 1,
+        "complex_pages": 0,
+        "findings": [],
+        "nodes": 0,
+        "protected_text_nodes": 0,
+        "editable_nodes_with_id": 0
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 882.8,
+        "len": 6640,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "blank/pptx/no-text-shapes.pptx",
+      "format": "pptx",
+      "category": "blank",
+      "open": {
+        "status": 200,
+        "ms": 7.2,
+        "format": "pptx",
+        "doc_id": "8cc54f191b6bfffd8dbaf5380450204b",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 0,
+        "editable": 0,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": []
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.9,
+        "len": 10,
+        "officeMode": "text",
+        "preview": "## Slide 1"
+      },
+      "slides": {
+        "status": 200,
+        "ms": 66.8,
+        "pages": 1,
+        "complex_pages": 0,
+        "findings": [],
+        "nodes": 1,
+        "protected_text_nodes": 0,
+        "editable_nodes_with_id": 1
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 936.7,
+        "len": 6920,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "blank/xlsx/blank-two-sheets.xlsx",
+      "format": "xlsx",
+      "category": "blank",
+      "open": {
+        "status": 200,
+        "ms": 6.3,
+        "format": "xlsx",
+        "doc_id": "ec79be6cb497a01c9c959174c9f0b990",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 2,
+        "editable": 1,
+        "readonly": 1,
+        "protected_sheets": [],
+        "sheets": [
+          "Sheet1",
+          "空表二"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "",
+            "text": "",
+            "editable": false
+          },
+          {
+            "label": "工作表 2 · A1",
+            "text": "首格",
+            "editable": true,
+            "cell": "A1"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.9,
+        "len": 56,
+        "officeMode": "table",
+        "preview": "## Sheet: Sheet1\n(empty)\n\n## Sheet: 空表二\nA1: 首格"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1.1,
+        "len": 56,
+        "mime": "application/octet-stream",
+        "officeMode": "table",
+        "fileType": "application/x-harness-office",
+        "error": null
+      }
+    },
+    {
+      "path": "blank/xlsx/blank.xlsx",
+      "format": "xlsx",
+      "category": "blank",
+      "open": {
+        "status": 200,
+        "ms": 4.5,
+        "format": "xlsx",
+        "doc_id": "418d137599f68df8c107aa49a5dbbc60",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 1,
+        "editable": 0,
+        "readonly": 1,
+        "protected_sheets": [],
+        "sheets": [
+          "Sheet1"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "",
+            "text": "",
+            "editable": false
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.8,
+        "len": 24,
+        "officeMode": "table",
+        "preview": "## Sheet: Sheet1\n(empty)"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 0.7,
+        "len": 24,
+        "mime": "application/octet-stream",
+        "officeMode": "table",
+        "fileType": "application/x-harness-office",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/docx/corrupt-part.docx",
+      "format": "docx",
+      "category": "edge",
+      "open": {
+        "status": 200,
+        "ms": 5.1,
+        "format": "docx",
+        "doc_id": "2f14650732727b1f90b6992a987a6c78",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 1,
+        "editable": 1,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "段落 1",
+            "text": "正文",
+            "editable": true,
+            "block_id": "p-d661c3d96d53"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.7,
+        "len": 6,
+        "officeMode": "text",
+        "preview": "正文"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1031.8,
+        "len": 8534,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/docx/deep-inline-and-sdt.docx",
+      "format": "docx",
+      "category": "edge",
+      "open": {
+        "status": 200,
+        "ms": 6.8,
+        "format": "docx",
+        "doc_id": "9571e65569bb8658eaa1909e297b9cb0",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 4,
+        "editable": 4,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "段落 1",
+            "text": "正文一",
+            "editable": true,
+            "block_id": "p-dd1d8983f7f1"
+          },
+          {
+            "label": "段落 2",
+            "text": "标题一",
+            "editable": true,
+            "block_id": "p-a4c2e1958cab"
+          },
+          {
+            "label": "段落 3",
+            "text": "内容控件段落",
+            "editable": true,
+            "block_id": "p-12a7a3470d6a"
+          },
+          {
+            "label": "段落 4",
+            "text": "尾部段落",
+            "editable": true,
+            "block_id": "p-238746abbe22"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.8,
+        "len": 53,
+        "officeMode": "text",
+        "preview": "正文一\n# 标题一\n内容控件段落\n尾部段落"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1053.7,
+        "len": 11524,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/docx/hyperlink-and-breaks.docx",
+      "format": "docx",
+      "category": "edge",
+      "open": {
+        "status": 200,
+        "ms": 7.6,
+        "format": "docx",
+        "doc_id": "21a20eeb11aa3e5f4f4feae673cae960",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 6,
+        "editable": 4,
+        "readonly": 2,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [],
+        "tables": [
+          0
+        ],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "段落 1",
+            "text": "前文链接",
+            "editable": false,
+            "block_id": "p-c3f62b16c4f1"
+          },
+          {
+            "label": "段落 2",
+            "text": "分页前分页后",
+            "editable": false,
+            "block_id": "p-0d2323bb51ce"
+          },
+          {
+            "label": "段落 3",
+            "text": "重复段落",
+            "editable": true,
+            "block_id": "p-26842d6d893c"
+          },
+          {
+            "label": "段落 4",
+            "text": "重复段落",
+            "editable": true,
+            "block_id": "p-26842d6d893c-2"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.7,
+        "len": 100,
+        "officeMode": "text",
+        "preview": "前文链接\n分页前\n分页后\n重复段落\n重复段落\n| 单元格A | 单元格B |\n| --- | --- |"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1089.5,
+        "len": 17792,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/pptx/chart-and-offslide.pptx",
+      "format": "pptx",
+      "category": "edge",
+      "open": {
+        "status": 200,
+        "ms": 8.6,
+        "format": "pptx",
+        "doc_id": "3427d41883dc7411d4c9be8031f3394d",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 2,
+        "editable": 2,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [
+          1
+        ],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "幻灯片 1",
+            "text": "客流与越界对象",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 2
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "页面外的对象",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 4
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 1.1,
+        "len": 51,
+        "officeMode": "text",
+        "preview": "## Slide 1\n客流与越界对象\n页面外的对象"
+      },
+      "slides": {
+        "status": 200,
+        "ms": 72.2,
+        "pages": 1,
+        "complex_pages": 1,
+        "findings": [
+          "off_slide"
+        ],
+        "nodes": 3,
+        "protected_text_nodes": 0,
+        "editable_nodes_with_id": 3
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1064,
+        "len": 10438,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/pptx/complex-text.pptx",
+      "format": "pptx",
+      "category": "edge",
+      "open": {
+        "status": 200,
+        "ms": 10,
+        "format": "pptx",
+        "doc_id": "8ea322b2727ce87ffb3283a23ba6a6f4",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 3,
+        "editable": 3,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [
+          1
+        ],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "幻灯片 1",
+            "text": "混合格式标题",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 2
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "组文本一",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 3
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "超出页面的文本框",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 4
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 1,
+        "len": 67,
+        "officeMode": "text",
+        "preview": "## Slide 1\n混合格式标题\n组文本一\n超出页面的文本框"
+      },
+      "slides": {
+        "status": 200,
+        "ms": 70.5,
+        "pages": 1,
+        "complex_pages": 0,
+        "findings": [
+          "off_slide"
+        ],
+        "nodes": 3,
+        "protected_text_nodes": 1,
+        "editable_nodes_with_id": 3
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1097.3,
+        "len": 13659,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/pptx/missing-xml-part.pptx",
+      "format": "pptx",
+      "category": "edge",
+      "open": {
+        "status": 400,
+        "ms": 0.6,
+        "code": "invalid_input",
+        "error": "an unknown namespace prefix 'r' at 1:922"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.9,
+        "len": 90,
+        "officeMode": null,
+        "preview": null
+      },
+      "slides": {
+        "status": 200,
+        "ms": 71.4,
+        "pages": 2,
+        "complex_pages": 1,
+        "findings": [],
+        "nodes": 3,
+        "protected_text_nodes": 0,
+        "editable_nodes_with_id": 3
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1071.4,
+        "len": 11141,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/xlsx/date1904.xlsx",
+      "format": "xlsx",
+      "category": "edge",
+      "open": {
+        "status": 200,
+        "ms": 9.2,
+        "format": "xlsx",
+        "doc_id": "1090df6096b18030817bf664c152e083",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 2,
+        "editable": 2,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "历史日期"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "工作表 1 · A1",
+            "text": "1",
+            "editable": true,
+            "cell": "A1"
+          },
+          {
+            "label": "工作表 1 · B1",
+            "text": "45291",
+            "editable": true,
+            "cell": "B1"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.8,
+        "len": 38,
+        "officeMode": "table",
+        "preview": "## Sheet: 历史日期\nA1: 1\nB1: 45291"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1.1,
+        "len": 38,
+        "mime": "application/octet-stream",
+        "officeMode": "table",
+        "fileType": "application/x-harness-office",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/xlsx/shared-string-missing.xlsx",
+      "format": "xlsx",
+      "category": "edge",
+      "open": {
+        "status": 400,
+        "ms": 0.6,
+        "code": "invalid_input",
+        "error": "无效的共享字符串"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.8,
+        "len": 39,
+        "officeMode": "table",
+        "preview": "## Sheet: Sheet1\nA1: [shared string #9]"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 0.7,
+        "len": 39,
+        "mime": "application/octet-stream",
+        "officeMode": "table",
+        "fileType": "application/x-harness-office",
+        "error": null
+      }
+    },
+    {
+      "path": "edge/xlsx/unicode-protected-formulas.xlsx",
+      "format": "xlsx",
+      "category": "edge",
+      "open": {
+        "status": 200,
+        "ms": 6.2,
+        "format": "xlsx",
+        "doc_id": "e619dba8eb15db55b758890b4e2bf75e",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 20,
+        "editable": 14,
+        "readonly": 6,
+        "protected_sheets": [
+          "Protected"
+        ],
+        "sheets": [
+          "数据 表",
+          "Protected"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 3,
+        "sample_blocks": [
+          {
+            "label": "工作表 1 · A1",
+            "text": "名称",
+            "editable": true,
+            "cell": "A1"
+          },
+          {
+            "label": "工作表 1 · B1",
+            "text": "值",
+            "editable": true,
+            "cell": "B1"
+          },
+          {
+            "label": "工作表 1 · C1",
+            "text": "前导零",
+            "editable": true,
+            "cell": "C1"
+          },
+          {
+            "label": "工作表 1 · D1",
+            "text": "团队与“排名”",
+            "editable": true,
+            "cell": "D1"
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 1,
+        "len": 342,
+        "officeMode": "table",
+        "preview": "## Sheet: 数据 表\nA1: 名称\nB1: 值\nC1: 前导零\nD1: 团队与“排名”\nA2: 项目A\nB2: 12.5\nC2: 00123\nD2: =SUM(B2:B5) (no cached value)\nA3: 项目B\nB3: 7\nC3: TRUE\nA4: 项目C\nB4: 0\nC4: #N/A\nA5 (merged A5:A5): 合计\nB5: =SUM(B2:B4) (no cac"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 0.9,
+        "len": 342,
+        "mime": "application/octet-stream",
+        "officeMode": "table",
+        "fileType": "application/x-harness-office",
+        "error": null
+      }
+    },
+    {
+      "path": "invalid/docx/missing-body-close.docx",
+      "format": "docx",
+      "category": "invalid",
+      "open": {
+        "status": 400,
+        "ms": 0.4,
+        "code": "invalid_input",
+        "error": "the root node was opened but never closed"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.5,
+        "len": 87,
+        "officeMode": null,
+        "preview": null
+      },
+      "default_content": {
+        "status": 400,
+        "ms": 985,
+        "len": 87,
+        "mime": "application/json",
+        "officeMode": null,
+        "fileType": null,
+        "error": "invalid XML in word/document.xml: the root node was opened but never closed"
+      }
+    },
+    {
+      "path": "invalid/docx/missing-document.docx",
+      "format": "docx",
+      "category": "invalid",
+      "open": {
+        "status": 400,
+        "ms": 0.6,
+        "code": "invalid_input",
+        "error": "未找到可编辑的文档内容"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.5,
+        "len": 79,
+        "officeMode": null,
+        "preview": null
+      },
+      "default_content": {
+        "status": 400,
+        "ms": 1098.6,
+        "len": 79,
+        "mime": "application/json",
+        "officeMode": null,
+        "fileType": null,
+        "error": "missing part word/document.xml: specified file not found in archive"
+      }
+    },
+    {
+      "path": "invalid/docx/not-a-zip.docx",
+      "format": "docx",
+      "category": "invalid",
+      "open": {
+        "status": 400,
+        "ms": 0.6,
+        "code": "invalid_input",
+        "error": "无效的 Office 压缩包"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "docx",
+          "backend": "rust",
+          "allowed_ops": [
+            "insert_paragraph",
+            "delete_paragraph",
+            "set_paragraph_style",
+            "set_run_format",
+            "set_table_cell",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 DOCX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.6,
+        "len": 105,
+        "officeMode": null,
+        "preview": null
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1101,
+        "len": 12039,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "invalid/pptx/broken-slide-xml.pptx",
+      "format": "pptx",
+      "category": "invalid",
+      "open": {
+        "status": 400,
+        "ms": 0.8,
+        "code": "invalid_input",
+        "error": "the root node was opened but never closed"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.8,
+        "len": 91,
+        "officeMode": null,
+        "preview": null
+      },
+      "slides": {
+        "status": 400,
+        "ms": 66.3,
+        "error": "PPT 画布无法加载，请使用排版预览"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 883.9,
+        "len": 6640,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "invalid/pptx/missing-content-types.pptx",
+      "format": "pptx",
+      "category": "invalid",
+      "open": {
+        "status": 200,
+        "ms": 9,
+        "format": "pptx",
+        "doc_id": "b670b23b0eec176aac4fb5f5305aa99b",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 1,
+        "editable": 1,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [
+          1
+        ],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "幻灯片 1",
+            "text": "ok",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 2
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 0.9,
+        "len": 13,
+        "officeMode": "text",
+        "preview": "## Slide 1\nok"
+      },
+      "slides": {
+        "status": 200,
+        "ms": 68.4,
+        "pages": 1,
+        "complex_pages": 0,
+        "findings": [],
+        "nodes": 1,
+        "protected_text_nodes": 0,
+        "editable_nodes_with_id": 1
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1043.2,
+        "len": 13,
+        "mime": "application/octet-stream",
+        "officeMode": "text",
+        "fileType": "application/x-harness-office",
+        "error": null
+      }
+    },
+    {
+      "path": "invalid/pptx/not-a-zip.pptx",
+      "format": "pptx",
+      "category": "invalid",
+      "open": {
+        "status": 400,
+        "ms": 0.8,
+        "code": "invalid_input",
+        "error": "无效的 Office 压缩包"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.8,
+        "len": 105,
+        "officeMode": null,
+        "preview": null
+      },
+      "slides": {
+        "status": 400,
+        "ms": 55.4,
+        "error": "PPT 画布无法加载，请使用排版预览"
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1055.1,
+        "len": 12810,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    },
+    {
+      "path": "invalid/xlsx/missing-workbook.xlsx",
+      "format": "xlsx",
+      "category": "invalid",
+      "open": {
+        "status": 200,
+        "ms": 9.1,
+        "format": "xlsx",
+        "doc_id": "e6f9ed545727551393a153a5ae6355f5",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 1,
+        "editable": 0,
+        "readonly": 1,
+        "protected_sheets": [],
+        "sheets": [
+          "1"
+        ],
+        "slides": [],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "",
+            "text": "",
+            "editable": false
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.5,
+        "len": 77,
+        "officeMode": null,
+        "preview": null
+      },
+      "default_content": {
+        "status": 400,
+        "ms": 0.5,
+        "len": 77,
+        "mime": "application/json",
+        "officeMode": null,
+        "fileType": null,
+        "error": "missing part xl/workbook.xml: specified file not found in archive"
+      }
+    },
+    {
+      "path": "invalid/xlsx/not-a-zip.xlsx",
+      "format": "xlsx",
+      "category": "invalid",
+      "open": {
+        "status": 400,
+        "ms": 0.3,
+        "code": "invalid_input",
+        "error": "无效的 Office 压缩包"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.4,
+        "len": 105,
+        "officeMode": null,
+        "preview": null
+      },
+      "default_content": {
+        "status": 400,
+        "ms": 0.4,
+        "len": 105,
+        "mime": "application/json",
+        "officeMode": null,
+        "fileType": null,
+        "error": "not a valid .xlsx archive (encrypted or corrupted?): invalid Zip archive: Could not find EOCD"
+      }
+    },
+    {
+      "path": "invalid/xlsx/truncated-sheet.xlsx",
+      "format": "xlsx",
+      "category": "invalid",
+      "open": {
+        "status": 400,
+        "ms": 0.5,
+        "code": "invalid_input",
+        "error": "the root node was opened but never closed"
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "xlsx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_cell",
+            "set_formula",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_shape_bounds",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 XLSX"
+            }
+          ]
+        }
+      },
+      "text": {
+        "status": 400,
+        "ms": 0.7,
+        "len": 94,
+        "officeMode": null,
+        "preview": null
+      },
+      "default_content": {
+        "status": 400,
+        "ms": 0.7,
+        "len": 94,
+        "mime": "application/json",
+        "officeMode": null,
+        "fileType": null,
+        "error": "invalid XML in xl/worksheets/sheet1.xml: the root node was opened but never closed"
+      }
+    },
+    {
+      "path": "supplemental/青禾-编辑验证.pptx",
+      "format": "pptx",
+      "category": "supplemental",
+      "open": {
+        "status": 200,
+        "ms": 8.8,
+        "format": "pptx",
+        "doc_id": "ef5faece78dd4e667cd99df22651ea7b",
+        "read_only": false,
+        "backend": "rust",
+        "read_only_reason": null,
+        "blocks": 22,
+        "editable": 22,
+        "readonly": 0,
+        "protected_sheets": [],
+        "sheets": [
+          "undefined"
+        ],
+        "slides": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "tables": [],
+        "formulas": 0,
+        "sample_blocks": [
+          {
+            "label": "幻灯片 1",
+            "text": "青禾图书馆    试点提案（模拟案例）",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 3
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "闭馆时间推迟两小时",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 4
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "每周三、周五开放至 21:00，试行四周",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 5
+          },
+          {
+            "label": "幻灯片 1",
+            "text": "读者服务组    2026 年 12 月",
+            "editable": true,
+            "slide": 1,
+            "shape_id": 6
+          }
+        ]
+      },
+      "inspect_path": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ],
+        "backend": "rust",
+        "read_only": false,
+        "read_only_reason": null,
+        "capabilities": {
+          "format": "pptx",
+          "backend": "rust",
+          "allowed_ops": [
+            "set_text",
+            "set_shape_bounds",
+            "replace_office_blocks"
+          ],
+          "unsupported_ops": [
+            {
+              "op": "set_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_formula",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "insert_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "delete_paragraph",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_paragraph_style",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_run_format",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "set_table_cell",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            },
+            {
+              "op": "replace_text",
+              "backend": "rust",
+              "reason": "该操作不适用于 PPTX"
+            }
+          ]
+        }
+      },
+      "inspect_doc": {
+        "status": 200,
+        "keys": [
+          "doc_id",
+          "path",
+          "format",
+          "backend",
+          "view_revision",
+          "disk_revision",
+          "capabilities",
+          "read_only",
+          "read_only_reason",
+          "engine",
+          "pending",
+          "history",
+          "can_undo",
+          "can_redo"
+        ]
+      },
+      "text": {
+        "status": 200,
+        "ms": 3,
+        "len": 1115,
+        "officeMode": "text",
+        "preview": "## Slide 1\n青禾图书馆    试点提案（模拟案例）\n闭馆时间推迟两小时\n每周三、周五开放至 21:00，试行四周\n读者服务组    2026 年 12 月\n\n## Slide 2\n下班后，读者还能在馆里待多久？\n以一位 18:45 到馆的读者为例\n目前 19:00 闭馆\n15 分钟\n试点日 21:00 闭馆\n135 分钟\n晚到的读者可以参加一场 90 分钟的读书会，结束后"
+      },
+      "slides": {
+        "status": 200,
+        "ms": 92.7,
+        "pages": 4,
+        "complex_pages": 0,
+        "findings": [],
+        "nodes": 23,
+        "protected_text_nodes": 0,
+        "editable_nodes_with_id": 22
+      },
+      "default_content": {
+        "status": 200,
+        "ms": 1142.1,
+        "len": 108506,
+        "mime": "application/octet-stream",
+        "officeMode": "pdf",
+        "fileType": "application/pdf",
+        "error": null
+      }
+    }
+  ]
+}

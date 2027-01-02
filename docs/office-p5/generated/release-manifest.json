@@ -1,0 +1,360 @@
+{
+  "schema": "harness-office-p5-release-manifest/1",
+  "generated_by": "node scripts/office-p5/release-check.mjs",
+  "harness_version": "0.1.0",
+  "upstream": {
+    "repo": "https://github.com/genspark-ai/genoffice",
+    "pinned_commit": "690a9710a6edd97536476c8cb89598fdbc6caa80",
+    "notice_policy": "GenOffice LICENSE/NOTICE + per-bundle NOTICE (genoffice.NOTICE, xlsx_gateway.NOTICE, docx_engine.NOTICE); ee distribution excluded."
+  },
+  "channels": {
+    "pptx": {
+      "format": "pptx",
+      "label": "PPTX / slides",
+      "status": "configured_offline_bundle",
+      "build_entry": "tools/pptx/build.mjs",
+      "build_command": "node tools/pptx/build.mjs /path/to/clean-genoffice",
+      "upstream": {
+        "repo": "https://github.com/genspark-ai/genoffice",
+        "pinned_commit": "690a9710a6edd97536476c8cb89598fdbc6caa80",
+        "license": "Apache-2.0 (see genoffice.NOTICE and channel NOTICE files)"
+      },
+      "sources": [
+        {
+          "path": "tools/pptx/build.mjs",
+          "exists": true,
+          "bytes": 3179,
+          "sha256": "7ab656b868ba2f667444bbb7aed924ae571e4d1e0b9703b7ae4003ac4a5429e8"
+        },
+        {
+          "path": "tools/pptx/package.json",
+          "exists": true,
+          "bytes": 256,
+          "sha256": "3bab9aff9070d70bd3c436e1624919073cacacc533e51e82626c63df7fcbfc80"
+        },
+        {
+          "path": "tools/pptx/package-lock.json",
+          "exists": true,
+          "bytes": 25024,
+          "sha256": "dcdbe97c55b95fdb13c95af49038789af3f5f570d8a6cde195ba59ea66942d73"
+        },
+        {
+          "path": "tools/pptx/README.md",
+          "exists": true,
+          "bytes": 2620,
+          "sha256": "ff0166a559764acf6a670be128a3e46fc63b9949a690711d54682d046925d108"
+        }
+      ],
+      "entrypoints": [
+        {
+          "name": "slides.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/slides.cjs",
+          "exists": true,
+          "bytes": 56588,
+          "sha256": "190b2cb1982401a3ba4a87b4fc16043745eef8c63d1fdebbd9209eb9028aa825"
+        }
+      ],
+      "bundles": [
+        {
+          "name": "genoffice.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/genoffice.cjs",
+          "exists": true,
+          "bytes": 1702071,
+          "sha256": "d799c8c2186cea19d56f2b65a97bb12cb7e3008a8c4b63b4c7ac287f4382489b"
+        },
+        {
+          "name": "slides.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/slides.cjs",
+          "exists": true,
+          "bytes": 56588,
+          "sha256": "190b2cb1982401a3ba4a87b4fc16043745eef8c63d1fdebbd9209eb9028aa825"
+        }
+      ],
+      "notices": [
+        {
+          "name": "genoffice.NOTICE",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/genoffice.NOTICE",
+          "exists": true,
+          "bytes": 107410,
+          "sha256": "63c439fbb3a4665997fa1d52ee6b5607f4b4b6610e443062c012b93ff59ad22b"
+        }
+      ],
+      "dependencies": {
+        "build_lock": {
+          "exists": true,
+          "hosts": [
+            "registry.npmjs.org"
+          ],
+          "private_or_non_http": []
+        },
+        "runtime_npm_fetch": false,
+        "runtime_private_registry": false
+      },
+      "offline_runtime_note": "内嵌 genoffice.cjs + 手写 slides.cjs；运行时不需要 npm；受限 Node 运行时缺失时保留旧 Rust 路径，画布预览回退文本/PDF 校样。",
+      "safe_degradation": "受限 Node 运行时缺失或开关未启用时，保留旧 Rust 写入/只读路径，界面明确显示降级原因（运行时缺失/开关停用），不静默切换写入器。"
+    },
+    "xlsx": {
+      "format": "xlsx",
+      "label": "XLSX / sheets",
+      "status": "configured_offline_bundle",
+      "build_entry": "tools/xlsx/build.mjs",
+      "build_command": "node tools/xlsx/build.mjs /path/to/clean-genoffice",
+      "upstream": {
+        "repo": "https://github.com/genspark-ai/genoffice",
+        "pinned_commit": "690a9710a6edd97536476c8cb89598fdbc6caa80",
+        "license": "Apache-2.0 (see genoffice.NOTICE and channel NOTICE files)"
+      },
+      "sources": [
+        {
+          "path": "tools/xlsx/build.mjs",
+          "exists": true,
+          "bytes": 3867,
+          "sha256": "5597628f5a90b72dc5f40f2957db1423c3fb462bb3d2476b1d68f1c69ec9f5fc"
+        },
+        {
+          "path": "tools/xlsx/package.json",
+          "exists": true,
+          "bytes": 213,
+          "sha256": "cd729e3ad85b5c9e13abc7cfd4f776ca7942d13748fbc96977c478dbc6ddf606"
+        },
+        {
+          "path": "tools/xlsx/package-lock.json",
+          "exists": true,
+          "bytes": 18984,
+          "sha256": "dbf0876692a918b72cd12d4ab0874ad573ff7f54d5c415e56d05e34de1fb62db"
+        },
+        {
+          "path": "tools/xlsx/README.md",
+          "exists": false
+        }
+      ],
+      "entrypoints": [
+        {
+          "name": "xlsx.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/xlsx.cjs",
+          "exists": true,
+          "bytes": 74320,
+          "sha256": "b53ce049222058ac98eaf3379669f59045cb1bdaa671035a2dc5ed838974ad0e"
+        }
+      ],
+      "bundles": [
+        {
+          "name": "xlsx_gateway.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/xlsx_gateway.cjs",
+          "exists": true,
+          "bytes": 914730,
+          "sha256": "49f1f53bf17f47ba5f16a52dccf6b75e0e6c373ee881dded8bc5a2915f9ea3c5"
+        },
+        {
+          "name": "xlsx.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/xlsx.cjs",
+          "exists": true,
+          "bytes": 74320,
+          "sha256": "b53ce049222058ac98eaf3379669f59045cb1bdaa671035a2dc5ed838974ad0e"
+        }
+      ],
+      "notices": [
+        {
+          "name": "xlsx_gateway.NOTICE",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/xlsx_gateway.NOTICE",
+          "exists": true,
+          "bytes": 51227,
+          "sha256": "3412a9a67fe5f201db119903ada254e74810c1717420ebd699de328a480bc60e"
+        },
+        {
+          "name": "genoffice.NOTICE",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/genoffice.NOTICE",
+          "exists": true,
+          "bytes": 107410,
+          "sha256": "63c439fbb3a4665997fa1d52ee6b5607f4b4b6610e443062c012b93ff59ad22b"
+        }
+      ],
+      "dependencies": {
+        "build_lock": {
+          "exists": true,
+          "hosts": [
+            "registry.npmjs.org"
+          ],
+          "private_or_non_http": []
+        },
+        "runtime_npm_fetch": false,
+        "runtime_private_registry": false
+      },
+      "offline_runtime_note": "内嵌 xlsx_gateway.cjs + 手写 xlsx.cjs；运行时不需要 npm；受限 Node 运行时缺失时保留旧 Rust 表格路径与 Univer/兜底网格只读查看。",
+      "safe_degradation": "受限 Node 运行时缺失或开关未启用时，保留旧 Rust 写入/只读路径，界面明确显示降级原因（运行时缺失/开关停用），不静默切换写入器。"
+    },
+    "docx": {
+      "format": "docx",
+      "label": "DOCX / docs",
+      "status": "configured_offline_bundle",
+      "build_entry": "tools/docx/build.mjs",
+      "build_command": "node tools/docx/build.mjs /path/to/clean-genoffice",
+      "upstream": {
+        "repo": "https://github.com/genspark-ai/genoffice",
+        "pinned_commit": "690a9710a6edd97536476c8cb89598fdbc6caa80",
+        "license": "Apache-2.0 (see genoffice.NOTICE and channel NOTICE files)"
+      },
+      "sources": [
+        {
+          "path": "tools/docx/build.mjs",
+          "exists": true,
+          "bytes": 3956,
+          "sha256": "3f3ae7b0820e740283abffb645295d0c2f6706ce707cca98eb93a8519d980214"
+        },
+        {
+          "path": "tools/docx/package.json",
+          "exists": true,
+          "bytes": 311,
+          "sha256": "e64fb26bceec07d06b47bdeb37f02817b662d0a0ca3c5d862397cba2adbed91b"
+        },
+        {
+          "path": "tools/docx/package-lock.json",
+          "exists": true,
+          "bytes": 25024,
+          "sha256": "a7479c1062727e063180937ecc03d89c7446548e2ee245310d6eb68d8edb2c5f"
+        },
+        {
+          "path": "tools/docx/README.md",
+          "exists": false
+        }
+      ],
+      "entrypoints": [
+        {
+          "name": "docx.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/docx.cjs",
+          "exists": true,
+          "bytes": 50890,
+          "sha256": "7e61af4ca26c33d69cc7938c2592ef412009b62034e126938569b2cdf9dcc899"
+        }
+      ],
+      "bundles": [
+        {
+          "name": "docx_engine.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/docx_engine.cjs",
+          "exists": true,
+          "bytes": 1416648,
+          "sha256": "69187eb0630d3f30fd736debc7a736c28391dbf1168312e7fb04c78f69ef962d"
+        },
+        {
+          "name": "docx.cjs",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/docx.cjs",
+          "exists": true,
+          "bytes": 50890,
+          "sha256": "7e61af4ca26c33d69cc7938c2592ef412009b62034e126938569b2cdf9dcc899"
+        }
+      ],
+      "notices": [
+        {
+          "name": "docx_engine.NOTICE",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/docx_engine.NOTICE",
+          "exists": true,
+          "bytes": 62338,
+          "sha256": "586d2a89fec86c72f2e4668c322b9811b681d677f549925e3ecfa8034ba5ce09"
+        },
+        {
+          "name": "genoffice.NOTICE",
+          "path": "crates/core/src/tools/office_author/kit/harness_office/genoffice.NOTICE",
+          "exists": true,
+          "bytes": 107410,
+          "sha256": "63c439fbb3a4665997fa1d52ee6b5607f4b4b6610e443062c012b93ff59ad22b"
+        }
+      ],
+      "dependencies": {
+        "build_lock": {
+          "exists": true,
+          "hosts": [
+            "registry.npmjs.org"
+          ],
+          "private_or_non_http": []
+        },
+        "runtime_npm_fetch": false,
+        "runtime_private_registry": false
+      },
+      "offline_runtime_note": "内嵌 docx_engine.cjs + 手写 docx.cjs；运行时不需要 npm；受限 Node 运行时缺失时连续富文本编辑器回退旧版按段编辑器与 Rust 写入路径。",
+      "safe_degradation": "受限 Node 运行时缺失或开关未启用时，保留旧 Rust 写入/只读路径，界面明确显示降级原因（运行时缺失/开关停用），不静默切换写入器。"
+    }
+  },
+  "offline": {
+    "runtime_npm_fetch": false,
+    "runtime_private_registry": false,
+    "pnpm_lock_hosts": [],
+    "pnpm_lock_only_npmjs": true,
+    "note": "Office 运行时只加载 Rust 内嵌的 JS bundle；不访问 npm/私有源。`office(action='setup')` 是用户显式触发的可选开发环境准备，不属于运行时依赖。"
+  },
+  "sample_pool": {
+    "schema": "harness-office-p0-fixtures/1",
+    "counts": {
+      "total": 28,
+      "by_category": {
+        "baseline": 3,
+        "blank": 6,
+        "edge": 9,
+        "invalid": 9,
+        "supplemental": 1
+      }
+    },
+    "p5_supplemental": {
+      "schema": "harness-office-p5-fixtures/1",
+      "total": 2,
+      "files": [
+        "xlsx/青禾试点-P5-混合单位.xlsx",
+        "docx/青禾试点-P5-混合文本.docx"
+      ]
+    },
+    "by_format": {
+      "pptx": {
+        "total": 10,
+        "baseline": 1,
+        "blank": 2,
+        "edge": 3,
+        "invalid": 3,
+        "supplemental": 1
+      },
+      "docx": {
+        "total": 10,
+        "baseline": 1,
+        "blank": 2,
+        "edge": 3,
+        "invalid": 3,
+        "supplemental": 1
+      },
+      "xlsx": {
+        "total": 10,
+        "baseline": 1,
+        "blank": 2,
+        "edge": 3,
+        "invalid": 3,
+        "supplemental": 1
+      }
+    },
+    "baseline_pins": {
+      "baseline/青禾图书馆延时开放试点.pptx": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772",
+      "baseline/青禾试点.xlsx": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610",
+      "baseline/青禾试点.docx": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1"
+    },
+    "reproducible_scripts": [
+      "python3 scripts/office-p0/generate_fixtures.py (fixed ZIP timestamp; existing fixtures not regenerated)",
+      "python3 scripts/office-p5/generate-fixtures.py (P5 supplemental only; P0 fixtures untouched)"
+    ],
+    "note": "真实 Microsoft Office 校验未执行（未验证）；LibreOffice 校样只读，不写回原件。"
+  },
+  "preflight": {
+    "tests_run": false,
+    "real_office_verified": false,
+    "real_office_status": "未验证（无真实 Microsoft Office 环境；不得声称已通过真实 Office 验证）",
+    "libreoffice_proof": "仅只读校样（PDF/PNG 对照），永不写回原件",
+    "checked_at": "2026-12-30T09:41:03.948Z",
+    "checks": {
+      "passed": true,
+      "failures": [],
+      "warnings": []
+    }
+  },
+  "p0_build_manifest": {
+    "path": "docs/office-p0/generated/build-and-dependencies.json",
+    "schema": "harness-office-p0-build/1",
+    "pinned_commit": "690a9710a6edd97536476c8cb89598fdbc6caa80",
+    "pinned_commit_matches": true,
+    "sha256": "36d8d4b016dcb7b6c79b0dcf9c73b67c8cf9b71febb4bc107d7c822587bd849a"
+  }
+}

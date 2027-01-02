@@ -1,0 +1,657 @@
+{
+  "schema": "harness-office-p0-fixtures/1",
+  "generated_by": "node scripts/office-p0/build-fixtures-manifest.mjs",
+  "fixture_root": "tests/fixtures/office-p0",
+  "counts": {
+    "total": 28,
+    "by_category": {
+      "baseline": 3,
+      "blank": 6,
+      "edge": 9,
+      "invalid": 9,
+      "supplemental": 1
+    }
+  },
+  "baseline_sha256": {
+    "baseline/青禾图书馆延时开放试点.pptx": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772",
+    "baseline/青禾试点.xlsx": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610",
+    "baseline/青禾试点.docx": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1"
+  },
+  "baseline_origins": {
+    "baseline/青禾图书馆延时开放试点.pptx": "/Users/guang/.codex/visualizations/2026/12/30/01a2c462-7134-77a0-8426-001d7c549b02/青禾图书馆延时开放试点.pptx",
+    "baseline/青禾试点.xlsx": "/Users/guang/.codex/visualizations/2026/12/30/01a2c462-7134-77a0-8426-001d7c549b02/青禾试点.xlsx",
+    "baseline/青禾试点.docx": "/Users/guang/.codex/visualizations/2026/12/30/01a2c462-7134-77a0-8426-001d7c549b02/青禾试点.docx"
+  },
+  "supplemental_sha256": {
+    "supplemental/青禾-编辑验证.pptx": "b728e71d1efd18dadedcf4fb0f1871d639967f7364c809d0dc380cc670272377"
+  },
+  "files": [
+    {
+      "path": "baseline/青禾图书馆延时开放试点.pptx",
+      "format": "pptx",
+      "category": "baseline",
+      "bytes": 17006,
+      "sha256": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772",
+      "title": "青禾图书馆延时开放试点（4 页 PPT 基线）",
+      "provenance": {
+        "kind": "copied_from_plan",
+        "origin": "/Users/guang/.codex/visualizations/2026/12/30/01a2c462-7134-77a0-8426-001d7c549b02/青禾图书馆延时开放试点.pptx",
+        "copied_unmodified": true
+      },
+      "baseline_expected_sha256": "db2ed349ce6ffc48b7b1240a140c66a9d81aa4eb82f792714f87506c543c1772",
+      "notes": "青禾 PPT 基线：第 4 页标题与“人力成本”段是 P2 验收目标。",
+      "expected": null
+    },
+    {
+      "path": "baseline/青禾试点.docx",
+      "format": "docx",
+      "category": "baseline",
+      "bytes": 37130,
+      "sha256": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1",
+      "title": "青禾试点（Word 基线）",
+      "provenance": {
+        "kind": "copied_from_plan",
+        "origin": "/Users/guang/.codex/visualizations/2026/12/30/01a2c462-7134-77a0-8426-001d7c549b02/青禾试点.docx",
+        "copied_unmodified": true
+      },
+      "baseline_expected_sha256": "6f1a1507df79c51f825b6df9cde538f9bc9949a15083d9a358c884562962cfe1",
+      "notes": "含“21:00”待加粗段落、评估段与值班表格。",
+      "expected": null
+    },
+    {
+      "path": "baseline/青禾试点.xlsx",
+      "format": "xlsx",
+      "category": "baseline",
+      "bytes": 5683,
+      "sha256": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610",
+      "title": "青禾试点（Excel 基线）",
+      "provenance": {
+        "kind": "copied_from_plan",
+        "origin": "/Users/guang/.codex/visualizations/2026/12/30/01a2c462-7134-77a0-8426-001d7c549b02/青禾试点.xlsx",
+        "copied_unmodified": true
+      },
+      "baseline_expected_sha256": "eccabe920325178a7992cea8f392e54611d83d1bd6629d1da7b8d93f99dde610",
+      "notes": "B2=38 C2=29 D2=SUM(B2:C2)，缓存值 67；改 B2=40 后目标 69（当前不重算）。",
+      "expected": null
+    },
+    {
+      "path": "blank/docx/blank.docx",
+      "format": "docx",
+      "category": "blank",
+      "bytes": 917,
+      "sha256": "746e0dddb8761ade729201cc6b99bb11a68eecde1fe5c5f5bd245ff591a0ca73",
+      "title": "空白文档（仅 sectPr）",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "空白文档（仅 sectPr）",
+        "open": 200,
+        "blocks": 0,
+        "unique_paragraph": false
+      }
+    },
+    {
+      "path": "blank/docx/single-empty-paragraph.docx",
+      "format": "docx",
+      "category": "blank",
+      "bytes": 920,
+      "sha256": "d84ceca9a217c4c35d4e7f78eabf96e5b5ba1fbe1f2ff54d7e1625e0c3101d01",
+      "title": "单空段落",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "单空段落",
+        "open": 200,
+        "blocks": 1,
+        "unique_paragraph": true
+      }
+    },
+    {
+      "path": "blank/pptx/blank.pptx",
+      "format": "pptx",
+      "category": "blank",
+      "bytes": 1606,
+      "sha256": "2fee9539cd940b503a62a0adfc990a5de25942bf0bc291ba5ac858e3b8145d3e",
+      "title": "空白 PPT（0 形状）",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "空白 PPT（0 形状）",
+        "open": 200,
+        "blocks": 0,
+        "slides_pages": 1,
+        "slides_nodes": 0,
+        "unique_editable_shape": false
+      }
+    },
+    {
+      "path": "blank/pptx/no-text-shapes.pptx",
+      "format": "pptx",
+      "category": "blank",
+      "bytes": 1725,
+      "sha256": "3569e1dc4443fc8c1f1b58ffb6326744a9a64dacb4205b7fbd2460393db4fc05",
+      "title": "仅无文本框形状",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "仅无文本框形状",
+        "open": 200,
+        "blocks": 0,
+        "slides_pages": 1,
+        "slides_nodes": 1,
+        "unique_editable_shape": false
+      }
+    },
+    {
+      "path": "blank/xlsx/blank-two-sheets.xlsx",
+      "format": "xlsx",
+      "category": "blank",
+      "bytes": 1898,
+      "sha256": "6b51337f5e2eb5e5c673013ea7943dd7bdf05ae08a96dc7ec51ca1aac5f602d6",
+      "title": "双空表",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "第一表为空表骨架，第二表 A1=首格",
+      "expected": {
+        "observed": true,
+        "scenario": "双空表",
+        "open": 200,
+        "blocks": 2,
+        "note": "第一表为空表骨架，第二表 A1=首格",
+        "unique_editable_cell": false
+      }
+    },
+    {
+      "path": "blank/xlsx/blank.xlsx",
+      "format": "xlsx",
+      "category": "blank",
+      "bytes": 1542,
+      "sha256": "5760fb286cb5aa0cdb438b888c054019ad5d5f1a8154bd08b9f8d4a86c08bdbd",
+      "title": "空白薄（1 空表）",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "空表骨架 block editable=false,label 空",
+      "expected": {
+        "observed": true,
+        "scenario": "空白薄（1 空表）",
+        "open": 200,
+        "blocks": 1,
+        "note": "空表骨架 block editable=false,label 空",
+        "unique_editable_cell": false
+      }
+    },
+    {
+      "path": "edge/docx/corrupt-part.docx",
+      "format": "docx",
+      "category": "edge",
+      "bytes": 1072,
+      "sha256": "9436ae0a1e8bf23a1262b752da39df850943e8d895dbe444843fb7c4aa933896",
+      "title": "styles.xml 损坏（正文完好）",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "只解析 word/document.xml，不因 styles.xml 失败；样式渲染降级未验证",
+      "expected": {
+        "observed": true,
+        "scenario": "styles.xml 损坏（正文完好）",
+        "open": 200,
+        "blocks": 1,
+        "note": "只解析 word/document.xml，不因 styles.xml 失败；样式渲染降级未验证"
+      }
+    },
+    {
+      "path": "edge/docx/deep-inline-and-sdt.docx",
+      "format": "docx",
+      "category": "edge",
+      "bytes": 1342,
+      "sha256": "9c00566fe3e0ad8c14676c1803828b61c330c71c4394cf32866e03164eb0c9ef",
+      "title": "sdt/域/多 run 内联",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "sdt 内容可读，域/修订等结构不支持编辑",
+      "expected": {
+        "observed": true,
+        "scenario": "sdt/域/多 run 内联",
+        "open": 200,
+        "blocks": 4,
+        "note": "sdt 内容可读，域/修订等结构不支持编辑"
+      }
+    },
+    {
+      "path": "edge/docx/hyperlink-and-breaks.docx",
+      "format": "docx",
+      "category": "edge",
+      "bytes": 1409,
+      "sha256": "68d3b69c137ea3296ac49870145bd310c20e025cb7c66e230afe395daa420e3f",
+      "title": "超链接 + 分页符 + 重复段落",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "超链接段与分页段 editable=false；重复段落靠 sha+序号去重 block_id",
+      "expected": {
+        "observed": true,
+        "scenario": "超链接 + 分页符 + 重复段落",
+        "open": 200,
+        "blocks": 6,
+        "read_only_paragraph": true,
+        "duplicate_paragraph": true,
+        "note": "超链接段与分页段 editable=false；重复段落靠 sha+序号去重 block_id"
+      }
+    },
+    {
+      "path": "edge/pptx/chart-and-offslide.pptx",
+      "format": "pptx",
+      "category": "edge",
+      "bytes": 2618,
+      "sha256": "b303894d240725e8c4d3b02d0982edb692f1b167365c3e1346fa44a8efd824c5",
+      "title": "图表 + 完全出界对象",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "图表 + 完全出界对象",
+        "open": 200,
+        "blocks": 2,
+        "slides_off_slide": true,
+        "pdf": 200
+      }
+    },
+    {
+      "path": "edge/pptx/complex-text.pptx",
+      "format": "pptx",
+      "category": "edge",
+      "bytes": 1980,
+      "sha256": "948da50362627bc8b111239607d985e44eb9a32d9a536655237ee14615fdc03f",
+      "title": "多 run 混合格式 + 越界对象",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "多 run 混合格式 + 越界对象",
+        "open": 200,
+        "blocks": 3,
+        "slides_off_slide": true,
+        "protected_text": true,
+        "pdf": 200
+      }
+    },
+    {
+      "path": "edge/pptx/missing-xml-part.pptx",
+      "format": "pptx",
+      "category": "edge",
+      "bytes": 2499,
+      "sha256": "80d881a93ff6b847b2e230d7dcebec3558cd7908fa66be30dea7c0a22dd4cb57",
+      "title": "未声明 r:embed 前缀（XML 缺陷）",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "DocumentStore 拒绝（未知前缀 r）；默认 files/content 仍由 LibreOffice 返回 PDF",
+      "expected": {
+        "observed": true,
+        "scenario": "未声明 r:embed 前缀（XML 缺陷）",
+        "open": 400,
+        "error_code": "invalid_input",
+        "fallback_content": 200,
+        "note": "DocumentStore 拒绝（未知前缀 r）；默认 files/content 仍由 LibreOffice 返回 PDF"
+      }
+    },
+    {
+      "path": "edge/xlsx/date1904.xlsx",
+      "format": "xlsx",
+      "category": "edge",
+      "bytes": 1594,
+      "sha256": "21f5d6afcc7ac32672e15c71318750e6839948f0cc185af2dfea9a92e572938c",
+      "title": "1904 日期系统与数字日期",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "仅显示原始序列值 1/45291，无日期换算",
+      "expected": {
+        "observed": true,
+        "scenario": "1904 日期系统与数字日期",
+        "open": 200,
+        "blocks": 2,
+        "date1904": true,
+        "note": "仅显示原始序列值 1/45291，无日期换算"
+      }
+    },
+    {
+      "path": "edge/xlsx/shared-string-missing.xlsx",
+      "format": "xlsx",
+      "category": "edge",
+      "bytes": 1573,
+      "sha256": "b47f40b438ab954b5c9301dc1ec869715a28dec5267bd83a57ffa461a9e4e9ff",
+      "title": "共享字符串索引越界",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "只读文本抽取显示 [shared string #9] 占位",
+      "expected": {
+        "observed": true,
+        "scenario": "共享字符串索引越界",
+        "open": 400,
+        "error_code": "invalid_input",
+        "note": "只读文本抽取显示 [shared string #9] 占位"
+      }
+    },
+    {
+      "path": "edge/xlsx/unicode-protected-formulas.xlsx",
+      "format": "xlsx",
+      "category": "edge",
+      "bytes": 2588,
+      "sha256": "ccc2e27f5093ec15a660f2557135bfeb5161991fc646c8e1df79d3c79c9c1202",
+      "title": "Unicode 表名/受保护表/公式/布尔/错误值",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "Unicode 表名/受保护表/公式/布尔/错误值",
+        "open": 200,
+        "blocks": 20,
+        "formula_no_cache": true,
+        "protected_sheet": true,
+        "unique_editable_cell": false
+      }
+    },
+    {
+      "path": "invalid/docx/missing-body-close.docx",
+      "format": "docx",
+      "category": "invalid",
+      "bytes": 891,
+      "sha256": "e8c9b72784f04565815f623e60380e4fa431b98bc6e11a74264d3bfe737567ed",
+      "title": "body 未闭合",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "body 未闭合",
+        "open": 400,
+        "error_code": "invalid_input"
+      }
+    },
+    {
+      "path": "invalid/docx/missing-document.docx",
+      "format": "docx",
+      "category": "invalid",
+      "bytes": 639,
+      "sha256": "8b688633b67aa60f33df0a30dd526a2f974feb184bcc61f4d75d3ad9a85ec976",
+      "title": "缺 word/document.xml",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "缺 word/document.xml",
+        "open": 400,
+        "error_code": "invalid_input"
+      }
+    },
+    {
+      "path": "invalid/docx/not-a-zip.docx",
+      "format": "docx",
+      "category": "invalid",
+      "bytes": 11,
+      "sha256": "4379426201f707d8adae3576fb1bd9d6d7a9bd5d1fa1b1594e70ad9c89ef5dda",
+      "title": "非 ZIP",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "非 ZIP",
+        "open": 400,
+        "error_code": "invalid_input",
+        "content_default": 200
+      }
+    },
+    {
+      "path": "invalid/pptx/broken-slide-xml.pptx",
+      "format": "pptx",
+      "category": "invalid",
+      "bytes": 1503,
+      "sha256": "dce4d27ae0ff8208b94c1ef99412b498d9fb5e3d1249d1836750db54fb256072",
+      "title": "slide XML 未闭合",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "slide XML 未闭合",
+        "open": 400,
+        "error_code": "invalid_input"
+      }
+    },
+    {
+      "path": "invalid/pptx/missing-content-types.pptx",
+      "format": "pptx",
+      "category": "invalid",
+      "bytes": 1470,
+      "sha256": "3c94bf89eceae55a1e184ab147981a60bab36045c4ae0786b39eb5bd01a6e52b",
+      "title": "缺 [Content_Types].xml",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "DocumentStore 未校验 [Content_Types].xml",
+      "expected": {
+        "observed": true,
+        "scenario": "缺 [Content_Types].xml",
+        "open": 200,
+        "blocks": 1,
+        "note": "DocumentStore 未校验 [Content_Types].xml"
+      }
+    },
+    {
+      "path": "invalid/pptx/not-a-zip.pptx",
+      "format": "pptx",
+      "category": "invalid",
+      "bytes": 26,
+      "sha256": "8c6dd7c58ff2f85749b2246a2ef13ce31138c1b760443d45be11b1f866be6d6e",
+      "title": "非 ZIP",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "非 ZIP",
+        "open": 400,
+        "error_code": "invalid_input",
+        "content_default": 200
+      }
+    },
+    {
+      "path": "invalid/xlsx/missing-workbook.xlsx",
+      "format": "xlsx",
+      "category": "invalid",
+      "bytes": 889,
+      "sha256": "88d7e383eeeac1f88e6ba69b65d256094d35338f5fb80bb290cc531c307ea09d",
+      "title": "缺 xl/workbook.xml",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": "打开会话成功，但工作簿读取报 missing part xl/workbook.xml",
+      "expected": {
+        "observed": true,
+        "scenario": "缺 xl/workbook.xml",
+        "open": 200,
+        "content_default": 400,
+        "note": "打开会话成功，但工作簿读取报 missing part xl/workbook.xml"
+      }
+    },
+    {
+      "path": "invalid/xlsx/not-a-zip.xlsx",
+      "format": "xlsx",
+      "category": "invalid",
+      "bytes": 17,
+      "sha256": "ad5c2549dce61383ca61c2b350b40c5ed581eae3666b49fb403d2906bf390348",
+      "title": "非 ZIP",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "非 ZIP",
+        "open": 400,
+        "error_code": "invalid_input",
+        "content_default": 200
+      }
+    },
+    {
+      "path": "invalid/xlsx/truncated-sheet.xlsx",
+      "format": "xlsx",
+      "category": "invalid",
+      "bytes": 1528,
+      "sha256": "7e5d3643028badfbe80f47cd6ec40661eb91d93559ef0bb54e5e3c0f66986254",
+      "title": "sheet XML 截断",
+      "provenance": {
+        "kind": "generated",
+        "script": "scripts/office-p0/generate_fixtures.py",
+        "deterministic": true,
+        "note": "固定 ZIP 时间 2026-01-01"
+      },
+      "baseline_expected_sha256": null,
+      "notes": null,
+      "expected": {
+        "observed": true,
+        "scenario": "sheet XML 截断",
+        "open": 400,
+        "error_code": "invalid_input"
+      }
+    },
+    {
+      "path": "supplemental/青禾-编辑验证.pptx",
+      "format": "pptx",
+      "category": "supplemental",
+      "bytes": 17002,
+      "sha256": "b728e71d1efd18dadedcf4fb0f1871d639967f7364c809d0dc380cc670272377",
+      "title": "青禾编辑验证（PPT 补充基线）",
+      "provenance": {
+        "kind": "copied_from_plan",
+        "origin": "/Users/guang/.codex/visualizations/2026/12/30/01a2c462-7134-77a0-8426-001d7c549b02/青禾-编辑验证.pptx",
+        "copied_unmodified": true
+      },
+      "baseline_expected_sha256": "b728e71d1efd18dadedcf4fb0f1871d639967f7364c809d0dc380cc670272377",
+      "notes": "上一轮手工编辑验证产物，仅作对照，不作为 P2 验收目标。",
+      "expected": null
+    }
+  ]
+}

@@ -55,7 +55,7 @@ const xlsxSheets = {
   "xl/styles.xml": "<style>keep</style>",
 }
 
-test("P4b XLSX rich editing: formula/value types, protected sheet error retention, reload", { timeout: 120000 }, async t => {
+test("P4b XLSX rich editing: formula/value types, protected sheet read-only, reload", { timeout: 120000 }, async t => {
   const { home, start } = await desktop(t, "office-rich-xlsx")
   const project = join(home, "project")
   await mkdir(project)
@@ -64,7 +64,6 @@ test("P4b XLSX rich editing: formula/value types, protected sheet error retentio
   try {
     await page.getByLabel("工作空间").click()
     await page.locator(".tree").getByText("book.xlsx", { exact: true }).first().click()
-    await page.locator(".office-mode-bar").getByText("编辑").click()
     await page.locator(".office-fields textarea").first().waitFor()
     await page.getByLabel("自动保存").uncheck()
 
@@ -72,14 +71,10 @@ test("P4b XLSX rich editing: formula/value types, protected sheet error retentio
     const dataTab = page.locator(".sheet-tabs").getByRole("tab", { name: /Data/ })
     const lockedTab = page.locator(".sheet-tabs").getByRole("tab", { name: /Locked/ })
     assert.match(await dataTab.innerText(), /Data/)
-    const rowOf = cell => page.locator(".xlsx-table tbody tr").filter({ has: page.locator("td code", { hasText: cell }) })
+    const rowOf = cell => page.locator(`td:has([data-cell="${cell}"])`)
     assert.equal(await rowOf("A1").locator("textarea").inputValue(), "1")
     const formulaRow = rowOf("B1")
-    assert.equal(await formulaRow.locator("textarea").isEditable(), false, "formula is locked until 编辑公式")
-    assert.match(await formulaRow.innerText(), /公式：=1\+1/)
-
-    // Invalid formula: client validation keeps the text, blocks saving, and never touches disk.
-    await formulaRow.getByRole("button", { name: "编辑公式" }).click()
+    assert.equal(await formulaRow.locator("textarea").inputValue(),"=1+1")
     const formulaBox = formulaRow.locator("textarea")
     assert.equal(await formulaBox.isEditable(), true)
     await formulaBox.fill("=SUM(")
@@ -92,32 +87,26 @@ test("P4b XLSX rich editing: formula/value types, protected sheet error retentio
     assert.deepEqual(await readFile(join(project, "book.xlsx")), before, "invalid formula must not overwrite disk")
     assert.match(await page.locator(".office-editor").innerText(), /未通过校验|括号不匹配/)
 
-    // Protected sheet: server rejects write, draft survives sheet switches and reload discards it.
+    // Protected sheets lock existing and blank cells.
     await lockedTab.click()
     const lockedRow = rowOf("A1")
     const lockedBox = lockedRow.locator("textarea")
     assert.equal(await lockedBox.inputValue(), "locked")
-    assert.match(await lockedRow.innerText(), /只读/)
-    await lockedBox.fill("locked edit")
-    await waitFor(async () => /只读|受保护/.test(await lockedRow.locator(".field-error").innerText()))
-    assert.equal(await lockedBox.inputValue(), "locked edit")
-    const beforeLockedSave = await readFile(join(project, "book.xlsx"))
-    await page.getByRole("button", { name: "保存", exact: true }).click()
-    await page.locator(".office-editor").waitFor()
-    assert.equal(await lockedBox.inputValue(), "locked edit")
-    assert.deepEqual(await readFile(join(project, "book.xlsx")), beforeLockedSave)
-
+    assert.equal(await lockedBox.isEditable(),false)
+    assert.equal(await rowOf("B2").locator("textarea").isEditable(),false)
+    assert.deepEqual(await readFile(join(project,"book.xlsx")),before)
     // Drafts survive switching sheets and back.
     await dataTab.click()
-    await rowOf("C1").locator("select").selectOption("string")
+    await rowOf("C1").locator("textarea").focus()
+    await page.getByLabel("值类型").selectOption("string")
     await rowOf("C1").locator("textarea").fill("00123")
     await lockedTab.click()
-    assert.equal(await lockedBox.inputValue(), "locked edit")
+    assert.equal(await lockedBox.inputValue(), "locked")
     await dataTab.click()
     assert.equal(await rowOf("C1").locator("textarea").inputValue(), "00123", "per-doc draft survives sheet switch")
     await lockedTab.click()
 
-    // Reload (confirm) discards all local drafts including the failed protected-sheet input.
+    // Reload (confirm) discards all local drafts including the invalid formula.
     await page.once("dialog", dialog => dialog.accept())
     await page.getByRole("button", { name: "重新加载", exact: true }).click()
     await waitFor(async () => (await lockedBox.inputValue()) === "locked")
@@ -128,25 +117,29 @@ test("P4b XLSX rich editing: formula/value types, protected sheet error retentio
 
     // Fix formula and exercise explicit types (string keeps 00123; bool writes t="b"; auto keeps numbers numeric).
     const formulaRow2 = rowOf("B1")
-    const unlock = formulaRow2.getByRole("button", { name: "编辑公式" })
-    if (await unlock.count()) await unlock.click()
     const formulaBox2 = formulaRow2.locator("textarea")
     await formulaBox2.fill("=SUM(A1,C1)")
     const rowA1 = rowOf("A1")
     await rowA1.locator("textarea").fill("10")
     const rowC1 = rowOf("C1")
-    await rowC1.locator("select").selectOption("string")
+    await rowC1.locator("textarea").focus()
+    await page.getByLabel("值类型").selectOption("string")
     await rowC1.locator("textarea").fill("00123")
     const rowD1 = rowOf("D1")
-    await rowD1.locator("select").selectOption("boolean")
+    await rowD1.locator("textarea").focus()
+    await page.getByLabel("值类型").selectOption("boolean")
     await rowD1.locator("textarea").fill("true")
+    await rowOf("B3").locator("textarea").fill("新增中文")
+    await rowOf("B3").locator("textarea").press("Enter")
+    assert.equal(await page.getByLabel("定位单元格").inputValue(),"B4")
     await page.getByRole("button", { name: "保存", exact: true }).click()
-    await page.locator(".office-mode-bar").waitFor()
+    await page.locator(".office-mode-bar").getByText("已保存",{exact:true}).waitFor()
 
     const parts = inspectFiles(project, ["book.xlsx"])["book.xlsx"]
     const sheet = parts["xl/worksheets/sheet1.xml"]
     assert.ok(/<c r="A1"><v>10<\/v><\/c>/.test(sheet), sheet)
     assert.ok(sheet.includes("<f>SUM(A1,C1)</f>"), sheet)
+    assert.ok(sheet.includes("新增中文") && sheet.includes('r="B3"'),sheet)
     assert.ok(!sheet.includes("<v>2</v>"), "stale cached formula value removed")
     assert.ok(sheet.includes('t="inlineStr"') && sheet.includes(">00123<"), sheet)
     assert.ok(sheet.includes('t="b"') && sheet.includes(">1<"), sheet)
@@ -173,20 +166,19 @@ test("P4b DOCX rich editing: paragraphs, styles, run format, insert/delete, tabl
   try {
     await page.getByLabel("工作空间").click()
     await page.locator(".tree").getByText("doc.docx", { exact: true }).first().click()
-    await page.locator(".office-mode-bar").getByText("编辑").click()
     await page.locator(".office-fields textarea").first().waitFor()
     await page.getByLabel("自动保存").uncheck()
     const blocks = page.locator(".docx-block")
     const first = blocks.nth(0)
     assert.equal(await first.locator("textarea").inputValue(), "First")
-    assert.match(await first.innerText(), /p-/)
+    assert.equal(await first.locator("textarea").isEditable(),true)
 
     // Style + bold/italic/color on the first paragraph.
     await first.locator('select[aria-label*="样式"]').selectOption("Heading1")
     await first.getByRole("button", { name: "加粗", exact: true }).click()
     await first.getByRole("button", { name: "斜体", exact: true }).click()
     await first.locator('input[type="color"]').fill("#ff0000")
-    await waitFor(async () => /颜色 #FF0000/.test(await first.innerText()))
+    await waitFor(async () => (await first.locator("textarea").evaluate(el=>getComputedStyle(el).color))==="rgb(255, 0, 0)")
 
     // Insert a Heading2 paragraph after the first.
     await first.getByRole("button", { name: "下方插入", exact: true }).click()
@@ -195,10 +187,12 @@ test("P4b DOCX rich editing: paragraphs, styles, run format, insert/delete, tabl
     await form.locator('textarea[aria-label="新段落内容"]').fill("Inserted 中文 & <x>")
     await form.getByRole("button", { name: "在下方插入段落", exact: true }).click()
     await waitFor(async () => (await blocks.nth(1).locator("textarea").inputValue()) === "Inserted 中文 & <x>")
-    assert.match(await blocks.nth(1).innerText(), /Heading2/)
+    await blocks.nth(1).locator("textarea").focus()
+    assert.equal(await blocks.nth(1).locator("select").inputValue(),"Heading2")
 
     // Delete the second original paragraph (confirm dialog).
     page.once("dialog", dialog => dialog.accept())
+    await blocks.nth(2).locator("textarea").focus()
     await blocks.nth(2).getByRole("button", { name: "删除段落", exact: true }).click()
     await waitFor(async () => (await blocks.count()) === 2)
 
@@ -207,7 +201,7 @@ test("P4b DOCX rich editing: paragraphs, styles, run format, insert/delete, tabl
     assert.equal(await tableCell.inputValue(), "Cell old")
     await tableCell.fill("New cell")
     await page.getByRole("button", { name: "保存", exact: true }).click()
-    await page.locator(".office-mode-bar").waitFor()
+    await page.locator(".office-mode-bar").getByText("已保存",{exact:true}).waitFor()
 
     const parts = inspectFiles(project, ["doc.docx"])["doc.docx"]
     const document = parts["word/document.xml"]
@@ -223,7 +217,6 @@ test("P4b DOCX rich editing: paragraphs, styles, run format, insert/delete, tabl
     // Backend rejects deleting the only paragraph; error is shown and text is kept.
     await page.locator(".ws-tabs").getByText("文件").click()
     await page.locator(".tree").getByText("solo.docx", { exact: true }).first().click()
-    await page.locator(".office-mode-bar").getByText("编辑").click()
     const solo = page.locator(".docx-block").first()
     await solo.locator("textarea").waitFor()
     assert.equal(await solo.locator("textarea").inputValue(), "Solo")
@@ -253,7 +246,7 @@ test("P4b PPTX rich editing: slide/shape text, multiline, autosave", { timeout: 
   try {
     await page.getByLabel("工作空间").click()
     await page.locator(".tree").getByText("deck.pptx", { exact: true }).first().click()
-    await page.locator(".office-mode-bar").getByText("编辑").click()
+
     const tabs = page.locator(".sheet-tabs")
     await tabs.getByRole("tab", { name: /幻灯片 1/ }).waitFor()
     assert.ok(await tabs.getByRole("tab", { name: /幻灯片 2/ }).count())
@@ -281,7 +274,7 @@ test("P4b PPTX rich editing: slide/shape text, multiline, autosave", { timeout: 
     await tabs.getByRole("tab", { name: /幻灯片 1/ }).click()
     assert.equal(await page.getByLabel("幻灯片 1 形状 Title 1 文本").inputValue(), "Line one\nLine two & <x>")
     await page.getByRole("button", { name: "保存", exact: true }).click()
-    await page.locator(".office-mode-bar").waitFor()
+    await page.locator(".office-editor").getByText("已保存",{exact:true}).waitFor()
 
     const parts = inspectFiles(project, ["deck.pptx"])["deck.pptx"]
     const first = parts["ppt/slides/slide1.xml"]

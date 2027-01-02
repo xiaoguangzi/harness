@@ -1,0 +1,5 @@
+{
+  "pptx": { "read": "enabled", "preview": "enabled", "edit": "enabled", "writeback": "trial", "audit": "enabled", "create": "enabled" },
+  "xlsx": { "read": "enabled", "preview": "enabled", "edit": "enabled", "writeback": "trial", "audit": "enabled", "create": "enabled" },
+  "docx": { "read": "enabled", "preview": "enabled", "edit": "enabled", "writeback": "trial", "audit": "enabled", "create": "enabled" }
+}

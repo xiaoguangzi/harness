@@ -7,7 +7,7 @@ import platform
 import shutil
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Optional, Tuple
 
 
@@ -23,6 +23,18 @@ class Palette:
     surface: str      # soft card/zebra fill
     paper: str        # page/slide background
     series: Tuple[str, ...]
+
+    @property
+    def mpl(self) -> Palette:
+        """Return a Matplotlib-safe copy, leaving Office RGB values unchanged."""
+        def css(color: str) -> str:
+            return "#" + color.lstrip("#")
+
+        return replace(self, primary=css(self.primary), accent=css(self.accent),
+                       secondary=css(self.secondary), ink=css(self.ink),
+                       muted=css(self.muted), border=css(self.border),
+                       surface=css(self.surface), paper=css(self.paper),
+                       series=tuple(map(css, self.series)))
 
 
 PALETTES: Dict[str, Palette] = {
@@ -203,3 +215,49 @@ def configure_matplotlib_cjk() -> None:
     plt.rcParams["figure.dpi"] = 220
     plt.rcParams["savefig.dpi"] = 220
     plt.rcParams["savefig.bbox"] = "tight"
+
+
+def label_points(ax, points, *, fontsize=9, color=None):
+    """Place (x, y, text) labels after final layout. Return annotations for inspection."""
+    from matplotlib.transforms import Bbox
+
+    points = list(points)
+    canvas = ax.figure.canvas
+    canvas.draw()
+    renderer = canvas.get_renderer()
+    bounds = ax.get_window_extent(renderer)
+    occupied = [t.get_window_extent(renderer) for t in ax.texts if t.get_visible()]
+    legend = ax.get_legend()
+    if legend is not None:
+        occupied.append(legend.get_window_extent(renderer))
+    for x, y, _ in points:
+        px, py = ax.transData.transform((x, y))
+        radius = renderer.points_to_pixels(4)
+        occupied.append(Bbox.from_extents(px-radius, py-radius, px+radius, py+radius))
+
+    labels = []
+    for x, y, text in points:
+        label = ax.annotate(text, (x, y), xytext=(0, 0), textcoords="offset points",
+                            fontsize=fontsize, color=color)
+        best = None
+        for distance in (7, 15, 25, 38, 54):
+            for dx, dy in ((1,1), (-1,1), (1,-1), (-1,-1), (1,0), (-1,0), (0,1), (0,-1)):
+                label.set_position((dx * distance, dy * distance))
+                label.set_ha(("center", "left", "right")[dx])
+                label.set_va(("center", "bottom", "top")[dy])
+                box = label.get_window_extent(renderer).padded(2)
+                outside = not (bounds.contains(*box.p0) and bounds.contains(*box.p1))
+                score = (outside, box.count_overlaps(occupied), distance)
+                if best is None or score < best[0]:
+                    best = (score, label.get_position(), label.get_ha(), label.get_va(), box)
+                if score[:2] == (False, 0):
+                    break
+            if best[0][:2] == (False, 0):
+                break
+        _, position, horizontal, vertical, box = best
+        label.set_position(position)
+        label.set_ha(horizontal)
+        label.set_va(vertical)
+        occupied.append(box)
+        labels.append(label)
+    return labels
