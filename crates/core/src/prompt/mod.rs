@@ -2,9 +2,11 @@
 //!
 //! The main agent's prompt is the template in `system.md`, with a section
 //! describing the tools actually registered, one describing the environment,
-//! the project's `AGENTS.md` and the list of memories. It is built once per conversation, so it
-//! stays a stable prompt-cache prefix.
+//! scoped instructions and the list of memories. Only changed instructions
+//! replace their section between turns, preserving the rest of the prefix.
 
+pub mod instructions;
+use instructions::Instructions;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -41,10 +43,7 @@ fn main_prompt(tools: &ToolRegistry, plugin: bool) -> String {
     let prompt = TEMPLATE
         .replace("{{tools}}", &tools_section(tools, aliases))
         .replace("{{environment}}", &environment(tools));
-    prompt
-        + &user_notes()
-        + &project_notes(&crate::tools::workdir::get())
-        + &crate::memory::section(tools)
+    prompt + &Instructions::current().section + &crate::memory::section(tools)
 }
 
 /// The project coordinator's prompt: it dispatches every piece of work to
@@ -60,10 +59,13 @@ or research a task directly. Handle requests to remember or forget something and
 (one session per independent piece of work); it returns at once and the session runs in parallel. Do not poll \
 or wait: when a session's turn finishes, a `<session-notification>` report with its reply arrives in your inbox \
 and starts a turn for you when you are idle. After dispatch, briefly tell the user what is running and end \
-your turn. Never call `session_wait` after dispatch. Use `session_read` for a requested status update, \
+your turn. Carry forward constraints that apply to subsequent sessions in every relevant `session_create` prompt. \
+Use `session_send` to pass changes to affected running sessions promptly. Never turn “implement first” into \
+permission to run compilation checks. Never call `session_wait` after dispatch. Use `session_read` for a requested status update, \
 `session_send` to follow up or steer a running one, and `session_stop` to cancel one. Only answer the user with \
 plans, status and results collected from sessions. If the request is too vague to dispatch, ask the user first \
-with `ask_user_question`.{}",
+with `ask_user_question`.{}{}",
+        Instructions::current().section,
         crate::memory::section(tools)
     )
 }
@@ -77,22 +79,21 @@ pub fn as_main(def: &AgentDef, tools: &ToolRegistry) -> String {
     )
 }
 
-/// The prompt `/init` sends, including any additional user instructions.
-pub fn init(args: &str) -> String {
+pub fn is_init(line: &str) -> bool {
+    line.split_whitespace().next() == Some("/init")
+}
+
+pub fn init(args: &str) -> Result<String, &'static str> {
     match args.trim() {
-        "" => INIT.to_string(),
-        args => format!("{INIT}\nAlso: {args}\n"),
+        "" => Ok(INIT.to_owned()),
+        args if args.starts_with("--") => Err("请直接使用 /init，或在后面写下具体要求。"),
+        args => Ok(format!("{INIT}\n用户补充要求：{args}")),
     }
 }
 
-/// Use the child's filtered registry. The built-in explorer only inspects local files
-/// and skips user and project notes.
+/// Subagents share the same scoped instructions, including read-only exploration.
 pub fn subagent(def: &AgentDef, tools: &ToolRegistry) -> String {
-    let notes = if def.path.is_none() && def.name == "explore" {
-        String::new()
-    } else {
-        user_notes() + &project_notes(&crate::tools::workdir::get())
-    };
+    let notes = Instructions::current().section;
     format!(
         "{}\n\n{REPORT}\n\n{}# Environment\n\n{}{notes}",
         def.instructions(),
@@ -132,8 +133,9 @@ fn tools_section(tools: &ToolRegistry, aliases: bool) -> String {
     if has("grep") {
         lines.push(
             "For codebase questions start with one content search over the relevant directory, combining terms with `|`, \
-             then read several line ranges in parallel. Prefer the search and read tools over shell equivalents: they \
-             honour .gitignore and give line numbers."
+             then read several line ranges in parallel. Prefer the file tools over shell equivalents (`cat`, `head`, \
+             `grep`, `ls`): they honour .gitignore and give line numbers. Where `read`/`grep`/`glob` are not among your \
+             direct tools they are reached from a `code` script (`view`, `search`, `glob`), never from `bash`."
                 .into(),
         );
     }
@@ -347,47 +349,14 @@ pub async fn git_status(dir: &Path) -> Option<String> {
     Some(text)
 }
 
-/// The section with `dir`'s `AGENTS.md`, empty when there is none (or it is
-/// blank). Past [`NOTES_LIMIT`] it is cut at a line, and the model is told
-/// to read the rest itself.
-fn project_notes(dir: &Path) -> String {
-    if crate::util::bare() {
-        return String::new();
-    }
-    let path = dir.join("AGENTS.md");
-    let Some(shown) = notes_text(&path, "`AGENTS.md`", NOTES_LIMIT) else {
-        return String::new();
-    };
-    format!(
-        "\n\n# Project notes\n\nFollow `AGENTS.md` here unless it conflicts with user instructions.\n\n{shown}"
-    )
-}
-
-/// The section with `~/.harness/AGENTS.md`, the user's notes for every
-/// project, empty without one.
-fn user_notes() -> String {
-    if crate::util::bare() {
-        return String::new();
-    }
-    let Some(path) = crate::util::harness_home().map(|dir| dir.join("AGENTS.md")) else {
-        return String::new();
-    };
-    let Some(shown) = notes_text(&path, &format!("`{}`", path.display()), OTHER_NOTES_LIMIT) else {
-        return String::new();
-    };
-    format!(
-        "\n\n# User notes\n\n`~/.harness/AGENTS.md` applies across projects. User messages take precedence.\n\n{shown}"
-    )
-}
-
 /// The notes of the subdirectory holding `path`, an `AGENTS.md` that
 /// `read` shows the model with the first file it reads below it; `label`
 /// is how the result names it.
 pub fn directory_notes(path: &Path, label: &str) -> Option<String> {
-    if crate::util::bare() {
+    if instructions::disabled() {
         return None;
     }
-    let shown = notes_text(path, &format!("`{label}`"), OTHER_NOTES_LIMIT)?;
+    let shown = instructions::lazy_text(path, &format!("`{label}`"))?;
     let dir = Path::new(label)
         .parent()
         .map(|d| d.display().to_string())
@@ -400,13 +369,8 @@ pub fn directory_notes(path: &Path, label: &str) -> Option<String> {
 /// `path`'s text in `<agents-md>` tags, `None` when it is missing or
 /// blank. Past `limit` bytes it is cut at a line, with a note to read the
 /// rest; `label` names the file in that note.
-fn notes_text(path: &Path, label: &str, limit: usize) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    // Only the end is trimmed, so the line the model reads on from is right.
+fn notes_text(text: &str, label: &str, limit: usize) -> String {
     let text = text.trim_end();
-    if text.trim_start().is_empty() {
-        return None;
-    }
     let (shown, rest) = if text.len() > limit {
         let mut end = limit;
         while !text.is_char_boundary(end) {
@@ -424,7 +388,7 @@ fn notes_text(path: &Path, label: &str, limit: usize) -> Option<String> {
     } else {
         (text, String::new())
     };
-    Some(format!("<agents-md>\n{shown}\n</agents-md>{rest}"))
+    format!("<agents-md>\n{shown}\n</agents-md>{rest}")
 }
 
 /// The local time as `YYYY-MM-DD HH:MM:SS +HH:MM`.
@@ -474,6 +438,17 @@ mod tests {
         let env = environment(&ToolRegistry::new());
         assert!(!env.contains("Today's date"), "{env}");
         assert!(!env.contains("date:"), "{env}");
+    }
+
+    #[test]
+    fn init_allows_read_only_subagents() {
+        let prompt = init("").unwrap();
+        assert!(prompt.contains("subagent"), "{prompt}");
+        assert!(prompt.contains("explore"), "{prompt}");
+        assert!(
+            prompt.contains("只允许修改当前目录的 AGENTS.md"),
+            "{prompt}"
+        );
     }
 
     #[test]

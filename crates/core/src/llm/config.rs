@@ -28,13 +28,11 @@
 //! implicit `anthropic` and `openai` providers when no provider of that name
 //! is configured.
 //!
-//! `advisor_model` (or `$HARNESS_ADVISOR_MODEL`, `off` to turn it off) is
-//! the model the main model consults at decision points, through the
-//! Anthropic API's advisor tool: see [`super::advisor`].
+//! `advisor_model` selects a provider/model for independent consultations.
 //!
-//! `effort` (also per model, or `$HARNESS_EFFORT`; default `medium` for DeepSeek, otherwise `high`) sets how
+//! `effort` (also per model, or `$HARNESS_EFFORT`; default `high`) sets how
 //! hard the model thinks: Anthropic `output_config.effort`, OpenAI
-//! `reasoning.effort`.
+//! Responses `reasoning.effort`, Chat Completions `reasoning_effort`.
 
 use std::collections::BTreeMap;
 
@@ -45,20 +43,9 @@ use serde_json::{Map, Value};
 use crate::settings::Settings;
 use crate::util::{expand_env, merge_json};
 
-const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5";
 const DEFAULT_MAX_TOKENS: u32 = 64_000;
 const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
 const DEFAULT_EFFORT: Effort = Effort::High;
-
-pub(crate) fn is_deepseek(spec: &str) -> bool {
-    spec.rsplit('/')
-        .next()
-        .unwrap_or(spec)
-        .to_ascii_lowercase()
-        .starts_with("deepseek-")
-}
-const OFFICIAL_ANTHROPIC_HOST: &str = "api.anthropic.com";
-const OFFICIAL_OPENAI_HOST: &str = "api.openai.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub enum Protocol {
@@ -157,34 +144,17 @@ pub struct ProviderConfig {
     pub context_window: Option<u32>,
     /// Merged into every request body; a `null` value removes a key.
     pub extra_body: Option<Map<String, Value>>,
-    /// Anthropic only: server-side refusal fallbacks. Default: on for the
-    /// official API, off for gateways.
+    /// Optional Anthropic extensions are opt-in on every endpoint.
     pub fallbacks: Option<bool>,
-    /// Anthropic only: unbuffered tool-input streaming. Default as above.
     pub eager_input_streaming: Option<bool>,
-    /// Anthropic only: images and PDFs a tool returns stay inside its
-    /// `tool_result`, rather than follow the results as blocks of their
-    /// own, which gateways that drop them from tool results still pass.
-    /// Default as above.
     pub tool_result_media: Option<bool>,
-    /// Anthropic: automatic prompt caching, default on. OpenAI: requests
-    /// carry the conversation as `prompt_cache_key`, default on for the
-    /// official API, off for gateways.
+    /// Anthropic cache breakpoints default on. OpenAI prompt_cache_key defaults off.
     pub prompt_cache: Option<bool>,
-    /// Anthropic only: how long cached prompts are kept. Default: `5m`.
     pub prompt_cache_ttl: Option<CacheTtl>,
-    /// Requests are gzip-compressed. Default: on for the official
-    /// Anthropic API, off for gateways, many of which don't accept it.
+    /// Compress request bodies only when enabled.
     pub gzip: Option<bool>,
-    /// Anthropic only: many MCP tools are found with the tool search tool
-    /// rather than all sent in full. Default: on for the official API, off
-    /// for gateways, whose models may not have it.
     pub tool_search: Option<bool>,
-    /// Anthropic only: requests carry the advisor tool when an
-    /// `advisor_model` is set. Default: on for the official API, off for
-    /// gateways, which may not pass it on.
-    pub advisor: Option<bool>,
-    /// Which of the gateway's models `harness provider sync` lists.
+    /// Which models to list during provider sync.
     pub sync: Option<ModelFilter>,
     /// Per-model overrides; listed models are offered by `/model`.
     #[serde(default)]
@@ -220,9 +190,7 @@ impl ModelFilter {
     }
 }
 
-/// How long the Anthropic API keeps a cached prompt prefix after it was
-/// last used: writing it costs 1.25 times the input price for 5 minutes,
-/// twice that for an hour.
+/// Lifetime of an Anthropic prompt cache entry.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
 pub enum CacheTtl {
     #[default]
@@ -247,9 +215,7 @@ pub struct ModelConfig {
     pub thinking: Option<bool>,
 }
 
-/// A model's prices in dollars per million tokens. Without their own,
-/// cache reads cost a tenth of the input price and cache writes 1.25 times
-/// it (twice it for the one-hour cache), as on the Anthropic API.
+/// Explicit USD rates per million tokens. Missing cache rates use the input rate.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Price {
@@ -260,26 +226,9 @@ pub struct Price {
 }
 
 impl Price {
-    const fn new(input: f64, output: f64, cache_read: f64) -> Self {
-        Self {
-            input,
-            output,
-            cache_read: Some(cache_read),
-            cache_write: None,
-        }
-    }
-
-    /// What `usage` costs, in dollars, with cache writes for `ttl`.
-    pub fn cost(&self, usage: &super::Usage, ttl: Option<CacheTtl>) -> f64 {
-        let write_factor = if ttl == Some(CacheTtl::OneHour) {
-            2.0
-        } else {
-            1.25
-        };
-        let (read, write) = (
-            self.cache_read.unwrap_or(self.input / 10.0),
-            self.cache_write.unwrap_or(self.input * write_factor),
-        );
+    pub fn cost(&self, usage: &super::Usage) -> f64 {
+        let read = self.cache_read.unwrap_or(self.input);
+        let write = self.cache_write.unwrap_or(self.input);
         let uncached = usage
             .input_tokens
             .saturating_sub(usage.cache_read_tokens + usage.cache_write_tokens);
@@ -301,14 +250,13 @@ pub struct Providers {
     /// Spec for subagents without their own model; `None` means the
     /// caller's model.
     pub subagent_model: Option<String>,
-    /// The advisor's model name, as the API takes it; `None` without one.
+    /// Optional advisor model, independent of the main provider.
     pub advisor_model: Option<String>,
     /// The model that names conversations automatically; `None` follows the
     /// caller's model.
     pub title_model: Option<String>,
     /// Effort for models without their own `effort`.
     pub effort: Effort,
-    configured_effort: Option<Effort>,
     /// `max_tokens` for providers and models without their own.
     max_tokens: Option<u32>,
     /// `context_window` for providers and models without their own.
@@ -323,13 +271,12 @@ pub struct Target<'a> {
     pub model: &'a str,
     /// The configured effort; a session's `/effort` replaces it.
     pub effort: Effort,
+    pub(super) output_cap: Option<u32>,
+    pub(super) isolated_consultation: bool,
     /// The top-level `max_tokens`, for providers and models without one.
     pub(super) default_max_tokens: Option<u32>,
     /// The top-level `context_window`, likewise.
     pub(super) default_context_window: Option<u32>,
-    /// The advisor this request carries, if any: set by the client once it
-    /// checked the pairing.
-    pub advisor: Option<&'a str>,
     /// The conversation the request is for, if the client knows it.
     pub conversation: Option<&'a str>,
 }
@@ -379,7 +326,6 @@ impl Providers {
             ),
             title_model: None,
             effort: effort.unwrap_or(DEFAULT_EFFORT),
-            configured_effort: effort,
             max_tokens,
             context_window: settings.context_window,
         };
@@ -390,13 +336,13 @@ impl Providers {
                 .model
                 .clone()
                 .filter(|spec| !this.is_disabled_spec(spec))
-                .or_else(|| this.fallback_default(settings))
+                .or_else(|| this.fallback_default())
         });
         let requested = requested.ok_or_else(|| {
             anyhow!("no default model: set one with `harness provider default <provider>/<model>`, or HARNESS_MODEL")
         })?;
-        // A bare model name (e.g. HARNESS_MODEL=claude-opus-5) goes to the
-        // sole enabled provider, or to `anthropic` when there are several.
+        // A bare model name goes to the sole enabled provider, or to
+        // `anthropic` when there are several.
         let bare_provider = match this.enabled_names()[..] {
             [only] => Some(only.to_string()),
             _ => this
@@ -450,8 +396,7 @@ impl Providers {
                 "anthropic".into(),
                 ProviderConfig::implicit(
                     Protocol::Anthropic,
-                    env("ANTHROPIC_BASE_URL")
-                        .unwrap_or_else(|| format!("https://{OFFICIAL_ANTHROPIC_HOST}")),
+                    env("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".into()),
                     key,
                     auth,
                 ),
@@ -479,12 +424,9 @@ impl Providers {
             .is_some_and(|(provider, _)| self.providers.get(provider).is_some_and(|p| !p.enabled))
     }
 
-    /// Without an explicit default: the implicit Anthropic provider's
-    /// default model, or the first model listed on an enabled provider.
-    fn fallback_default(&self, settings: &Settings) -> Option<String> {
-        if !settings.providers.contains_key("anthropic") && self.enabled("anthropic") {
-            return Some(format!("anthropic/{DEFAULT_ANTHROPIC_MODEL}"));
-        }
+    /// Without an explicit default: the first model listed on an enabled
+    /// provider.
+    fn fallback_default(&self) -> Option<String> {
         self.providers
             .iter()
             .filter(|(_, p)| p.enabled)
@@ -538,22 +480,16 @@ impl Providers {
             .models
             .get(model)
             .and_then(|m| m.effort)
-            .or(self.configured_effort)
-            .unwrap_or_else(|| {
-                if is_deepseek(model) {
-                    Effort::Medium
-                } else {
-                    self.effort
-                }
-            });
+            .unwrap_or(self.effort);
         Ok(Target {
             provider,
             config,
             model,
             effort,
+            output_cap: None,
+            isolated_consultation: false,
             default_max_tokens: self.max_tokens,
             default_context_window: self.context_window,
-            advisor: None,
             conversation: None,
         })
     }
@@ -589,15 +525,8 @@ impl Providers {
         self.providers.get(name).is_some_and(|p| p.enabled)
     }
 
-    /// What tokens of the model `spec` cost, and how long its cache keeps
-    /// them, if the price is configured or known.
-    pub fn price(&self, spec: &str) -> Option<(Price, Option<CacheTtl>)> {
-        let target = self.target(spec).ok()?;
-        let price = target
-            .model_config()
-            .and_then(|m| m.price)
-            .or_else(|| known_price(target.model))?;
-        Some((price, target.cache_ttl()))
+    pub fn price(&self, spec: &str) -> Option<Price> {
+        self.target(spec).ok()?.model_config()?.price
     }
 
     pub fn protocol_of(&self, provider: &str) -> Option<Protocol> {
@@ -627,7 +556,6 @@ impl ProviderConfig {
             prompt_cache_ttl: None,
             gzip: None,
             tool_search: None,
-            advisor: None,
             sync: None,
             models: BTreeMap::new(),
         }
@@ -645,19 +573,6 @@ impl ProviderConfig {
         for v in self.headers.values_mut() {
             *v = expand_env(v);
         }
-    }
-
-    fn is_official_anthropic(&self) -> bool {
-        self.host() == OFFICIAL_ANTHROPIC_HOST
-    }
-
-    fn is_official_openai(&self) -> bool {
-        self.host() == OFFICIAL_OPENAI_HOST
-    }
-
-    fn host(&self) -> &str {
-        let host = self.base_url.split("://").nth(1).unwrap_or(&self.base_url);
-        host.split(['/', ':']).next().unwrap_or_default()
     }
 
     /// `{base_url}/v1/{path}`, not doubling a `/v1` already in `base_url`.
@@ -741,19 +656,8 @@ impl Target<'_> {
             .and_then(|m| m.max_tokens)
             .or(self.config.max_tokens)
             .or(self.default_max_tokens)
-            .unwrap_or_else(|| match self.effort {
-                Effort::Low if is_deepseek(self.model) => 8_192,
-                // On long inputs the model can spend the entire 16K on
-                // reasoning. Keep the main and summary request caps identical.
-                Effort::Medium if is_deepseek(self.model) => {
-                    if self.context_window() >= 256_000 {
-                        32_768
-                    } else {
-                        16_384
-                    }
-                }
-                _ => DEFAULT_MAX_TOKENS,
-            })
+            .unwrap_or(DEFAULT_MAX_TOKENS)
+            .min(self.output_cap.unwrap_or(u32::MAX))
     }
 
     pub fn context_window(&self) -> u32 {
@@ -761,7 +665,6 @@ impl Target<'_> {
             .and_then(|m| m.context_window)
             .or(self.config.context_window)
             .or(self.default_context_window)
-            .or_else(|| known_context_window(self.model))
             .unwrap_or(DEFAULT_CONTEXT_WINDOW)
     }
 
@@ -774,26 +677,42 @@ impl Target<'_> {
         .into_iter()
         .flatten()
         {
-            merge_json(body, &Value::Object(extra.clone()));
+            if self.isolated_consultation {
+                // A provider override must not attach tools or link a separate conversation.
+                let mut extra = extra.clone();
+                for key in [
+                    "tools",
+                    "tool_choice",
+                    "functions",
+                    "function_call",
+                    "previous_response_id",
+                    "conversation",
+                    "messages",
+                    "input",
+                    "instructions",
+                    "system",
+                    "model",
+                    "mcp_servers",
+                ] {
+                    extra.remove(key);
+                }
+                merge_json(body, &Value::Object(extra));
+            } else {
+                merge_json(body, &Value::Object(extra.clone()));
+            }
         }
     }
 
     pub fn fallbacks(&self) -> bool {
-        self.config
-            .fallbacks
-            .unwrap_or_else(|| self.config.is_official_anthropic())
+        self.config.fallbacks.unwrap_or(false)
     }
 
     pub fn eager_input_streaming(&self) -> bool {
-        self.config
-            .eager_input_streaming
-            .unwrap_or_else(|| self.config.is_official_anthropic())
+        self.config.eager_input_streaming.unwrap_or(false)
     }
 
     pub fn tool_result_media(&self) -> bool {
-        self.config
-            .tool_result_media
-            .unwrap_or_else(|| self.config.is_official_anthropic())
+        self.config.tool_result_media.unwrap_or(false)
     }
 
     /// Whether the model takes images and PDFs: true unless the model's
@@ -809,22 +728,9 @@ impl Target<'_> {
     }
 
     pub fn prompt_cache(&self) -> bool {
-        match self.config.protocol {
-            Protocol::Anthropic => self.config.prompt_cache.unwrap_or(true),
-            // Gateways may refuse a parameter they do not know.
-            Protocol::OpenAiResponses | Protocol::OpenAiChat => self
-                .config
-                .prompt_cache
-                .unwrap_or_else(|| self.config.is_official_openai()),
-        }
-    }
-
-    /// Whether reasoning goes back as plain text when the gateway gives no
-    /// encrypted copy. DeepSeek needs the reasoning of every earlier step in
-    /// a conversation with tools; without it the model plans from scratch
-    /// after each call and looks up again what it had worked out.
-    pub fn plain_reasoning(&self) -> bool {
-        is_deepseek(self.model) && !self.config.is_official_openai()
+        self.config
+            .prompt_cache
+            .unwrap_or(self.config.protocol == Protocol::Anthropic)
     }
 
     /// OpenAI only: the `prompt_cache_key` the request carries.
@@ -844,26 +750,11 @@ impl Target<'_> {
     }
 
     pub fn gzip(&self) -> bool {
-        self.config
-            .gzip
-            .unwrap_or_else(|| self.config.is_official_anthropic())
+        self.config.gzip.unwrap_or(false)
     }
 
     pub fn tool_search(&self) -> bool {
-        self.config.protocol == Protocol::Anthropic
-            && self
-                .config
-                .tool_search
-                .unwrap_or_else(|| self.config.is_official_anthropic())
-    }
-
-    /// Whether this provider's requests may carry the advisor tool.
-    pub fn advisor_allowed(&self) -> bool {
-        self.config.protocol == Protocol::Anthropic
-            && self
-                .config
-                .advisor
-                .unwrap_or_else(|| self.config.is_official_anthropic())
+        self.config.protocol == Protocol::Anthropic && self.config.tool_search.unwrap_or(false)
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -875,79 +766,61 @@ impl Target<'_> {
     }
 }
 
-/// The list price of a well-known model, named as for
-/// [`known_context_window`].
-fn known_price(model: &str) -> Option<Price> {
-    let name = model
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .to_ascii_lowercase();
-    let claude = name
-        .find("claude-")
-        .map(|at| &name[at + "claude-".len()..])?;
-    const PRICES: [(&str, Price); 11] = [
-        ("fable-5-1", Price::new(10.0, 50.0, 0.25)),
-        ("mythos-5-1", Price::new(10.0, 50.0, 0.25)),
-        ("fable-", Price::new(10.0, 50.0, 1.0)),
-        ("opus-5-5", Price::new(4.0, 20.0, 0.2)),
-        ("opus-5", Price::new(5.0, 25.0, 0.5)),
-        ("opus-4-", Price::new(5.0, 25.0, 0.5)),
-        ("sonnet-5", Price::new(2.0, 10.0, 0.2)),
-        ("sonnet-4-6", Price::new(3.0, 15.0, 0.3)),
-        ("sonnet-4", Price::new(3.0, 15.0, 0.3)),
-        ("haiku-5", Price::new(0.1, 0.5, 0.01)),
-        ("haiku-4-5", Price::new(1.0, 5.0, 0.1)),
-    ];
-    PRICES
-        .iter()
-        .find(|(prefix, _)| claude.starts_with(prefix))
-        .map(|(_, price)| *price)
-}
-
-/// The context window of a well-known model, by its name as the official
-/// APIs give it, also behind a gateway's prefix (`anthropic/claude-…`,
-/// Bedrock's `us.anthropic.claude-…`) or with a date or tag after it.
-fn known_context_window(model: &str) -> Option<u32> {
-    let name = model
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .to_ascii_lowercase();
-    let name = name.find("claude-").map_or(name.as_str(), |at| &name[at..]);
-    const MILLION: u32 = 1_000_000;
-    let window = if let Some(claude) = name.strip_prefix("claude-") {
-        let one_million = [
-            "opus-4-6",
-            "opus-4-7",
-            "opus-4-8",
-            "opus-5",
-            "sonnet-4-6",
-            "sonnet-5",
-            "haiku-5",
-            "fable-",
-            "mythos-",
-        ];
-        if one_million.iter().any(|p| claude.starts_with(p)) {
-            MILLION
-        } else {
-            200_000
-        }
-    } else if name.starts_with("gpt-5") {
-        400_000
-    } else if name.starts_with("gpt-4.1") {
-        1_047_576
-    } else if name.starts_with("o3") || name.starts_with("o4-mini") {
-        200_000
-    } else {
-        return None;
-    };
-    Some(window)
-}
-
 #[cfg(test)]
-mod request_header_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn endpoints_and_model_names_do_not_select_defaults() {
+        for (protocol, url, cache) in [
+            ("anthropic", "https://api.anthropic.com", true),
+            ("anthropic", "https://proxy.example", true),
+            ("openai-responses", "https://api.openai.com/v1", false),
+            ("openai-chat", "https://proxy.example", false),
+        ] {
+            let settings = serde_json::from_value(serde_json::json!({
+                "model": "p/claude-opus-5",
+                "providers": {"p": {"protocol": protocol, "base_url": url,
+                    "models": {"claude-opus-5": {}, "gpt-5": {}}}}
+            }))
+            .unwrap();
+            let providers = Providers::from_parts(&settings, &|_| None).unwrap();
+            for spec in ["p/claude-opus-5", "p/gpt-5"] {
+                let target = providers.target(spec).unwrap();
+                assert_eq!(target.context_window(), DEFAULT_CONTEXT_WINDOW);
+                assert!(providers.price(spec).is_none());
+                assert_eq!(target.prompt_cache(), cache);
+                assert!(!target.gzip() && !target.tool_search());
+                assert!(!target.eager_input_streaming() && !target.tool_result_media());
+                assert!(!target.fallbacks());
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_model_and_provider_settings_win() {
+        let settings = serde_json::from_value(serde_json::json!({
+            "model": "p/custom", "context_window": 100000,
+            "providers": {"p": {"protocol": "anthropic", "base_url": "https://proxy.example",
+                "context_window": 300000, "gzip": true, "prompt_cache": false,
+                "tool_search": true,
+                "models": {"custom": {"context_window": 500000,
+                    "price": {"input": 2, "output": 8, "cache_read": 0.5}}}}}
+        }))
+        .unwrap();
+        let providers = Providers::from_parts(&settings, &|_| None).unwrap();
+        let target = providers.target("p/custom").unwrap();
+        assert_eq!(target.context_window(), 500000);
+        assert!(target.gzip() && target.tool_search());
+        assert!(!target.prompt_cache());
+        let usage = crate::llm::Usage {
+            input_tokens: 1_000_000,
+            cache_read_tokens: 500_000,
+            cache_write_tokens: 250_000,
+            output_tokens: 125_000,
+        };
+        assert_eq!(providers.price("p/custom").unwrap().cost(&usage), 2.25);
+    }
 
     #[test]
     fn go_routing_is_scoped_to_official_endpoints_and_respects_overrides() {
@@ -985,5 +858,24 @@ mod request_header_tests {
                 assert!(session(&p, "private").is_empty());
             }
         }
+    }
+
+    #[test]
+    fn no_default_model_is_guessed_for_the_implicit_provider() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        let env = |name: &str| (name == "ANTHROPIC_API_KEY").then(|| "key".to_string());
+        let error = match Providers::from_parts(&settings, &env) {
+            Err(error) => error.to_string(),
+            Ok(providers) => panic!("resolved a default model: {}", providers.default_model),
+        };
+        assert!(error.contains("no default model"), "{error}");
+
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "providers": {"p": {"protocol": "openai-chat", "base_url": "https://p.example",
+                "models": {"critic": {}}}}
+        }))
+        .unwrap();
+        let providers = Providers::from_parts(&settings, &|_| None).unwrap();
+        assert_eq!(providers.default_model, "p/critic");
     }
 }

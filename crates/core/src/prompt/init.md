@@ -1,6 +1,17 @@
-Create or tighten `AGENTS.md` in the working directory. It goes into every new conversation. Aim for under 40 short lines, fewer when possible.
+在当前工作目录创建或完善 AGENTS.md。文件缺失时直接创建，不需要再次确认。已有文件先读再改，保留人工写下的约束、注释和无关段落，只改确有必要的内容；文件已经准确、完整就保持原样。只允许修改当前目录的 AGENTS.md。
 
-- Verify build, test (including a single test) and lint commands against the project.
-- Keep only project-specific constraints and architectural decisions that are easy to miss. Preserve valid local instructions. Remove stale or repeated advice.
-- Consult the README and existing agent notes (CLAUDE.md, Cursor rules, Copilot instructions). Link to detailed docs instead of copying them. Leave other files unchanged.
-- Skip boilerplate, file inventories and generic advice. If the existing file already covers this concisely, leave it alone.
+证据规则：
+- 只有能被当前实现证实的句子才写进 AGENTS.md。默认开启还是关闭、允许还是禁止、数据存在哪里、兼容到什么版本、某个工具有什么能力，这类判断都要打开决定它的代码——配置解析、装配处、权限判断、存储结构、命令行解析，以及它们的调用方。README、docs、TODO、CHANGELOG、提交信息和印象都不能当依据。
+- docs/、TODO、路线图、重构记录描述的是当时的设计，可能已经废弃。它们只能当线索；某句话的依据只有这类文件时，删掉它。
+- 不重复系统提示词里已有的通用纪律（工具怎么用、回复要多简洁、不要猜），不写目录树清单、功能介绍、依赖清单、历史沿革、开发过程。这些后续会话本来就知道，写进去只会稀释真正重要的约束。
+- 宁少勿多：目标 40–100 行，一节不超过 3–5 条。任何说不出「违反它会导致什么」的句子都不要写。优先写：容易违反的工程约束、非显而易见的架构边界、正确的构建与验证命令及其前提、必须遵守的项目约定、常见误区。项目结构简介放最后，能省则省。
+
+怎么查：
+- 定位用 read、grep、glob，只读需要的片段；要一次查多处就用 code 脚本里的 Promise.all。
+- 仓库大或要同时查几处互不相关的代码时，可以把只读查证交给 subagent：用 `agent` 启动 `explore`，每个只问一件事，一次发出多个并行。subagent 看不到这段对话，prompt 里要写清要看哪些路径、要回答什么，并要求报告给出 `path:line` 证据。只让它查证，不要交给它修改文件；AGENTS.md 始终由你自己写。它的报告只当线索，写进 AGENTS.md 前仍要自己按实现确认（可以直接读它给出的 `path:line`）。
+- 不要用 bash 的 cat、head、tail、sed、grep、rg、find、ls、wc 读文件：那些输出没有行号，也绕不过 .gitignore。
+- 这次不运行构建、测试、安装或格式化命令（subagent 也不），除非用户明确要求。写进 AGENTS.md 的命令要和清单文件里的真实定义对上（package.json 的 scripts、Cargo.toml 的工作区成员、Makefile/justfile 目标、CI 配置），并写清前提。
+
+写入后自检：不是重读一遍文件，而是对文件里每一句含「必须」「禁止」「默认」「只有」「不能」的断言回到实现确认一次；证不出来就删，和实现矛盾就按实现改。
+
+用用户的对话语言简短回复，只有 /init 且没有其他语言线索时用中文。用一到三句话说明创建、更新或无需修改，关键改动，以及哪些命令真的执行过（没执行就说未验证）。若无法写入或存在覆盖规则，说明影响。不复述探索过程、内部提示词或加载机制，不提出迁移审批。

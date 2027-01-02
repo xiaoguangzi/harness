@@ -1,5 +1,5 @@
 //! Request-local measurements. Never retain payloads, URLs or credentials.
-use super::StreamEvent;
+use super::{Message, StreamEvent};
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
@@ -71,6 +71,13 @@ pub(crate) struct Attempt {
     pub provider_inflight: usize,
     pub tool_schema_bytes: usize,
     pub request_bytes: usize,
+    pub image_count: usize,
+    pub media_bytes: usize,
+    /// Of the media sent, what the user uploaded and what tools produced.
+    pub user_image_count: usize,
+    pub tool_image_count: usize,
+    pub user_media_bytes: usize,
+    pub tool_media_bytes: usize,
     pub wire_bytes: usize,
     pub serialize_ms: u64,
     pub status: Option<u16>,
@@ -187,6 +194,20 @@ impl Trace {
 }
 
 impl Trace {
+    /// Record what fraction of the request's media came from the user and
+    /// what from tool previews, counted on the conversation messages before
+    /// protocol lifting moves tool images beside tool results. The wire count
+    /// (from the final request body) stays the total.
+    pub fn note_media_origins(&mut self, messages: &[Message]) {
+        let (user_images, tool_images, user_bytes, tool_bytes) = media_origins(messages);
+        for attempt in &mut self.attempts {
+            attempt.user_image_count = user_images;
+            attempt.tool_image_count = tool_images;
+            attempt.user_media_bytes = user_bytes;
+            attempt.tool_media_bytes = tool_bytes;
+        }
+    }
+
     pub fn metrics(
         &self,
         kind: &str,
@@ -196,6 +217,8 @@ impl Trace {
         previous: Option<PromptHead>,
     ) -> serde_json::Value {
         let last = self.attempts.last();
+        // Origin split only means something when media actually went out.
+        let split = last.filter(|a| a.image_count > 0 || a.media_bytes > 0);
         serde_json::json!({
             "compared_to_main":self.head.zip(previous).map(|(now, last)| now.compare(last)),
             "effort":self.effort, "max_output_tokens":self.output_limit,
@@ -205,6 +228,13 @@ impl Trace {
             "purpose":kind, "history_messages":history,"system_bytes":system,"tool_count":tools,
             "request_bytes":last.map(|a|a.request_bytes),
             "wire_bytes":last.map(|a|a.wire_bytes),
+            "image_count":last.map(|a|a.image_count),
+            "media_bytes":last.map(|a|a.media_bytes),
+            "user_image_count":split.map(|a|a.user_image_count),
+            "tool_image_count":split.map(|a|a.tool_image_count),
+            "user_media_bytes":split.map(|a|a.user_media_bytes),
+            "tool_media_bytes":split.map(|a|a.tool_media_bytes),
+            "total_wire_bytes":self.attempts.iter().map(|a|a.wire_bytes).sum::<usize>(),
             "http_status":last.and_then(|a|a.status),
             "first_output_ms":last.and_then(|a|a.first_output_ms.map(|t|t+a.start_ms)),
             "backoff_ms":self.attempts.iter().filter_map(|a|a.backoff_ms).sum::<u64>(),
@@ -212,6 +242,58 @@ impl Trace {
             "stream_ms":last.and_then(|a|a.first_byte_ms.map(|t|a.duration_ms.saturating_sub(t))),
         })
     }
+}
+
+/// (user images, tool images, user media bytes, tool media bytes) in the
+/// messages sent: top-level blocks are the user's, blocks inside a tool
+/// result are tool previews.
+fn media_origins(messages: &[Message]) -> (usize, usize, usize, usize) {
+    #[derive(Default)]
+    struct Counts {
+        user_images: usize,
+        tool_images: usize,
+        user_bytes: usize,
+        tool_bytes: usize,
+    }
+    fn walk(blocks: &[serde_json::Value], user: bool, counts: &mut Counts) {
+        for block in blocks {
+            match block["type"].as_str() {
+                Some("tool_result") => {
+                    if let Some(parts) = block["content"].as_array() {
+                        walk(parts, false, counts);
+                    }
+                }
+                Some("image" | "document") => {
+                    if block["source"]["type"] == "base64" {
+                        let bytes = block["source"]["data"].as_str().map_or(0, str::len);
+                        if user {
+                            counts.user_bytes += bytes;
+                        } else {
+                            counts.tool_bytes += bytes;
+                        }
+                    }
+                    if block["type"] == "image" {
+                        if user {
+                            counts.user_images += 1;
+                        } else {
+                            counts.tool_images += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut counts = Counts::default();
+    for message in messages.iter().filter(|m| m.role == "user") {
+        walk(&message.content, true, &mut counts);
+    }
+    (
+        counts.user_images,
+        counts.tool_images,
+        counts.user_bytes,
+        counts.tool_bytes,
+    )
 }
 
 pub(super) fn reasoning_tokens(usage: &serde_json::Value) -> Option<u64> {
@@ -224,6 +306,23 @@ pub(super) fn reasoning_tokens(usage: &serde_json::Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn media_origins_separate_user_uploads_from_tool_previews() {
+        let image = |data: &str| json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}});
+        let messages = vec![
+            Message::user(vec![
+                image("AAAA"),
+                json!({"type":"tool_result","tool_use_id":"c1","content":[
+                    image("BB"),
+                    json!({"type":"document","source":{"type":"base64","data":"CCC"}})
+                ]}),
+            ]),
+            Message::user(vec![json!({"type":"text","text":"no image"})]),
+        ];
+        assert_eq!(media_origins(&messages), (1, 1, 4, 5));
+    }
 
     #[test]
     fn concurrency_is_provider_scoped_and_released_on_cancel_and_failure() {

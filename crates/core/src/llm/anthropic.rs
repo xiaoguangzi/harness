@@ -11,41 +11,17 @@ use serde_json::{Value, json};
 
 use super::config::{CacheTtl, Target};
 use super::{
-    Message, Response, StreamEvent, ToolDef, Usage, advisor, http, parse_tool_input, references,
+    Message, Response, StreamEvent, ToolDef, Usage, http, parse_tool_input, references,
     references_as_text, same_source,
 };
 
 pub(super) const API_VERSION: &str = "2023-06-01";
-/// The server-side tool search tool, which earlier versions used: its
-/// calls in saved conversations are left out.
-const SERVER_TOOL_SEARCH: &str = "tool_search_tool_bm25";
 /// Models, as (base URL, model), whose requests failed with deferred tools
 /// and went through with every tool in full: one model of a gateway may
 /// take them where another does not.
 static NO_TOOL_SEARCH: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 /// Server-side refusal fallback, `fallbacks: "default"` form.
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
-/// Advisors the API refused for a model, as (base URL, model, advisor):
-/// requests to it go on without them.
-static NO_ADVISOR: Mutex<BTreeSet<(String, String, String)>> = Mutex::new(BTreeSet::new());
-
-/// Whether the API refused `advisor` as the advisor of `target`'s model.
-pub(super) fn advisor_refused(target: &Target<'_>, advisor: &str) -> bool {
-    let key = (
-        target.config.base_url.clone(),
-        target.model.to_string(),
-        advisor.to_string(),
-    );
-    NO_ADVISOR.lock().unwrap().contains(&key)
-}
-
-/// Whether `error` is the API refusing the advisor tool: the pairing, or a
-/// gateway that does not know the tool.
-fn refuses_advisor(error: &anyhow::Error) -> bool {
-    matches!(http::status(error), Some(400 | 422))
-        && error.to_string().to_ascii_lowercase().contains("advisor")
-}
-
 pub(super) async fn create(
     http_client: &reqwest::Client,
     target: &Target<'_>,
@@ -55,14 +31,12 @@ pub(super) async fn create(
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
     trace: &mut super::trace::Trace,
 ) -> Result<Response> {
-    let mut target = *target;
-    let mut defer = defers(&target) && tools.iter().any(|t| t.defer_loading);
+    let mut defer = defers(target) && tools.iter().any(|t| t.defer_loading);
     let mut deferring_refused = false;
-    let mut refused_advisor = None;
     let url = target.url("messages");
     let resp = loop {
-        let body = build_body(&target, system, tools, messages, defer);
-        let headers = request_headers(&target, &body);
+        let body = build_body(target, system, tools, messages, defer);
+        let headers = request_headers(target);
         on_event(StreamEvent::RequestStart);
         match http::post(
             http_client,
@@ -75,17 +49,6 @@ pub(super) async fn create(
         )
         .await
         {
-            // The API refused the advisor: without it, now and, if that
-            // works, from now on for this model.
-            Err(e) if target.advisor.is_some() && refuses_advisor(&e) => {
-                let advisor = target.advisor.take().unwrap_or_default();
-                refused_advisor = Some((
-                    target.config.base_url.clone(),
-                    target.model.to_string(),
-                    advisor.to_string(),
-                ));
-                on_event(StreamEvent::AdvisorRefused(&super::retry_reason(&e)));
-            }
             // Perhaps the model cannot defer tools: every tool in full then,
             // and so from now on with this provider if that works.
             Err(e) if defer && matches!(http::status(&e), Some(400 | 422)) => {
@@ -95,9 +58,6 @@ pub(super) async fn create(
             Ok(resp) => break resp,
         }
     };
-    if let Some(key) = refused_advisor {
-        NO_ADVISOR.lock().unwrap().insert(key);
-    }
     if deferring_refused {
         NO_TOOL_SEARCH
             .lock()
@@ -109,11 +69,7 @@ pub(super) async fn create(
         trace.event(&event);
         on_event(event);
     };
-    let mut acc = Accumulator {
-        provider: target.provider.to_string(),
-        advisor: target.advisor.map(String::from),
-        ..Default::default()
-    };
+    let mut acc = Accumulator::default();
     let result = http::read_sse(resp, "message_stop", on_event, |event, emit| {
         acc.apply(event, emit)
     })
@@ -130,8 +86,8 @@ pub(super) async fn create(
     Ok(response)
 }
 
-/// The headers of a request with `body`: the betas it needs among them.
-fn request_headers(target: &Target<'_>, body: &Value) -> Vec<(String, String)> {
+/// Protocol headers for the enabled features.
+fn request_headers(target: &Target<'_>) -> Vec<(String, String)> {
     let mut headers = target.headers();
     if !headers
         .iter()
@@ -142,20 +98,6 @@ fn request_headers(target: &Target<'_>, body: &Value) -> Vec<(String, String)> {
     let mut betas = Vec::new();
     if target.fallbacks() {
         betas.push(FALLBACK_BETA);
-    }
-    // Also for a history with the advisor's blocks in it, when the tool is
-    // not sent.
-    let advised = body["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|m| m["content"].as_array().into_iter().flatten());
-    if target.advisor.is_some()
-        || advised
-            .clone()
-            .any(|b| advisor::is_call(b) || advisor::is_result(b))
-    {
-        betas.push(advisor::BETA);
     }
     if !betas.is_empty()
         && !headers
@@ -191,7 +133,7 @@ fn build_body(
     let spec = target.spec();
     let eager = target.eager_input_streaming();
     let names: HashSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-    let mut tools: Vec<Value> = tools
+    let tools: Vec<Value> = tools
         .iter()
         .map(|t| {
             let mut def = json!({"name": t.name, "description": t.description, "input_schema": t.input_schema});
@@ -204,9 +146,6 @@ fn build_body(
             def
         })
         .collect();
-    if let Some(model) = target.advisor {
-        tools.push(advisor::tool(model));
-    }
     let media_inside = target.tool_result_media();
     let multimodal = target.multimodal();
     let messages: Vec<Value> = messages
@@ -281,29 +220,22 @@ fn system_prompt(system: &str, cache: Option<&Value>) -> Value {
     }
 }
 
-/// A message's blocks as sent to `spec`: OpenAI reasoning items never go to
-/// Anthropic, thinking blocks and the advisor's only go back to the model
-/// that wrote them (plain advice as text to others), and server-side tool
-/// searches, from earlier versions, not at all.
+/// A message's blocks as sent to `spec`: only the blocks the API takes
+/// back go, and thinking blocks only to the model that wrote them. Blocks
+/// from server-side tools earlier versions used, and OpenAI reasoning items,
+/// are left out.
 fn history_blocks(message: &Message, spec: &str) -> Vec<Value> {
     let own = same_source(message, spec);
-    let blocks: Vec<Value> = message
+    message
         .content
         .iter()
         .filter(|b| match b["type"].as_str().unwrap_or("") {
-            "openai_reasoning" => false,
-            "thinking" | "redacted_thinking" => own,
-            "server_tool_use" if b["name"] == SERVER_TOOL_SEARCH => false,
-            "tool_search_tool_result" => false,
-            _ => true,
+            "text" | "tool_use" | "tool_result" | "image" | "document" => true,
+            "thinking" | "redacted_thinking" => own && b.get("chat_field").is_none(),
+            _ => false,
         })
         .cloned()
-        .collect();
-    if own || message.role != "assistant" {
-        blocks
-    } else {
-        advisor::for_other_model(blocks)
-    }
+        .collect()
 }
 
 /// A tool result's `content` with its `tool_reference` blocks as the
@@ -387,10 +319,6 @@ struct Accumulator {
     /// blocks (split by citations, or by gateways that open a block per
     /// chunk) are one run of text, ended by a tool call or the message end.
     text_open: bool,
-    /// The provider, for the advisor's usage, and the advisor the request
-    /// carries.
-    provider: String,
-    advisor: Option<String>,
 }
 
 impl Accumulator {
@@ -422,17 +350,6 @@ impl Accumulator {
                     "tool_use" => on_event(StreamEvent::ToolInputStart(
                         content[index]["name"].as_str().unwrap_or(""),
                     )),
-                    _ if advisor::is_call(&content[index]) => {
-                        on_event(StreamEvent::AdvisorStart(
-                            self.advisor.as_deref().unwrap_or(advisor::TOOL_NAME),
-                        ));
-                    }
-                    // It comes whole, with no deltas.
-                    _ if advisor::is_result(&content[index]) => {
-                        on_event(StreamEvent::AdvisorResult(advisor::Outcome::of(
-                            &content[index],
-                        )));
-                    }
                     _ => {}
                 }
             }
@@ -550,8 +467,8 @@ impl Accumulator {
         if let Some(output) = usage["output_tokens"].as_u64() {
             total.output_tokens = output;
         }
-        // With the advisor, a response is several requests: the model's
-        // (`message`), which the totals add up, and the advisor's, which
+        // A response can span several requests: the model's (`message`),
+        // which the totals add up, and server-side tools' iterations, which
         // they leave out.
         if let Some(iterations) = usage["iterations"].as_array() {
             let tokens = |i: &Value| Usage {
@@ -572,20 +489,6 @@ impl Accumulator {
                 .rfind(|i| i["type"] == "message")
                 .map(tokens);
             self.response.context_tokens = last.map(|u| u.input_tokens + u.output_tokens);
-            self.response.advisor_usage = iterations
-                .iter()
-                .filter(|i| i["type"] == "advisor_message")
-                .map(|i| {
-                    (
-                        format!(
-                            "{}/{}",
-                            self.provider,
-                            i["model"].as_str().unwrap_or(advisor::TOOL_NAME)
-                        ),
-                        tokens(i),
-                    )
-                })
-                .collect();
         }
     }
 
@@ -616,5 +519,47 @@ fn content_for_history(content: &[Value]) -> Vec<Value> {
             .chain(&content[i + 1..])
             .cloned()
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn replays_native_thinking_only_for_its_source() {
+        let signed = json!({"type":"thinking","thinking":"plan","signature":"opaque"});
+        let redacted = json!({"type":"redacted_thinking","data":"opaque"});
+        let message = Message {
+            role: "assistant",
+            source: Some("p/custom".into()),
+            at: None,
+            content: vec![
+                signed.clone(),
+                redacted.clone(),
+                json!({"type":"thinking","thinking":"chat","chat_field":"reasoning"}),
+                json!({"type":"openai_reasoning","item":{"type":"reasoning"}}),
+            ],
+        };
+        assert_eq!(history_blocks(&message, "p/custom"), vec![signed, redacted]);
+        assert!(history_blocks(&message, "q/custom").is_empty());
+    }
+
+    #[test]
+    fn drops_blocks_from_retired_server_tools() {
+        let message = Message {
+            role: "assistant",
+            source: Some("p/custom".into()),
+            at: None,
+            content: vec![
+                json!({"type":"server_tool_use","name":"advisor","id":"s1","input":{}}),
+                json!({"type":"advisor_tool_result","content":{"type":"advisor_result","text":"old advice"}}),
+                json!({"type":"text","text":"kept"}),
+            ],
+        };
+        assert_eq!(
+            history_blocks(&message, "p/custom"),
+            vec![json!({"type":"text","text":"kept"})]
+        );
     }
 }

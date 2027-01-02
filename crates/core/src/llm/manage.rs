@@ -575,7 +575,7 @@ fn sync(name: &str, args: &[&str]) -> Result<Vec<String>> {
                 lines.push(format!("{what}: {}", specs.join(", ")));
             }
         }
-        for key in ["model", "subagent_model", "title_model"] {
+        for key in ["model", "subagent_model", "title_model", "advisor_model"] {
             if let Some(set) = s
                 .get(key)
                 .and_then(Value::as_str)

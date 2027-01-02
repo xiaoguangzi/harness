@@ -204,6 +204,8 @@ pub async fn post(
         .as_u64()
         .or_else(|| body["max_tokens"].as_u64());
     trace.last().tool_schema_bytes = schema_bytes;
+    media_stats(&body["messages"], trace.last());
+    media_stats(&body["input"], trace.last());
     req = match compressed {
         Some(bytes) => req.header("content-encoding", "gzip").body(bytes),
         None => req.body(plain),
@@ -396,4 +398,59 @@ impl fmt::Display for Progress {
         }
         f.write_str(")")
     }
+}
+
+// Inspect only typed content in the final request. Bytes count encoded payload
+// before optional gzip, without retaining data or scanning arbitrary tool JSON.
+fn media_stats(v: &Value, stats: &mut super::trace::Attempt) {
+    if let Some(parts) = v.as_array() {
+        for part in parts {
+            media_stats(part, stats);
+        }
+        return;
+    }
+    let (image, data) = match v["type"].as_str() {
+        Some("image" | "document") => (v["type"] == "image", v["source"]["data"].as_str()),
+        Some("input_image") => (true, v["image_url"].as_str()),
+        Some("image_url") => (true, v["image_url"]["url"].as_str()),
+        Some("input_file") => (false, v["file_data"].as_str()),
+        Some("file") => (false, v["file"]["file_data"].as_str()),
+        _ => {
+            if v["content"].is_array() {
+                media_stats(&v["content"], stats);
+            }
+            if v["output"].is_array() {
+                media_stats(&v["output"], stats);
+            }
+            return;
+        }
+    };
+    stats.image_count += usize::from(image);
+    if let Some(data) = data {
+        stats.media_bytes += if data.starts_with("data:") {
+            data.split_once(',').map_or(0, |(_, s)| s.len())
+        } else if v["source"]["type"] == "base64" {
+            data.len()
+        } else {
+            0
+        };
+    }
+}
+
+#[test]
+fn metrics_count_all_protocols_without_counting_tool_arguments() {
+    let mut stats = super::trace::Attempt::default();
+    media_stats(
+        &serde_json::json!([
+            {"role":"user","content":[{"type":"tool_result","content":[
+               {"type":"image","source":{"type":"base64","data":"ABCD"}},
+               {"type":"document","source":{"type":"base64","data":"AAAA"}}
+            ]}]},
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BBBB"}}]},
+            {"type":"input_image","image_url":"data:image/png;base64,CCCC"},
+            {"type":"function_call","arguments":"data:image/png;base64,ignored"}
+        ]),
+        &mut stats,
+    );
+    assert_eq!((stats.image_count, stats.media_bytes), (3, 16));
 }

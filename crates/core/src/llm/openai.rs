@@ -15,8 +15,8 @@
 //! Output items come back the other way: `message` text becomes `text`
 //! blocks, `function_call` becomes `tool_use`, and a `reasoning` item that
 //! carries `encrypted_content` is kept as an `openai_reasoning` block so it
-//! can be replayed to the same model on the next request. Gateways to DeepSeek
-//! give no encrypted copy: there the reasoning is kept, and replayed, as text
+//! can be replayed to the same model on the next request. When a gateway
+//! gives no encrypted copy, the reasoning is kept, and replayed, as text
 //! (see [`replayed_reasoning`]).
 
 use anyhow::Result;
@@ -54,10 +54,7 @@ pub(super) async fn create(
         trace.event(&event);
         on_event(event);
     };
-    let mut acc = Accumulator {
-        plain_reasoning: target.plain_reasoning(),
-        ..Default::default()
-    };
+    let mut acc = Accumulator::default();
     http::read_sse(resp, "response.completed", on_event, |event, emit| {
         acc.apply(event, emit)
     })
@@ -135,9 +132,7 @@ fn assistant_items(message: &Message, own: bool, input: &mut Vec<Value>) {
             );
         }
     };
-    // The advisor's plain advice, from a Claude model's turn, as text.
-    let blocks = super::advisor::for_other_model(message.content.clone());
-    for block in &blocks {
+    for block in &message.content {
         match block["type"].as_str().unwrap_or("") {
             "text" => text.push(json!({"type": "output_text", "text": block["text"]})),
             "tool_use" => {
@@ -265,8 +260,6 @@ struct Accumulator {
     final_response: Option<Value>,
     /// Whether text has streamed since the last completed message item.
     text_open: bool,
-    /// Whether reasoning without an encrypted copy is kept as text.
-    plain_reasoning: bool,
     /// The reasoning streamed since the last completed reasoning item.
     streamed_reasoning: String,
 }
@@ -288,9 +281,7 @@ impl Accumulator {
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 let delta = event["delta"].as_str().unwrap_or("");
-                if self.plain_reasoning {
-                    self.streamed_reasoning.push_str(delta);
-                }
+                self.streamed_reasoning.push_str(delta);
                 on_event(StreamEvent::ThinkingDelta(delta));
             }
             "response.function_call_arguments.delta" => {
@@ -314,9 +305,7 @@ impl Accumulator {
                     "message" => self.end_text(&item, on_event),
                     "reasoning" => {
                         let streamed = std::mem::take(&mut self.streamed_reasoning);
-                        if self.plain_reasoning {
-                            item = with_plain_reasoning(item, streamed);
-                        }
+                        item = with_plain_reasoning(item, streamed);
                     }
                     _ => {}
                 }
@@ -388,20 +377,18 @@ impl Accumulator {
         }
         // Some gateways stream reasoning without ever completing its item, or
         // complete it only in the final output.
-        if self.plain_reasoning {
-            let streamed = std::mem::take(&mut self.streamed_reasoning);
-            match self
-                .items
-                .iter_mut()
-                .find(|item| item["type"] == "reasoning")
-            {
-                Some(item) => *item = with_plain_reasoning(item.take(), streamed),
-                None if !streamed.trim().is_empty() => {
-                    let item = json!({"type": "reasoning"});
-                    self.items.insert(0, with_plain_reasoning(item, streamed));
-                }
-                None => {}
+        let streamed = std::mem::take(&mut self.streamed_reasoning);
+        match self
+            .items
+            .iter_mut()
+            .find(|item| item["type"] == "reasoning")
+        {
+            Some(item) => *item = with_plain_reasoning(item.take(), streamed),
+            None if !streamed.trim().is_empty() => {
+                let item = json!({"type": "reasoning"});
+                self.items.insert(0, with_plain_reasoning(item, streamed));
             }
+            None => {}
         }
 
         let mut response = Response::default();
@@ -454,8 +441,7 @@ impl Accumulator {
                     );
                 }
                 "reasoning"
-                    if item["encrypted_content"].is_string()
-                        || (self.plain_reasoning && has_plain_reasoning(item)) =>
+                    if item["encrypted_content"].is_string() || has_plain_reasoning(item) =>
                 {
                     response
                         .content
@@ -577,22 +563,22 @@ mod tests {
 
     #[test]
     fn plain_reasoning_is_kept_once_and_replayed_where_gateways_read_it() {
-        let response = |plain_reasoning, item| {
+        let response = |streamed: &str, item| {
             Accumulator {
                 items: vec![item],
-                plain_reasoning,
-                streamed_reasoning: if plain_reasoning {
-                    "the plan".into()
-                } else {
-                    String::new()
-                },
+                streamed_reasoning: streamed.into(),
                 ..Default::default()
             }
             .finish()
         };
         let bare = json!({"type": "reasoning", "id": "rs_1", "summary": []});
-        assert!(response(false, bare.clone()).content.is_empty());
-        let kept = response(true, bare).content;
+        assert!(response("", bare.clone()).content.is_empty());
+        let encrypted = json!({"type": "reasoning", "encrypted_content": "opaque", "summary": []});
+        assert_eq!(
+            response("summary", encrypted.clone()).content[0]["item"],
+            encrypted
+        );
+        let kept = response("the plan", bare).content;
         assert_eq!(kept[0]["item"]["summary"], json!([]));
         assert_eq!(super::super::reasoning_text(&kept[0]), "the plan");
 
@@ -602,12 +588,12 @@ mod tests {
             source: Some(source.into()),
             at: None,
         };
-        let sent = to_input(&[message("p/deepseek-x")], "p/deepseek-x");
+        let sent = to_input(&[message("p/custom")], "p/custom");
         assert_eq!(
             sent[0]["summary"],
             json!([{"type": "summary_text", "text": "the plan"}])
         );
         assert_eq!(sent[0]["content"][0]["text"], "the plan");
-        assert!(to_input(&[message("p/other")], "p/deepseek-x").is_empty());
+        assert!(to_input(&[message("p/other")], "p/custom").is_empty());
     }
 }

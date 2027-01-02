@@ -13,6 +13,7 @@
 //! only ever sent back to that same model.
 
 pub mod advisor;
+pub(crate) use http::status as http_status;
 mod anthropic;
 pub mod config;
 mod http;
@@ -108,14 +109,6 @@ pub enum StreamEvent<'a> {
         max: u32,
         wait: Duration,
     },
-    /// The model called the advisor, the model named: the response pauses
-    /// while it reads the conversation.
-    AdvisorStart(&'a str),
-    /// The advisor answered.
-    AdvisorResult(advisor::Outcome),
-    /// The API refused the advisor (`reason` says why); the request was
-    /// sent again without it, and so are later ones on this model.
-    AdvisorRefused(&'a str),
 }
 
 /// Why a response broke off, in one line: how far its stream got and the
@@ -152,18 +145,14 @@ pub struct Response {
     /// `tool_use` id -> raw input text, for tool calls whose streamed input
     /// was not a valid JSON object. Their `input` in `content` is `{}`.
     pub invalid_tool_inputs: HashMap<String, String>,
-    /// Token counts, when the gateway reports them. They leave out the
-    /// advisor's, which [`Response::advisor_usage`] has.
+    /// Token counts, when the gateway reports them.
     pub usage: Option<Usage>,
     /// Only populated from provider accounting, never inferred from text.
     pub reasoning_tokens: Option<u64>,
-    /// What the advisor's consultations in this response used, by the
-    /// advisor's `provider/model`.
-    pub advisor_usage: Vec<(String, Usage)>,
     /// The size of the context after this response, in tokens, when it
-    /// differs from [`Usage::input_tokens`] plus output. Advisor usage can
-    /// combine several requests, and stateless responses can omit reasoning
-    /// from the next request.
+    /// differs from [`Usage::input_tokens`] plus output. A response made of
+    /// several requests does not add up to it, and stateless responses can
+    /// omit reasoning from the next request.
     pub context_tokens: Option<u64>,
 }
 
@@ -212,6 +201,9 @@ fn http_client() -> Result<reqwest::Client> {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    // Background jobs account for and retry each attempt themselves.
+    single_attempt_cap: Option<u32>,
+    isolated_consultation: bool,
     providers: Arc<Providers>,
     spec: String,
     /// Set by `/effort`; replaces the configured effort for every model.
@@ -250,6 +242,8 @@ impl Client {
             subagent_model: None,
             advisor: None,
             conversation: None,
+            single_attempt_cap: None,
+            isolated_consultation: false,
         })
     }
 
@@ -343,11 +337,15 @@ impl Client {
         }
     }
 
-    /// Chooses the advisor for this session (an alias or model name), or
-    /// turns it off with `None`. Kept across [`Client::switch`], and for the
-    /// subagents, which check the pairing against their own model.
+    /// Override the advisor for this session.
     pub fn set_advisor(&mut self, model: Option<&str>) {
         self.advisor = Some(model.and_then(advisor::parse));
+    }
+
+    /// Issue one bounded request. The caller owns the retry policy.
+    pub fn single_attempt(mut self, output_cap: u32) -> Self {
+        self.single_attempt_cap = Some(output_cap);
+        self
     }
 
     /// The same client without the advisor, for requests that need no
@@ -359,45 +357,34 @@ impl Client {
         }
     }
 
-    /// Whether this model's requests carry the advisor.
+    /// Resolve qualified IDs strictly. Never route a missing provider through another one.
+    pub(crate) fn advisor_client(&self) -> Result<Self> {
+        let spec = self
+            .advisor_model()
+            .ok_or_else(|| anyhow::anyhow!("Advisor is off"))?;
+        let mut client = if spec.contains('/') {
+            self.switch_resolved(spec)?
+        } else {
+            self.switch(spec)?
+        };
+        client.set_effort(None);
+        client.single_attempt_cap = None;
+        client.isolated_consultation = true;
+        client.conversation = None;
+        Ok(client.without_advisor())
+    }
+
     pub fn advisor_state(&self) -> AdvisorState<'_> {
         let Some(model) = self.advisor_model() else {
             return AdvisorState::Off;
         };
-        let Ok(target) = self.providers.target(&self.spec) else {
-            return AdvisorState::Off;
-        };
-        let unused = |reason: String| AdvisorState::Unused { model, reason };
-        if target.config.protocol != Protocol::Anthropic {
-            let api = match target.config.protocol {
-                Protocol::Anthropic => "Anthropic Messages API",
-                Protocol::OpenAiResponses => "OpenAI Responses API",
-                Protocol::OpenAiChat => "OpenAI Chat Completions API",
-            };
-            return unused(format!(
-                "{} speaks the {api}; the advisor needs the Anthropic API",
-                target.provider
-            ));
+        match self.advisor_client() {
+            Ok(_) => AdvisorState::On(model),
+            Err(e) => AdvisorState::Unused {
+                model,
+                reason: e.to_string(),
+            },
         }
-        if !target.advisor_allowed() {
-            return unused(format!(
-                "{} is a gateway: set \"advisor\": true on it if it passes the advisor tool on to the Anthropic API",
-                target.provider
-            ));
-        }
-        if !advisor::accepts(target.model, model) {
-            return unused(format!(
-                "{model} cannot advise {}: the advisor must be a Claude model at least as capable",
-                target.model
-            ));
-        }
-        if anthropic::advisor_refused(&target, model) {
-            return unused(format!(
-                "the API refused it as the advisor of {}",
-                target.model
-            ));
-        }
-        AdvisorState::On(model)
     }
 
     pub fn effort_override(&self) -> Option<Effort> {
@@ -478,10 +465,9 @@ impl Client {
         trace: &mut trace::Trace,
     ) -> Result<Response> {
         let mut target = self.providers.target(&self.spec)?;
+        target.output_cap = self.single_attempt_cap;
+        target.isolated_consultation = self.isolated_consultation;
         target.effort = self.effort.unwrap_or(target.effort);
-        if let AdvisorState::On(model) = self.advisor_state() {
-            target.advisor = Some(model);
-        }
         // Standalone requests (e.g. background summaries) may have no
         // conversation. Allocate once so all retries use the same ID.
         let standalone;
@@ -529,6 +515,9 @@ impl Client {
             }
             match result {
                 Err(error) => {
+                    if self.single_attempt_cap.is_some() {
+                        return Err(error);
+                    }
                     let Some((wait, max)) = http::retry_delay(&error, attempt + 1) else {
                         return Err(error);
                     };

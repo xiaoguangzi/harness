@@ -29,8 +29,8 @@ use crate::tools::{FileTracker, number_lines};
 
 const MAX_TEXT_LINES: usize = 2000;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
-/// The API takes images up to 5 MB in base64.
-pub const MAX_IMAGE_BYTES: u64 = 3_932_160;
+/// The API takes images up to 5 MB in base64; one budget for uploads and previews.
+pub use crate::tools::media::MAX_IMAGE_BYTES;
 pub(crate) const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 500;
 const TRAILING_PUNCTUATION: &[char] = &[
@@ -240,6 +240,13 @@ fn attach(mention: &Mention, files: &FileTracker) -> Result<Attachment, String> 
     let (attachment, whole) = text_attachment(mention, &String::from_utf8_lossy(&bytes), None)?;
     if whole {
         files.record(path);
+    } else if let Some((start, end)) = mention.lines {
+        files.record_excerpt(
+            path,
+            start,
+            end,
+            String::from_utf8_lossy(&bytes).lines().count(),
+        );
     } else {
         files.record_partial(path);
     }
@@ -373,7 +380,7 @@ fn text_attachment(
 }
 
 /// A text file as an attachment block, as `@path` attaches it but cut to
-/// `max_bytes` (on a line boundary, saying so), and recorded in `files`.
+/// `max_bytes` (on a line boundary, saying so), using recently accessed ranges. Only a complete copy counts as a whole read.
 /// `None` for a file that is gone, binary or empty.
 pub fn reattach(path: &Path, max_bytes: usize, files: &FileTracker) -> Option<Value> {
     let meta = std::fs::metadata(path)
@@ -384,36 +391,59 @@ pub fn reattach(path: &Path, max_bytes: usize, files: &FileTracker) -> Option<Va
         .filter(|b| !b.contains(&0))?;
     let text = String::from_utf8_lossy(&bytes);
     let total = text.lines().count();
-    let mut body = number_lines(&text, 1, MAX_TEXT_LINES).ok()?;
-    let mut shown = body.lines().count();
-    if body.len() > max_bytes {
-        // `max_bytes` comes from a token budget, so it can land inside a
-        // multibyte character. Clamp to a char boundary before slicing.
-        let mut end = max_bytes;
-        while end > 0 && !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        let cut = body[..end].rfind('\n').map_or(0, |i| i + 1);
-        body.truncate(cut);
-        shown = body.lines().count();
+    let mut ranges = files.focus_ranges(path, &bytes);
+    if ranges.is_empty() {
+        ranges.push((1, total));
     }
     let cwd = workdir::get();
     let name = path.strip_prefix(&cwd).unwrap_or(path).display();
-    let (attr, note) = match shown < total {
-        true => (
-            format!(" lines=\"1-{shown}\""),
-            format!("... ({total} lines in all; read the rest if you need it)\n"),
-        ),
-        false => (String::new(), String::new()),
-    };
-    // Reattachment may truncate a previously complete read; never
-    // downgrade its tracker state just because this copy is cut short.
-    if shown >= total {
-        files.record(path);
+    let mut selected = std::collections::BTreeMap::new();
+    let mut remaining = max_bytes;
+    for (first, last) in ranges {
+        if remaining == 0 || first > last {
+            break;
+        }
+        let numbered = number_lines(&text, first, (last - first + 1).min(MAX_TEXT_LINES)).ok()?;
+        for (n, line) in (first..=last).zip(numbered.lines()) {
+            if line.starts_with("...") || line.len() + 1 > remaining {
+                break;
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = selected.entry(n) {
+                remaining -= line.len() + 1;
+                entry.insert(line.to_owned());
+            }
+        }
     }
-    Some(
-        json!({"type": "text", "text": format!("<file path=\"{name}\"{attr}>\n{body}{note}</file>")}),
-    )
+
+    let mut spans = Vec::new();
+    let mut body = String::new();
+    let mut last = 0;
+    let mut start = 0;
+    for (n, line) in selected {
+        if last == 0 || n != last + 1 {
+            if last != 0 {
+                spans.push(format!("{start}-{last}"));
+                body.push_str("...\n");
+            }
+            start = n;
+        }
+        last = n;
+        body.push_str(&line);
+        body.push('\n');
+    }
+    if last > 0 {
+        spans.push(format!("{start}-{last}"));
+    }
+    let attr = if spans.len() == 1 && start == 1 && last == total {
+        files.record(path);
+        String::new()
+    } else {
+        body.push_str(&format!(
+            "... ({total} lines in all; read the rest if you need it)\n"
+        ));
+        format!(" lines=\"{}\" total=\"{total}\"", spans.join(","))
+    };
+    Some(json!({"type":"text","text":format!("<file path=\"{name}\"{attr}>\n{body}</file>")}))
 }
 
 fn attach_dir(dir: &str) -> Result<Attachment, String> {

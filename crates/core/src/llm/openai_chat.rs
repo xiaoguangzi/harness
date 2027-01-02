@@ -9,7 +9,7 @@
 //! | assistant `text`                   | assistant `content`                       |
 //! | assistant `tool_use`               | assistant `tool_calls`                    |
 //! | user `tool_result`                 | `tool` message (images and PDFs follow in a user message) |
-//! | `thinking` / `openai_reasoning`    | dropped (not replayed by this API)        |
+//! | same-source `thinking` | assistant `reasoning_content` or `reasoning` |
 //!
 //! Output comes back the other way: `content` deltas become `text` blocks,
 //! `reasoning_content` / `reasoning` deltas become `thinking` blocks, and
@@ -79,13 +79,14 @@ fn build_body(target: &Target<'_>, system: &str, tools: &[ToolDef], messages: &[
     if !system.trim().is_empty() {
         converted.push(json!({"role": "system", "content": system}));
     }
-    converted.extend(to_messages(messages));
+    converted.extend(to_messages(messages, &target.spec()));
     let mut body = json!({
         "model": target.model,
         "messages": converted,
         "stream": true,
         "stream_options": {"include_usage": true},
         "max_tokens": target.max_tokens(),
+        "reasoning_effort": target.effort.as_str(),
     });
     if !tools.is_empty() {
         body["tools"] = Value::Array(
@@ -105,11 +106,6 @@ fn build_body(target: &Target<'_>, system: &str, tools: &[ToolDef], messages: &[
         );
         body["parallel_tool_calls"] = json!(true);
     }
-    // DeepSeek rejects parameters it does not know; `extra_body` can still
-    // set it for gateways that expect it.
-    if !super::config::is_deepseek(target.model) {
-        body["reasoning_effort"] = json!(target.effort.as_str());
-    }
     if let Some(key) = target.prompt_cache_key() {
         body["prompt_cache_key"] = json!(key);
     }
@@ -117,23 +113,35 @@ fn build_body(target: &Target<'_>, system: &str, tools: &[ToolDef], messages: &[
     body
 }
 
-fn to_messages(messages: &[Message]) -> Vec<Value> {
+fn to_messages(messages: &[Message], spec: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for message in messages {
         match message.role {
-            "assistant" => assistant_message(message, &mut out),
+            "assistant" => assistant_message(message, super::same_source(message, spec), &mut out),
             _ => user_message(message, &mut out),
         }
     }
     out
 }
 
-fn assistant_message(message: &Message, out: &mut Vec<Value>) {
+fn assistant_message(message: &Message, replay: bool, out: &mut Vec<Value>) {
+    let mut reasoning = BTreeMap::<&str, String>::new();
     let mut text = String::new();
     let mut calls = Vec::new();
-    for block in super::advisor::for_other_model(message.content.clone()) {
+    for block in &message.content {
         match block["type"].as_str().unwrap_or("") {
             "text" => text.push_str(block["text"].as_str().unwrap_or("")),
+            "thinking" if replay && !block["signature"].is_string() => {
+                // Legacy Chat messages did not record the wire field.
+                let field = if block["chat_field"] == "reasoning" {
+                    "reasoning"
+                } else {
+                    "reasoning_content"
+                };
+                if let Some(text) = block["thinking"].as_str().filter(|s| !s.is_empty()) {
+                    reasoning.entry(field).or_default().push_str(text);
+                }
+            }
             "tool_use" => calls.push(json!({
                 "id": block["id"],
                 "type": "function",
@@ -145,17 +153,20 @@ fn assistant_message(message: &Message, out: &mut Vec<Value>) {
             _ => {} // thinking, reasoning, other models' blocks
         }
     }
-    if calls.is_empty() {
-        if !text.is_empty() {
-            out.push(json!({"role": "assistant", "content": text}));
-        }
+    if calls.is_empty() && text.is_empty() {
         return;
     }
-    out.push(json!({
-        "role": "assistant",
-        "content": if text.is_empty() { Value::Null } else { json!(text) },
-        "tool_calls": calls,
-    }));
+    let mut assistant = json!({"role":"assistant","content":null});
+    if !text.is_empty() {
+        assistant["content"] = Value::String(text);
+    }
+    if !calls.is_empty() {
+        assistant["tool_calls"] = Value::Array(calls);
+    }
+    for (field, value) in reasoning {
+        assistant[field] = Value::String(value);
+    }
+    out.push(assistant);
 }
 
 fn user_message(message: &Message, out: &mut Vec<Value>) {
@@ -274,7 +285,7 @@ struct Call {
 #[derive(Default)]
 struct Accumulator {
     text: String,
-    reasoning: String,
+    reasoning: BTreeMap<&'static str, String>,
     calls: BTreeMap<u64, Call>,
     usage: Option<Value>,
     finish_reason: Option<String>,
@@ -311,13 +322,12 @@ impl Accumulator {
 
     fn apply_choice(&mut self, choice: &Value, on_event: &mut (dyn FnMut(StreamEvent) + Send)) {
         let delta = &choice["delta"];
-        if let Some(reasoning) = delta["reasoning_content"]
-            .as_str()
-            .or_else(|| delta["reasoning"].as_str())
-            && !reasoning.is_empty()
-        {
-            self.reasoning.push_str(reasoning);
-            on_event(StreamEvent::ThinkingDelta(reasoning));
+        for field in ["reasoning_content", "reasoning"] {
+            if let Some(part) = delta[field].as_str().filter(|s| !s.is_empty()) {
+                self.reasoning.entry(field).or_default().push_str(part);
+                on_event(StreamEvent::ThinkingDelta(part));
+                break; // Some gateways duplicate the same delta under both aliases.
+            }
         }
         if let Some(text) = delta["content"].as_str()
             && !text.is_empty()
@@ -374,11 +384,14 @@ impl Accumulator {
                 .as_u64()
                 .or_else(|| usage["reasoning_tokens"].as_u64());
         }
-        if !self.reasoning.trim().is_empty() {
-            response
-                .content
-                .push(json!({"type": "thinking", "thinking": self.reasoning}));
+        for (field, text) in self.reasoning {
+            if !text.trim().is_empty() {
+                response
+                    .content
+                    .push(json!({"type":"thinking","thinking":text,"chat_field":field}));
+            }
         }
+        let keeps_reasoning = !response.content.is_empty();
         if !self.text.is_empty() {
             response
                 .content
@@ -407,9 +420,9 @@ impl Accumulator {
             }
             .to_string(),
         );
-        // Reasoning is not replayed on later requests, so exclude it from
-        // the context estimate while keeping the billed usage intact.
-        if let Some(usage) = response.usage
+        // Hidden tokens without a replayable block only count toward billing.
+        if !keeps_reasoning
+            && let Some(usage) = response.usage
             && let Some(reasoning) = response.reasoning_tokens
             && let Some(replayed) = usage.output_tokens.checked_sub(reasoning)
         {
@@ -451,7 +464,8 @@ mod tests {
                 json!({"type": "text", "text": "thanks"}),
             ]),
         ];
-        let sent = to_messages(&messages);
+        let sent = to_messages(&messages, "other/m");
+        assert!(sent[1].get("reasoning_content").is_none());
         assert_eq!(sent[0], json!({"role": "user", "content": "hi"}));
         assert_eq!(sent[1]["role"], "assistant");
         assert_eq!(sent[1]["content"], "checking");
@@ -465,6 +479,133 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"})
         );
         assert_eq!(sent[3], json!({"role": "user", "content": "thanks"}));
+    }
+
+    #[test]
+    fn effort_and_output_limit_are_independent_of_model_name() {
+        use super::super::config::Effort;
+        for model in ["deepseek-v4.1-flash", "custom"] {
+            let mut config: super::super::config::ProviderConfig = serde_json::from_value(json!({
+                "protocol":"openai-chat", "base_url":"https://gateway.example/v1",
+                "models":{(model):{}}
+            }))
+            .unwrap();
+            let request =
+                |config: &super::super::config::ProviderConfig, effort, default_max_tokens| {
+                    let target = Target {
+                        provider: "p",
+                        model,
+                        config,
+                        effort,
+                        output_cap: None,
+                        isolated_consultation: false,
+                        default_max_tokens,
+                        default_context_window: None,
+                        conversation: None,
+                    };
+                    build_body(&target, "", &[], &[])
+                };
+            for effort in Effort::ALL {
+                let body = request(&config, effort, None);
+                assert_eq!(body["reasoning_effort"], effort.as_str());
+                assert_eq!(body["max_tokens"], 64_000);
+            }
+            assert_eq!(
+                request(&config, Effort::Low, Some(12345))["max_tokens"],
+                12345
+            );
+            config.max_tokens = Some(23456);
+            assert_eq!(
+                request(&config, Effort::Medium, Some(12345))["max_tokens"],
+                23456
+            );
+            config.models.get_mut(model).unwrap().max_tokens = Some(34567);
+            assert_eq!(
+                request(&config, Effort::High, Some(12345))["max_tokens"],
+                34567
+            );
+        }
+    }
+
+    #[test]
+    fn chat_replays_own_history_with_or_without_tools() {
+        use super::super::config::Effort;
+        let config = serde_json::from_value(json!({
+            "protocol":"openai-chat","base_url":"https://gateway.example/v1"
+        }))
+        .unwrap();
+        let target = Target {
+            provider: "p",
+            model: "custom",
+            config: &config,
+            effort: Effort::High,
+            output_cap: None,
+            isolated_consultation: false,
+            default_max_tokens: None,
+            default_context_window: None,
+            conversation: None,
+        };
+        let tools = [ToolDef {
+            name: "read".into(),
+            description: String::new(),
+            input_schema: json!({"type":"object"}),
+            eager_input_streaming: false,
+            defer_loading: false,
+        }];
+        let mut acc = Accumulator::default();
+        for part in [" plan", "\n继续 "] {
+            acc.apply(
+                &json!({"choices":[{"delta":{"reasoning":part}}]}),
+                &mut |_| {},
+            )
+            .unwrap();
+        }
+        let mut blocks = acc.finish().content;
+        blocks.push(json!({"type":"tool_use","id":"c","name":"read","input":{}}));
+        let assistant = |content| Message {
+            role: "assistant",
+            source: Some(target.spec()),
+            content,
+            at: None,
+        };
+        let history = [
+            assistant(vec![
+                json!({"type":"thinking","thinking":"old"}),
+                json!({"type":"text","text":"done"}),
+            ]),
+            user(vec![json!({"type":"text","text":"next"})]),
+            assistant(blocks),
+            user(vec![
+                json!({"type":"tool_result","tool_use_id":"c","content":"ok"}),
+            ]),
+        ];
+        for defs in [&tools[..], &[][..]] {
+            let body = build_body(&target, "system", defs, &history);
+            let sent = &body["messages"];
+            assert_eq!(sent[1]["reasoning_content"], "old");
+            assert_eq!(sent[3]["reasoning"], " plan\n继续 ");
+            assert!(sent[3].get("reasoning_content").is_none());
+            assert_eq!(sent[3]["tool_calls"][0]["id"], "c");
+            assert_eq!(sent[4]["tool_call_id"], "c");
+        }
+        for spec in ["other/custom", "p/other"] {
+            let sent = to_messages(&history, spec);
+            assert!(
+                sent.iter()
+                    .all(|m| m.get("reasoning").is_none() && m.get("reasoning_content").is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_tokens_only_affect_billing() {
+        let response = Accumulator {
+            usage: Some(json!({"prompt_tokens":10,"completion_tokens":7,"reasoning_tokens":2})),
+            ..Default::default()
+        }
+        .finish();
+        assert_eq!(response.context(), Some(15));
+        assert_eq!(response.usage.unwrap().output_tokens, 7);
     }
 
     #[test]
@@ -501,6 +642,15 @@ mod tests {
         assert_eq!(response.content[2]["input"], json!({"path": "a"}));
         assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
         assert_eq!(response.usage.unwrap().input_tokens, 10);
-        assert_eq!(response.context(), Some(15));
+        assert_eq!(response.context(), Some(17));
+        let msg = Message {
+            role: "assistant",
+            source: Some("p/custom".into()),
+            content: response.content,
+            at: None,
+        };
+        let sent = to_messages(&[msg], "p/custom");
+        assert_eq!(sent[0]["reasoning_content"], "plan");
+        assert_eq!(sent[0]["content"], "hi there");
     }
 }

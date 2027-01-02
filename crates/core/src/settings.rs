@@ -56,6 +56,7 @@ enum StatusKind {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    pub project_doc_fallback_filenames: Option<Vec<String>>,
     /// Desktop capability loading. Executable configuration remains user-owned.
     #[serde(default)]
     pub desktop: Desktop,
@@ -69,8 +70,7 @@ pub struct Settings {
     /// `<provider>/<model>`, or a bare model name.
     pub model: Option<String>,
     pub subagent_model: Option<String>,
-    /// The model the main model consults at decision points (Claude Code's
-    /// `advisorModel`): a model name or `fable`, `opus`, `sonnet`, `haiku`.
+    /// Optional provider/model for independent advice.
     pub advisor_model: Option<String>,
     /// The model that names conversations automatically; `None` follows the
     /// default model.
@@ -87,9 +87,6 @@ pub struct Settings {
     /// Keep memories across conversations and give them to new ones.
     /// Default: on.
     pub memory: Option<bool>,
-    pub memory_learning: Option<bool>,
-    pub memory_model: Option<String>,
-    pub memory_daily_limit: Option<u32>,
     /// Start a conversation with a snapshot of the git repository. Default: on.
     pub git_status: Option<bool>,
     #[serde(default)]
@@ -126,6 +123,20 @@ pub struct Settings {
     pub plugin_configs: BTreeMap<String, PluginConfig>,
 }
 
+/// Accepts any JSON value and discards it: used for settings fields that
+/// were removed but may still be present in files saved by older versions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Ignored;
+
+impl<'de> Deserialize<'de> for Ignored {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Desktop {
@@ -135,7 +146,10 @@ pub struct Desktop {
     pub skills: bool,
     pub mcp: bool,
     pub subagents: bool,
-    pub tool_mode: crate::tools::ToolMode,
+    /// Ignored: tool modes were removed. Accepted and dropped from
+    /// serialization so settings files written by older versions still load.
+    #[serde(default, rename = "tool_mode", skip_serializing)]
+    _legacy_tool_mode: Ignored,
     /// Run the model's Bash and SSH commands and edits without asking, as the
     /// CLI does; the `permissions` rules still hold. Default: off, every one
     /// of them asks.
@@ -152,7 +166,7 @@ impl Default for Desktop {
             skills: false,
             mcp: false,
             subagents: true,
-            tool_mode: crate::tools::ToolMode::Standard,
+            _legacy_tool_mode: Ignored,
             full_access: false,
             plugins: false,
         }
@@ -339,4 +353,22 @@ pub fn legacy_files() -> Vec<PathBuf> {
     }
     files.retain(|f| f.exists());
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_tool_mode_setting_is_accepted_and_dropped() {
+        let settings =
+            Settings::parse(r#"{"desktop":{"tool_mode":"full","full_access":true}}"#).unwrap();
+        assert!(settings.desktop.full_access);
+        let value = serde_json::to_value(settings.desktop).unwrap();
+        assert!(value.get("tool_mode").is_none());
+        // Any value from older files, including unknown ones, is ignored.
+        assert!(Settings::parse(r#"{"desktop":{"tool_mode":"standard"}}"#).is_ok());
+        assert!(Settings::parse(r#"{"desktop":{"tool_mode":"minimal"}}"#).is_ok());
+        assert!(Settings::parse(r#"{"desktop":{"tool_mode":null}}"#).is_ok());
+    }
 }
