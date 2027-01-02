@@ -76,7 +76,7 @@ Declare gateways under `providers`. Each one speaks one protocol; models are add
 
 | Field | |
 |---|---|
-| `protocol` | `anthropic` (`POST {base_url}/v1/messages`), `openai-responses` (also `openai`, `responses`; `POST {base_url}/v1/responses`) or `openai-chat` (also `chat-completions`, `openai-completions`, `chat`; `POST {base_url}/v1/chat/completions`); a `/v1` already in `base_url` is not doubled |
+| `protocol` | `anthropic` (`POST {base_url}/v1/messages`), `openai-responses` (also `openai`, `responses`; `POST {base_url}/v1/responses`) or `openai-chat` (also `chat-completions`, `openai-completions`, `chat`; `POST {base_url}/v1/chat/completions`); a `/v1` already in `base_url` is not doubled, and an endpoint path pasted at its end (`/v1/messages`, `/v1/chat/completions`, …) is removed before joining |
 | `api_key` | sent as `x-api-key` (Anthropic) or `Authorization: Bearer` (OpenAI); override with `"auth": "bearer"` / `"x-api-key"` |
 | `enabled` | default `true`; set to `false` to keep a provider and its models in the settings but stop using them in `/model`, the model picker and new requests. The desktop model settings have a switch for it and collapse the disabled provider's model list |
 | `headers` | extra request headers. Requests carry `User-Agent: harness/<version>`, by which gateways that serve several agents (magpie, say) tell the harness's usage apart; a `User-Agent` here replaces it. For a proxy that wants the conversation ID, set a header to `{{session_id}}`; harness already sends `x-opencode-session` to official OpenCode Go endpoints |

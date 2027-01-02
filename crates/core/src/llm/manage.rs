@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use super::config::{Effort, ModelFilter, Protocol, ProviderConfig, Providers};
+use super::config::{Effort, ModelFilter, Protocol, ProviderConfig, Providers, normalize_base_url};
 use crate::extensions::plugins::manage::Ask;
 use crate::settings::{self, Settings};
 
@@ -20,7 +20,7 @@ Commands:
   list                             The providers, their models and the default model
   add <name> [options]             Add a gateway, or change one; asks for what the options leave out
       --protocol P                 anthropic, openai-responses or openai-chat
-      --base-url URL
+      --base-url URL                The gateway root, with or without /v1
       --api-key KEY                The key, or '${VAR}' to read it from the environment ('' for none)
       --model MODEL                List a model on it (repeatable)
   remove <name>                    Remove a gateway and its models
@@ -152,9 +152,9 @@ impl ProviderEdit {
     /// Patch only connection fields, preserving models and all other overrides.
     pub fn apply(&self, provider: &mut Map<String, Value>) -> Result<()> {
         let old_url = provider.get("base_url").and_then(Value::as_str);
-        let base_url = self.base_url.as_deref().or(old_url).unwrap_or("").trim();
+        let base_url = normalize_base_url(self.base_url.as_deref().or(old_url).unwrap_or(""));
         let parse_url = |s: &str| reqwest::Url::parse(&crate::util::expand_env(s)).ok();
-        let next = parse_url(base_url)
+        let next = parse_url(&base_url)
             .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
             .context("请填写有效的 HTTP 或 HTTPS 服务地址")?;
         let moved =
@@ -183,9 +183,7 @@ impl ProviderEdit {
             }
         }
         provider.insert("protocol".into(), json!(self.protocol.as_str()));
-        if let Some(url) = &self.base_url {
-            provider.insert("base_url".into(), json!(url.trim()));
-        }
+        provider.insert("base_url".into(), json!(base_url));
 
         let headers = settings::object(provider, "headers");
         let mut seen = std::collections::BTreeSet::new();
@@ -274,7 +272,7 @@ fn add(name: &str, args: &[&str], ask: &mut dyn Ask) -> Result<Vec<String>> {
         }
         if base_url.is_none() {
             let current = existing
-                .map(|p| p.base_url.clone())
+                .map(|p| normalize_base_url(&p.base_url))
                 .unwrap_or_else(|| default_url(protocol.unwrap()).into());
             let answer = ask.ask(&format!("Base URL [{current}]: "), false);
             base_url = Some(
@@ -304,6 +302,8 @@ fn add(name: &str, args: &[&str], ask: &mut dyn Ask) -> Result<Vec<String>> {
             models = answer.split_whitespace().map(String::from).collect();
         }
     }
+    // A gateway address pasted with its endpoint path still reaches the API.
+    let base_url = base_url.map(|url| normalize_base_url(&url));
 
     edit(|s| {
         let had_default = Providers::from_settings(&parse(s)?).is_ok();
@@ -770,4 +770,41 @@ fn options<'a>(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_edit_stores_endpoint_paths_stripped() {
+        let edit = ProviderEdit {
+            name: "relay".into(),
+            protocol: Protocol::OpenAiChat,
+            base_url: Some("https://api.openai.com/v1/chat/completions".into()),
+            api_key: None,
+            auth: None,
+            headers: BTreeMap::new(),
+        };
+        let mut provider = Map::new();
+        edit.apply(&mut provider).unwrap();
+        assert_eq!(provider["base_url"], "https://api.openai.com/v1");
+
+        // Editing another field keeps a stored pasted path normalized too.
+        let edit = ProviderEdit {
+            name: "relay".into(),
+            protocol: Protocol::Anthropic,
+            base_url: None,
+            api_key: None,
+            auth: None,
+            headers: BTreeMap::new(),
+        };
+        let mut provider = Map::new();
+        provider.insert(
+            "base_url".into(),
+            json!("https://api.anthropic.com/v1/messages"),
+        );
+        edit.apply(&mut provider).unwrap();
+        assert_eq!(provider["base_url"], "https://api.anthropic.com/v1");
+    }
 }

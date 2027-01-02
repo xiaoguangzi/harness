@@ -73,6 +73,29 @@ impl Protocol {
     }
 }
 
+/// The endpoint paths the backends append below `/v1`, longest first. A
+/// base URL pasted with one of them is reduced to its prefix before joining.
+const ENDPOINT_PATHS: [&str; 3] = ["chat/completions", "responses", "messages"];
+
+/// A user-entered base URL: trimmed of whitespace and trailing slashes, and
+/// of a pasted endpoint path (`/v1/messages`, `/v1/chat/completions`, …)
+/// that [`ProviderConfig::url`] adds itself. A `/v1` in the base stays;
+/// [`ProviderConfig::url`] adds it only when missing.
+pub fn normalize_base_url(url: &str) -> String {
+    let mut base = url.trim().trim_end_matches('/');
+    loop {
+        let lower = base.to_ascii_lowercase();
+        let Some(path) = ENDPOINT_PATHS
+            .iter()
+            .find(|path| lower.ends_with(&format!("/{path}")))
+        else {
+            break;
+        };
+        base = base[..base.len() - path.len() - 1].trim_end_matches('/');
+    }
+    base.to_string()
+}
+
 /// Reasoning effort, in Anthropic's levels (Claude Code's `/effort`).
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -541,7 +564,7 @@ impl ProviderConfig {
     fn implicit(protocol: Protocol, base_url: String, key: String, auth: AuthStyle) -> Self {
         Self {
             protocol,
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: normalize_base_url(&base_url),
             api_key: Some(key),
             auth: Some(auth),
             enabled: true,
@@ -564,7 +587,7 @@ impl ProviderConfig {
     /// Expands `${VAR}` in the base URL, key and headers, as the settings
     /// file may hold them.
     pub fn expand(&mut self) {
-        self.base_url = expand_env(&self.base_url).trim_end_matches('/').to_string();
+        self.base_url = normalize_base_url(&expand_env(&self.base_url));
         self.api_key = self
             .api_key
             .as_deref()
@@ -575,10 +598,11 @@ impl ProviderConfig {
         }
     }
 
-    /// `{base_url}/v1/{path}`, not doubling a `/v1` already in `base_url`.
+    /// `{base_url}/v1/{path}`, not doubling a `/v1` already in `base_url`
+    /// and ignoring an endpoint path pasted at the end of it.
     pub fn url(&self, path: &str) -> String {
-        let base = &self.base_url;
-        if base.ends_with("/v1") {
+        let base = normalize_base_url(&self.base_url);
+        if base.to_ascii_lowercase().ends_with("/v1") {
             format!("{base}/{path}")
         } else {
             format!("{base}/v1/{path}")
@@ -877,5 +901,70 @@ mod tests {
         .unwrap();
         let providers = Providers::from_parts(&settings, &|_| None).unwrap();
         assert_eq!(providers.default_model, "p/critic");
+    }
+
+    #[test]
+    fn pasted_endpoint_paths_are_dropped_before_joining() {
+        assert_eq!(
+            normalize_base_url("  https://api.openai.com/v1/chat/completions/ "),
+            "https://api.openai.com/v1"
+        );
+        for (protocol, pasted, path, expected) in [
+            (
+                "anthropic",
+                "https://api.anthropic.com/v1/messages",
+                "messages",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "anthropic",
+                "https://api.anthropic.com/v1/messages/",
+                "messages",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "anthropic",
+                "https://api.anthropic.com/messages",
+                "messages",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "openai-responses",
+                "https://api.openai.com/v1/responses",
+                "responses",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai-chat",
+                "https://api.openai.com/v1/chat/completions",
+                "chat/completions",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "openai-chat",
+                "https://openrouter.ai/api/v1/chat/completions/",
+                "models",
+                "https://openrouter.ai/api/v1/models",
+            ),
+            (
+                "openai-chat",
+                "https://api.openai.com/v1",
+                "chat/completions",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "openai-chat",
+                "https://api.openai.com",
+                "chat/completions",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+        ] {
+            let mut config: ProviderConfig = serde_json::from_value(serde_json::json!({
+                "protocol": protocol, "base_url": pasted
+            }))
+            .unwrap();
+            config.expand();
+            assert_eq!(config.url(path), expected, "{protocol} {pasted}");
+        }
     }
 }

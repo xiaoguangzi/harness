@@ -44,7 +44,7 @@ use serde_json::{Map, Value, json};
 
 use crate::agent::Agent;
 use crate::extensions::skills::Skill;
-use crate::llm::config::ProviderConfig;
+use crate::llm::config::{ModelConfig, ProviderConfig};
 use crate::llm::{Client, Effort, Providers};
 use crate::mentions;
 use crate::settings::{self, Settings};
@@ -361,7 +361,10 @@ pub async fn serve(addr: &str, mut setup: Setup) -> Result<()> {
         .route("/api/providers/enabled", post(set_provider_enabled))
         .route("/api/providers/models", post(list_provider_models))
         .route("/api/providers/reload", post(reload_providers))
-        .route("/api/models", post(add_model).delete(delete_model))
+        .route(
+            "/api/models",
+            post(add_model).put(update_model).delete(delete_model),
+        )
         .route("/api/models/default", post(default_model))
         .route("/api/models/title", post(title_model))
         .route("/api/models/advisor", post(advisor_model))
@@ -792,7 +795,34 @@ fn mask(secret: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// The per-model overrides the settings file holds, without the inherited
+/// defaults, so the editor can show what is configured and what is left empty.
+fn model_settings_json(config: &ModelConfig) -> Value {
+    let mut settings = Map::new();
+    if let Some(value) = config.context_window {
+        settings.insert("context_window".into(), json!(value));
+    }
+    if let Some(value) = config.max_tokens {
+        settings.insert("max_tokens".into(), json!(value));
+    }
+    if let Some(value) = config.effort {
+        settings.insert("effort".into(), json!(value.as_str()));
+    }
+    if let Some(value) = config.thinking {
+        settings.insert("thinking".into(), json!(value));
+    }
+    if let Some(value) = config.multimodal {
+        settings.insert("multimodal".into(), json!(value));
+    }
+    Value::Object(settings)
+}
+
 fn provider_entry(name: &str, p: &ProviderConfig) -> Value {
+    let model_settings: Map<String, Value> = p
+        .models
+        .iter()
+        .map(|(model, config)| (model.clone(), model_settings_json(config)))
+        .collect();
     json!({
         "name": name,
         "protocol": p.protocol.as_str(),
@@ -800,6 +830,7 @@ fn provider_entry(name: &str, p: &ProviderConfig) -> Value {
         "api_key": p.api_key.as_deref().map(mask),
         "enabled": p.enabled,
         "models": p.models.keys().collect::<Vec<_>>(),
+        "model_settings": model_settings,
     })
 }
 
@@ -1151,6 +1182,79 @@ async fn add_model(
             config.insert("multimodal".into(), json!(value));
         }
         models.insert(model.to_owned(), Value::Object(config));
+        Settings::parse(&serde_json::to_string(root)?)
+    })
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    reload_settings(state, edited).await
+}
+
+#[derive(Deserialize)]
+struct UpdateModel {
+    provider: String,
+    model: String,
+    #[serde(default)]
+    settings: Map<String, Value>,
+}
+
+/// Applies one editable model setting; `null` removes the override so the
+/// model falls back to the provider's or global default.
+fn apply_model_setting(config: &mut Map<String, Value>, key: &str, value: &Value) -> Result<()> {
+    match key {
+        "context_window" | "max_tokens" | "effort" | "thinking" | "multimodal" => {}
+        _ => bail!("未知的模型设置 `{key}`"),
+    }
+    if value.is_null() {
+        config.shift_remove(key);
+        return Ok(());
+    }
+    match key {
+        "context_window" | "max_tokens" => {
+            let tokens = value
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= u64::from(u32::MAX))
+                .ok_or_else(|| anyhow!("{key} 必须是正整数"))?;
+            config.insert(key.to_owned(), json!(tokens));
+        }
+        "effort" => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| anyhow!("effort 必须是字符串"))?;
+            let effort = Effort::parse(text).map_err(|e| anyhow!("{e}"))?;
+            config.insert(key.to_owned(), json!(effort.as_str()));
+        }
+        "thinking" | "multimodal" => {
+            let flag = value
+                .as_bool()
+                .ok_or_else(|| anyhow!("{key} 必须是布尔值"))?;
+            config.insert(key.to_owned(), json!(flag));
+        }
+        _ => bail!("未知的模型设置 `{key}`"),
+    }
+    Ok(())
+}
+
+/// Change the settings of a listed model while keeping its credentials,
+/// overrides and everything else on the provider.
+async fn update_model(
+    State(state): State<Shared>,
+    Json(req): Json<UpdateModel>,
+) -> ApiResult<Json<Value>> {
+    let name = req.provider.trim();
+    let model = req.model.trim();
+    if !valid_config_name(name) || !valid_model_name(model) {
+        return Err(bad_request("invalid provider name or model"));
+    }
+    let edited = settings::edit(|root| {
+        let provider = configured_provider(root, name)?;
+        let config = provider
+            .get_mut("models")
+            .and_then(Value::as_object_mut)
+            .and_then(|models| models.get_mut(model))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| anyhow!("model `{name}/{model}` is not listed"))?;
+        for (key, value) in &req.settings {
+            apply_model_setting(config, key, value)?;
+        }
         Settings::parse(&serde_json::to_string(root)?)
     })
     .map_err(|e| bad_request(format!("{e:#}")))?;

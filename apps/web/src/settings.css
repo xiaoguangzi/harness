@@ -92,6 +92,9 @@
   gap: 12px; padding-block: 10px; border-bottom: 1px solid var(--line); cursor: text;
 }
 .settings-fields > label:focus-within { border-color: var(--accent); }
+.settings-fields > label.provider-base-url { row-gap: 4px; }
+.provider-base-url > small { grid-column: 2 / -1; text-align: right; font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.provider-base-url > small code { font: inherit; }
 .settings-fields :is(input, textarea) { border: none; border-radius: 0; padding-inline: 0; }
 .settings-fields select { justify-self: end; }
 .settings-fields input { text-align: right; }
@@ -135,7 +138,10 @@
 .provider-model-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: nowrap; gap: 2px; flex: none; }
 .settings-main .provider-model-actions .provider-model-select { background: transparent; font-weight: 400; color: var(--muted); }
 .settings-main .provider-model-actions .provider-model-select:enabled:hover { color: var(--text); background: var(--surface-active); }
-.settings-main .provider-model-actions .provider-model-delete { width: 26px; }
+.settings-main .provider-model-actions .provider-model-delete,
+.settings-main .provider-model-actions .provider-model-edit { width: 26px; }
+.settings-main .provider-model-actions .provider-model-edit:enabled:hover { color: var(--text); background: var(--surface-active); }
+.provider-model-form input:read-only { color: var(--muted); }
 .settings-main .provider-models-toggle { padding-inline: 4px; min-height: 24px; }
 .settings-main .provider-models-toggle:enabled:hover { color: var(--text); }
 .provider-model-select { padding: 2px 8px; font-size: 12px; transition: opacity .12s, background .12s, color .12s; }
@@ -180,6 +186,7 @@
   .settings-scroll { padding: 26px 18px 44px; }
   .settings-dialog h2 { font-size: 21px; }
   .settings-fields > label { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .provider-base-url > small { grid-column: 1 / -1; text-align: left; }
   .settings-fields input { text-align: left; }
   .settings-fields select { justify-self: stretch; }
   .default-model-row, .schedule-intro { flex-wrap: wrap; gap: 8px; }

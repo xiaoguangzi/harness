@@ -50,6 +50,7 @@ function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: stri
   const operation = useRef(false)
   const [notice, setNotice] = useState<ModelNotice>()
   const [modelProvider, setModelProvider] = useState<string>()
+  const [editingModel, setEditingModel] = useState<string>()
   const [modelName, setModelName] = useState("")
   const [makeDefault, setMakeDefault] = useState(false)
   const [availableModels, setAvailableModels] = useState<Array<Record<string, unknown>>>([])
@@ -58,6 +59,7 @@ function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: stri
   const [maxTokens, setMaxTokens] = useState("")
   const [thinking, setThinking] = useState(true)
   const [multimodal, setMultimodal] = useState(true)
+  const [effort, setEffort] = useState("")
   const discovery = useRef(0)
   const [confirmDelete, setConfirmDelete] = useState<string>()
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
@@ -82,11 +84,13 @@ function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: stri
     discovery.current++
     setLoadingModels(false)
     setModelProvider(undefined)
+    setEditingModel(undefined)
     setModelName("")
     setMakeDefault(false)
     setAvailableModels([])
     setContextWindow("")
     setMaxTokens("")
+    setEffort("")
     setThinking(true)
     setMultimodal(true)
   }
@@ -102,6 +106,21 @@ function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: stri
     setModelProvider(provider)
     setNotice(undefined)
     setExpanded(previous => ({ ...previous, [provider]: true }))
+  }
+  function editModel(provider: Provider, model: string) {
+    cancelModel()
+    setConfirmDelete(undefined)
+    setNotice(undefined)
+    const settings = provider.model_settings?.[model] ?? {}
+    setModelProvider(provider.name)
+    setEditingModel(model)
+    setModelName(model)
+    setContextWindow(settings.context_window ? String(settings.context_window) : "")
+    setMaxTokens(settings.max_tokens ? String(settings.max_tokens) : "")
+    setEffort(settings.effort ?? "")
+    setThinking(settings.thinking ?? true)
+    setMultimodal(settings.multimodal ?? true)
+    setExpanded(previous => ({ ...previous, [provider.name]: true }))
   }
   async function loadModels(provider: string) {
     const request = ++discovery.current
@@ -275,6 +294,7 @@ function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: stri
                 </div>
                 <div className="provider-model-actions">
                   {selected ? <span className="provider-model-default"><Check size={13}/>默认</span> : <button type="button" className="provider-model-select" disabled={busy} aria-label={"将 " + spec + " 设为默认模型"} onClick={() => void chooseDefault(provider.name, model)}>{selecting ? <><Loader2 size={12} className="settings-spinner"/>正在设置…</> : "设为默认"}</button>}
+                  <button type="button" className="settings-icon-button provider-model-edit" disabled={busy} title="编辑模型设置" aria-label={"编辑模型 " + spec} onClick={() => editModel(provider, model)}><Pencil size={14}/></button>
                   <button type="button" className="provider-model-delete" disabled={busy || selected} title={selected ? "请先切换默认模型" : "删除模型"} aria-label={"删除 " + spec} onClick={() => void removeModel(provider.name, model)}><Trash2 size={14}/></button>
                 </div>
               </div>
@@ -285,39 +305,52 @@ function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: stri
         </div>
       {modelProvider === provider.name && <form className="provider-model-form" aria-busy={pending?.kind === "model" && pending.provider === provider.name} onSubmit={async event => {
         event.preventDefault()
-        const model = modelName.trim()
+        const model = editingModel ?? modelName.trim()
         if (!model) { setNotice({ provider: provider.name, kind: "error", text: "请输入模型 ID。" }); return }
-        if (provider.models.includes(model)) { setNotice({ provider: provider.name, kind: "error", text: "此服务已配置该模型，可在模型列表中直接设为默认。" }); return }
+        if (!editingModel && provider.models.includes(model)) { setNotice({ provider: provider.name, kind: "error", text: "此服务已配置该模型，可在模型列表中直接设为默认。" }); return }
         if (!begin({ kind: "model", provider: provider.name })) return
         let added = false
         try {
-          const number = (value: string) => value.trim() ? Number(value) : undefined
-          const result = await api.addModel(provider.name, model, { context_window: number(contextWindow), max_tokens: number(maxTokens), thinking, multimodal })
-          saved(result.info)
-          added = true
-          if (makeDefault) {
-            const next = await api.defaultModel(provider.name + "/" + model)
-            saved(next.info, true)
+          if (editingModel) {
+            const optional = (value: string) => value.trim() ? Number(value) : null
+            const result = await api.updateModel(provider.name, editingModel, {
+              context_window: optional(contextWindow), max_tokens: optional(maxTokens), effort: effort || null, thinking, multimodal,
+            })
+            saved(result.info)
+            cancelModel()
+            setNotice({ provider: provider.name, kind: "success", text: "已更新模型 " + editingModel + "。" })
+          } else {
+            const number = (value: string) => value.trim() ? Number(value) : undefined
+            const result = await api.addModel(provider.name, model, { context_window: number(contextWindow), max_tokens: number(maxTokens), effort: effort || undefined, thinking, multimodal })
+            saved(result.info)
+            added = true
+            if (makeDefault) {
+              const next = await api.defaultModel(provider.name + "/" + model)
+              saved(next.info, true)
+            }
+            cancelModel()
+            setNotice({ provider: provider.name, kind: "success", text: "已添加模型 " + model + (makeDefault ? "，并设为默认模型。" : "。") })
           }
-          cancelModel()
-          setNotice({ provider: provider.name, kind: "success", text: "已添加模型 " + model + (makeDefault ? "，并设为默认模型。" : "。") })
         } catch (reason) {
           if (added) cancelModel()
-          setNotice({ provider: provider.name, kind: "error", text: (added ? "模型已添加，设为默认失败。可在模型列表中重试。" : "添加模型失败。") + String(reason) })
+          setNotice({ provider: provider.name, kind: "error", text: (added ? "模型已添加，设为默认失败。可在模型列表中重试。" : (editingModel ? "更新模型失败。" : "添加模型失败。")) + String(reason) })
         }
         finally { finish() }
       }}>
-        <div className="provider-model-discovery"><button type="button" className="settings-secondary" disabled={busy || loadingModels} onClick={() => void loadModels(provider.name)}>{loadingModels ? "正在获取…" : "获取模型列表"}</button>{availableModels.length > 0 && <select disabled={busy} value={modelName} onChange={event => selectDiscoveredModel(event.target.value)}><option value="">选择已发现的模型</option>{availableModels.map(item => <option key={String(item.id)} value={String(item.id)}>{String(item.id)}</option>)}</select>}</div>
+        {!editingModel && <div className="provider-model-discovery"><button type="button" className="settings-secondary" disabled={busy || loadingModels} onClick={() => void loadModels(provider.name)}>{loadingModels ? "正在获取…" : "获取模型列表"}</button>{availableModels.length > 0 && <select disabled={busy} value={modelName} onChange={event => selectDiscoveredModel(event.target.value)}><option value="">选择已发现的模型</option>{availableModels.map(item => <option key={String(item.id)} value={String(item.id)}>{String(item.id)}</option>)}</select>}</div>}
         <div className="settings-fields">
-          <label>模型 ID<input name="provider-model" required autoFocus autoComplete="off" spellCheck={false} disabled={busy} value={modelName} placeholder="输入此服务支持的模型名称" onChange={event => setModelName(event.target.value)}/></label>
+          <label>模型 ID<input name="provider-model" required autoFocus autoComplete="off" spellCheck={false} readOnly={!!editingModel} disabled={busy} value={modelName} placeholder="输入此服务支持的模型名称" onChange={event => setModelName(event.target.value)}/></label>
           <label>上下文长度<input placeholder="默认" type="number" min="1" value={contextWindow} disabled={busy} onChange={event => setContextWindow(event.target.value)}/></label>
           <label>最大输出 token<input placeholder="默认" type="number" min="1" value={maxTokens} disabled={busy} onChange={event => setMaxTokens(event.target.value)}/></label>
+          <label>思考强度<select value={effort} disabled={busy} onChange={event => setEffort(event.target.value)}>
+            <option value="">默认（跟随全局）</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option><option value="max">最高</option>
+          </select></label>
         </div>
         <label className="switch-label"><input type="checkbox" checked={thinking} disabled={busy} onChange={event => setThinking(event.target.checked)}/>支持思考</label>
         <label className="switch-label"><input type="checkbox" checked={multimodal} disabled={busy} onChange={event => setMultimodal(event.target.checked)}/>支持多模态输入</label>
-        <label className="switch-label"><input type="checkbox" checked={makeDefault} disabled={busy} onChange={event => setMakeDefault(event.target.checked)}/>同时设为默认模型</label>
-        <p className="settings-help">沿用 {provider.name} 的服务地址和密钥，无需重新填写。</p>
-        <div className="settings-form-actions"><button type="button" disabled={busy} onClick={cancelModel}>取消</button><button className="settings-primary" disabled={busy || !modelName.trim()}>{pending?.kind === "model" && pending.provider === provider.name ? <><Loader2 size={14} className="settings-spinner"/>正在保存…</> : "保存模型"}</button></div>
+        {!editingModel && <label className="switch-label"><input type="checkbox" checked={makeDefault} disabled={busy} onChange={event => setMakeDefault(event.target.checked)}/>同时设为默认模型</label>}
+        <p className="settings-help">{editingModel ? "留空或选择默认时使用默认配置；服务地址和密钥沿用 " + provider.name + "。" : "沿用 " + provider.name + " 的服务地址和密钥，无需重新填写。"}</p>
+        <div className="settings-form-actions"><button type="button" disabled={busy} onClick={cancelModel}>取消</button><button className="settings-primary" disabled={busy || !modelName.trim()}>{pending?.kind === "model" && pending.provider === provider.name ? <><Loader2 size={14} className="settings-spinner"/>正在保存…</> : editingModel ? "保存更改" : "保存模型"}</button></div>
       </form>}</>}
       {notice?.provider === provider.name && feedback(notice)}
       </article>

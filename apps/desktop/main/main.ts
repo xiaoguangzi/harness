@@ -735,7 +735,7 @@ async function serve(request: Request, contents: WebContents) {
     })
   }
   if (response.ok && ((request.method === "POST" && ["/api/providers", "/api/providers/enabled", "/api/models", "/api/models/default", "/api/models/title", "/api/models/advisor", "/api/deepseek"].includes(path)) ||
-      (request.method === "PUT" && path === "/api/providers") ||
+      (request.method === "PUT" && ["/api/providers", "/api/models"].includes(path)) ||
       (request.method === "DELETE" && ["/api/providers", "/api/models"].includes(path)))) {
     await synchronizeModels(server)
   }

@@ -183,7 +183,9 @@ export type TrajectoryResponse = {
 }
 export type RecentProject = { path: string; name: string }
 export type ProviderEdit = { name: string; protocol: string; base_url?: string; api_key?: string; auth?: string; headers?: Record<string, string | null> }
-export type Provider = { name: string; header_names?: string[]; has_api_key?: boolean; auth?: string | null; implicit?: boolean; protocol: string; base_url: string; api_key?: string | null; enabled: boolean; models: string[] }
+export type ModelSettings = { context_window?: number; max_tokens?: number; effort?: string; thinking?: boolean; multimodal?: boolean }
+export type ModelSettingsEdit = { context_window?: number | null; max_tokens?: number | null; effort?: string | null; thinking?: boolean | null; multimodal?: boolean | null }
+export type Provider = { name: string; header_names?: string[]; has_api_key?: boolean; auth?: string | null; implicit?: boolean; protocol: string; base_url: string; api_key?: string | null; enabled: boolean; models: string[]; model_settings?: Record<string, ModelSettings> }
 export type ModelDetails = { context_window: number; max_tokens: number; effort: string; multimodal: boolean; thinking: boolean }
 export type Info = {
   cwd: string; workspace_id: string
@@ -277,6 +279,7 @@ export const api = {
   deleteProvider: (provider: string) => request<{info: Info}>("providers", { provider }, "DELETE"),
   setProviderEnabled: (provider: string, enabled: boolean) => request<{info: Info}>("providers/enabled", { provider, enabled }),
   addModel: (provider: string, model: string, options: {context_window?: number; max_tokens?: number; effort?: string; thinking?: boolean; multimodal?: boolean} = {}) => request<{info: Info}>("models", { provider, model, ...options }),
+  updateModel: (provider: string, model: string, settings: ModelSettingsEdit) => request<{info: Info}>("models", { provider, model, settings }, "PUT"),
   deleteModel: (provider: string, model: string) => request<{info: Info}>("models", { provider, model }, "DELETE"),
   listProviderModels: (provider: string) => request<{models: Array<Record<string, unknown>>}>("providers/models", { provider }),
   defaultModel: (model: string) => request<{info: Info}>("models/default", { model }),
