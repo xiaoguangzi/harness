@@ -157,18 +157,72 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
   const area = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
-  const [away, setAway] = useState(false)
-  const [unread, setUnread] = useState(false)
+  const frame = useRef<number | null>(null)
+  const written = useRef<number | null>(null)
+  const [away, showAway] = useState(false)
+  const [unread, showUnread] = useState(false)
+  const awayRef = useRef(false)
+  const unreadRef = useRef(false)
+  function setAway(value: boolean) {
+    if (awayRef.current === value) return
+    awayRef.current = value
+    showAway(value)
+  }
+  function setUnread(value: boolean) {
+    if (unreadRef.current === value) return
+    unreadRef.current = value
+    showUnread(value)
+  }
   const last = log.rows.at(-1)
+  // Content, container size and image growth all only request a scroll pass.
+  // A single frame pass reads layout once, rechecks follow (the reader may have
+  // scrolled away since the request) and writes only when still off the edge.
+  function requestScroll() {
+    if (frame.current !== null) return
+    frame.current = requestAnimationFrame(() => {
+      frame.current = null
+      const el = area.current
+      if (!el || !el.isConnected || !follow.current) return
+      const target = el.scrollHeight - el.clientHeight
+      if (target - el.scrollTop <= 0.5) return
+      el.scrollTop = target
+      written.current = el.scrollTop
+    })
+  }
+  function cancelScroll() {
+    if (frame.current === null) return
+    cancelAnimationFrame(frame.current)
+    frame.current = null
+  }
+  function writeBottom(el: HTMLElement) {
+    el.scrollTop = el.scrollHeight - el.clientHeight
+    written.current = el.scrollTop
+  }
+  function flushScroll() {
+    if (frame.current === null) return
+    cancelScroll()
+    const el = area.current
+    if (el && follow.current) writeBottom(el)
+  }
   function bottom() {
-    if (area.current) area.current.scrollTop = area.current.scrollHeight
     follow.current = true
     setAway(false)
     setUnread(false)
+    cancelScroll()
+    const el = area.current
+    if (el) writeBottom(el)
   }
   function readPosition() {
     const el = area.current
     if (!el) return
+    // A scroll event for our own write can arrive after more content committed,
+    // when the old offset is no longer near the live edge. It is not the reader
+    // leaving the edge, so keep following and let the next pass catch up.
+    if (follow.current && written.current !== null && Math.abs(el.scrollTop - written.current) <= 1) {
+      written.current = null
+      return
+    }
+    written.current = null
     follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28
     setAway(!follow.current)
     if (follow.current) setUnread(false)
@@ -176,15 +230,28 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
   // Images and lazy Markdown can change height well after a text event.
   // Follow only if the reader hasn't scrolled away from the live edge.
   useLayoutEffect(() => {
-    const observer = new ResizeObserver(() => { if (follow.current) bottom() })
+    const observer = new ResizeObserver(() => { if (follow.current) requestScroll() })
     observer.observe(content.current!)
     observer.observe(area.current!)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      cancelScroll()
+    }
   }, [])
   useLayoutEffect(() => {
-    if (follow.current || last?.type === "user") bottom()
+    if (last?.type === "user") {
+      follow.current = true
+      setAway(false)
+      setUnread(false)
+      requestScroll()
+    } else if (follow.current) requestScroll()
     else setUnread(true)
   }, [log.rows])
+  useEffect(() => {
+    const visible = () => { if (document.visibilityState === "visible" && follow.current) requestScroll() }
+    document.addEventListener("visibilitychange", visible)
+    return () => document.removeEventListener("visibilitychange", visible)
+  }, [])
 
   function renderRow(row: Row, failuresOnly = false, thought?: React.ReactNode) {
     const key = row.key
@@ -230,11 +297,17 @@ export default function Conversation({ log, id, running, cwd, ws, act, project, 
 
   const originals = deliveries(log.rows, running, cwd)
   const items = conversationRows(log.rows, running)
+  // Scroll anchoring would shift the live edge between frame passes; follow
+  // state decides the position instead.
   return <>
     <div className="log" ref={area} aria-label="对话记录" onScroll={readPosition}
+      style={{ overflowAnchor: "none" }}
       onClickCapture={e => {
         // A manual disclosure should stay under the pointer, even at the live edge.
         if ((e.target as Element).closest(".tool button[aria-expanded], .tool summary, .thinking-toggle, .trace-heading button, .turn-changes button")) {
+          // Keep the pending frame pass from running after follow turns off, but
+          // land on the live edge first if the reader was still following.
+          flushScroll()
           follow.current = false
           requestAnimationFrame(readPosition)
         }
