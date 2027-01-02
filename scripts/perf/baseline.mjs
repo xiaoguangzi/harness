@@ -31,7 +31,7 @@ import { DatabaseSync } from "node:sqlite"
 import { _electron } from "playwright"
 import { WalWatcher } from "./wal.mjs"
 import { processUsage, diffUsage } from "./rusage.mjs"
-import { summarize } from "./stats.mjs"
+import { percentile, summarize } from "./stats.mjs"
 import {
   MULTIAGENT,
   STREAMING,
@@ -235,45 +235,135 @@ function findSession(dbPath) {
   }
 }
 
-function subagentSnapshot(dbPath, sessionId, child, cache) {
+function optionalAll(db, sql, ...args) {
+  try { return db.prepare(sql).all(...args) } catch { return [] }
+}
+
+function optionalGet(db, sql, ...args) {
+  try { return db.prepare(sql).get(...args) } catch { return undefined }
+}
+
+function findSubagentPosition(db, sessionId, child, cache) {
+  let position = cache.get(child)
+  if (position !== undefined) return position
+  const legacy = db.prepare(
+    "SELECT position FROM subagent_messages WHERE session_id=? AND body LIKE ? LIMIT 1",
+  ).get(sessionId, `%[PERF-CHILD-${child}]%`)
+  if (legacy) {
+    position = Number(legacy.position)
+    cache.set(child, position)
+    return position
+  }
+  const item = optionalGet(db,
+    "SELECT subagent_position FROM subagent_message_items WHERE session_id=? AND body LIKE ? ORDER BY subagent_position LIMIT 1",
+    sessionId, `%[PERF-CHILD-${child}]%`)
+  if (!item) return undefined
+  position = Number(item.subagent_position)
+  cache.set(child, position)
+  return position
+}
+
+function readSubagentSnapshot(db, sessionId, position) {
+  const legacy = db.prepare(
+    "SELECT LENGTH(body) AS len FROM subagent_messages WHERE session_id=? AND position=?",
+  ).get(sessionId, position)
+  const record = db.prepare(
+    "SELECT LENGTH(body) AS len FROM subagents WHERE session_id=? AND position=?",
+  ).get(sessionId, position)
+  if (!record) return null
+  if (legacy) {
+    return {
+      schema: "legacy",
+      messages_bytes: Number(legacy.len),
+      record_bytes: Number(record.len),
+      items: null,
+    }
+  }
+  const state = optionalGet(db,
+    "SELECT messages FROM subagent_message_state WHERE session_id=? AND position=? AND version=2",
+    sessionId, position)
+  if (!state) return null
+  const items = optionalAll(db,
+    "SELECT message_position, body FROM subagent_message_items WHERE session_id=? AND subagent_position=? ORDER BY message_position",
+    sessionId, position)
+  return {
+    schema: "items",
+    messages_bytes: items.reduce((sum, item) => sum + Buffer.byteLength(item.body), 0),
+    record_bytes: Number(record.len),
+    items: items.map(item => [Number(item.message_position), item.body]),
+  }
+}
+
+// Volume proxy for subagent message writes. Legacy rows are rewritten whole
+// on every save, so the whole row is written volume. With per-message items
+// only new/changed item bodies are counted between observations.
+function subagentSnapshot(dbPath, sessionId, child, cache, state) {
   if (!sessionId) return null
   const db = openReadOnly(dbPath)
   try {
-    let position = cache.get(child)
-    if (position === undefined) {
-      const row = db.prepare(
-        "SELECT position FROM subagent_messages WHERE session_id=? AND body LIKE ? LIMIT 1",
-      ).get(sessionId, `%[PERF-CHILD-${child}]%`)
-      if (!row) return null
-      position = Number(row.position)
-      cache.set(child, position)
+    const position = findSubagentPosition(db, sessionId, child, cache)
+    if (position === undefined) return null
+    const snap = readSubagentSnapshot(db, sessionId, position)
+    if (!snap) return null
+    let written
+    if (snap.schema === "legacy") {
+      written = snap.messages_bytes
+      state.delete(position)
+    } else {
+      const previous = state.get(position) || new Map()
+      const next = new Map()
+      let total = 0
+      for (const [index, body] of snap.items) {
+        next.set(index, body)
+        if (previous.get(index) !== body) total += Buffer.byteLength(body)
+      }
+      state.set(position, next)
+      written = total
     }
-    const messages = db.prepare(
-      "SELECT LENGTH(body) AS len FROM subagent_messages WHERE session_id=? AND position=?",
-    ).get(sessionId, position)
-    const record = db.prepare(
-      "SELECT LENGTH(body) AS len FROM subagents WHERE session_id=? AND position=?",
-    ).get(sessionId, position)
-    if (!messages || !record) return null
-    return { position, messages_bytes: Number(messages.len), record_bytes: Number(record.len) }
+    return {
+      position,
+      schema: snap.schema,
+      messages_written_bytes: written,
+      record_bytes: snap.record_bytes,
+    }
   } finally {
     db.close()
   }
 }
 
-function finalSubagentSnapshots(dbPath, sessionId) {
+function finalSubagentSnapshots(dbPath, sessionId, state) {
   const db = openReadOnly(dbPath)
   try {
-    const rows = db.prepare(`
-      SELECT m.position AS position, LENGTH(m.body) AS messages_bytes,
-             COALESCE((SELECT LENGTH(s.body) FROM subagents s WHERE s.session_id=m.session_id AND s.position=m.position), 0) AS record_bytes
-      FROM subagent_messages m WHERE m.session_id=?
-    `).all(sessionId)
-    return rows.map(row => ({
-      position: Number(row.position),
-      messages_bytes: Number(row.messages_bytes),
-      record_bytes: Number(row.record_bytes),
-    }))
+    const positions = new Set()
+    for (const row of db.prepare("SELECT position FROM subagent_messages WHERE session_id=?").all(sessionId)) {
+      positions.add(Number(row.position))
+    }
+    for (const row of optionalAll(db, "SELECT position FROM subagent_message_state WHERE session_id=? AND version=2", sessionId)) {
+      positions.add(Number(row.position))
+    }
+    for (const row of optionalAll(db, "SELECT DISTINCT subagent_position AS position FROM subagent_message_items WHERE session_id=?", sessionId)) {
+      positions.add(Number(row.position))
+    }
+    const rows = []
+    for (const position of [...positions].sort((a, b) => a - b)) {
+      const snap = readSubagentSnapshot(db, sessionId, position)
+      if (!snap) continue
+      let written
+      if (snap.schema === "legacy") {
+        written = snap.messages_bytes
+      } else {
+        const previous = state.get(position) || new Map()
+        written = snap.items.reduce((total, [index, body]) =>
+          total + (previous.get(index) === body ? 0 : Buffer.byteLength(body)), 0)
+      }
+      rows.push({
+        position,
+        messages_bytes: snap.messages_bytes,
+        messages_written_bytes: written,
+        record_bytes: snap.record_bytes,
+      })
+    }
+    return rows
   } finally {
     db.close()
   }
@@ -305,7 +395,7 @@ async function measureServerIteration({ iteration, keep }) {
   const state = {}
   const cache = new Map()
   const observations = []
-  const observedByChild = new Map()
+  const snapshotState = new Map()
   let gateway = null
   let backend = null
   let db = null
@@ -318,13 +408,17 @@ async function measureServerIteration({ iteration, keep }) {
         if (round < 1) return
         const sessionId = findSession(dbPath)
         if (!sessionId) return
-        const snap = subagentSnapshot(dbPath, sessionId, child, cache)
+        const snap = subagentSnapshot(dbPath, sessionId, child, cache, snapshotState)
         if (!snap) return
         const key = `${child}:${round}`
         if (observations.some(item => item.key === key)) return
-        const bytes = snap.messages_bytes + snap.record_bytes
-        observations.push({ key, child, round, bytes })
-        observedByChild.set(child, (observedByChild.get(child) || 0) + bytes)
+        observations.push({
+          key,
+          child,
+          round,
+          bytes: snap.messages_written_bytes,
+          record_bytes: snap.record_bytes,
+        })
       },
     }))
     cleanup.push(() => gateway.close())
@@ -347,10 +441,14 @@ async function measureServerIteration({ iteration, keep }) {
     const walStats = wal.stop()
     const diff = diffUsage(before, after, backend.child.pid)
     const counts = dbCounts(dbPath, sessionId)
-    const finals = finalSubagentSnapshots(dbPath, sessionId)
-    const finalSubagentBytes = finals.reduce((sum, item) => sum + item.messages_bytes + item.record_bytes, 0)
-    const observedTotal = observations.reduce((sum, item) => sum + item.bytes, 0)
-    const snapshotCumulative = observedTotal + finalSubagentBytes
+    const finals = finalSubagentSnapshots(dbPath, sessionId, snapshotState)
+    const finalMessagesBytes = finals.reduce((sum, item) => sum + item.messages_bytes, 0)
+    const finalRecordBytes = finals.reduce((sum, item) => sum + item.record_bytes, 0)
+    const observedMessageWrites = observations.reduce((sum, item) => sum + item.bytes, 0)
+    const observedRecordWrites = observations.reduce((sum, item) => sum + item.record_bytes, 0)
+    const finalMessageWrites = finals.reduce((sum, item) => sum + item.messages_written_bytes, 0)
+    const snapshotCumulative = observedMessageWrites + finalMessageWrites
+    const recordCumulative = observedRecordWrites + finalRecordBytes
     const finalUsage = after.get(backend.child.pid)
     const result = {
       iteration,
@@ -372,8 +470,16 @@ async function measureServerIteration({ iteration, keep }) {
       sqlite_wal_read_errors: walStats.read_errors,
       subagent_snapshot_cumulative_bytes: snapshotCumulative,
       subagent_snapshot_observed_rounds: observations.length,
-      subagent_snapshot_final_bytes: finalSubagentBytes,
-      subagent_snapshot_ratio: finalSubagentBytes > 0 ? Number((snapshotCumulative / finalSubagentBytes).toFixed(3)) : null,
+      subagent_snapshot_final_bytes: finalMessagesBytes,
+      subagent_snapshot_ratio: finalMessagesBytes > 0 ? Number((snapshotCumulative / finalMessagesBytes).toFixed(3)) : null,
+      subagent_record_cumulative_bytes: recordCumulative,
+      subagent_record_final_bytes: finalRecordBytes,
+      subagent_record_ratio: finalRecordBytes > 0 ? Number((recordCumulative / finalRecordBytes).toFixed(3)) : null,
+      subagent_total_snapshot_cumulative_bytes: snapshotCumulative + recordCumulative,
+      subagent_total_snapshot_final_bytes: finalMessagesBytes + finalRecordBytes,
+      subagent_total_snapshot_ratio: finalMessagesBytes + finalRecordBytes > 0
+        ? Number(((snapshotCumulative + recordCumulative) / (finalMessagesBytes + finalRecordBytes)).toFixed(3))
+        : null,
       subagent_requests: state.childRequests || 0,
       parent_requests: state.parentRequests || 0,
       db_file_bytes: await fileSize(dbPath),
@@ -407,6 +513,10 @@ const SERVER_METRICS = {
   subagent_snapshot_cumulative_bytes: { extract: item => item.subagent_snapshot_cumulative_bytes, unit: "bytes", digits: 0 },
   subagent_snapshot_final_bytes: { extract: item => item.subagent_snapshot_final_bytes, unit: "bytes", digits: 0 },
   subagent_snapshot_ratio: { extract: item => item.subagent_snapshot_ratio, unit: "ratio", digits: 3 },
+  subagent_record_cumulative_bytes: { extract: item => item.subagent_record_cumulative_bytes, unit: "bytes", digits: 0 },
+  subagent_record_final_bytes: { extract: item => item.subagent_record_final_bytes, unit: "bytes", digits: 0 },
+  subagent_record_ratio: { extract: item => item.subagent_record_ratio, unit: "ratio", digits: 3 },
+  subagent_total_snapshot_ratio: { extract: item => item.subagent_total_snapshot_ratio, unit: "ratio", digits: 3 },
   server_cpu_percent_workload: { extract: item => item.server_cpu_percent_workload, unit: "%", digits: 3 },
   server_phys_footprint_bytes: { extract: item => item.server_phys_footprint_bytes, unit: "bytes", digits: 0 },
   server_lifetime_max_phys_footprint_bytes: { extract: item => item.server_lifetime_max_phys_footprint_bytes, unit: "bytes", digits: 0 },
@@ -488,7 +598,12 @@ async function measureUiIteration({ iteration, keep, idleMs }) {
   let app = null
   let cdp = null
   try {
-    gateway = await startGateway(streamingHandler(state))
+    gateway = await startGateway(streamingHandler(state, {
+      onChunk(index) {
+        // Epoch milliseconds, same clock as performance.timeOrigin + performance.now() in the page.
+        if (index === 0) state.firstChunkAt = performance.timeOrigin + performance.now()
+      },
+    }))
     await writeFile(join(home, ".harness", "settings.json"), workspaceSettings(gateway.url))
     app = await _electron.launch({
       executablePath: ELECTRON,
@@ -593,12 +708,43 @@ async function measureUiIteration({ iteration, keep, idleMs }) {
       const s = window.__perfSampler
       if (s?.timer) { clearInterval(s.timer); s.timer = null }
     })
+    // Per-frame probe for the 13.2 experience metrics: when the first assistant
+    // text appears (first-token latency from the mock's first chunk) and when
+    // the last answer's text grows (frame-quantized visual update times).
+    // Read-only: it observes the DOM and never changes rendering.
+    const resetVisualProbe = () => page.evaluate(() => {
+      const probe = window.__perfVisual = {
+        firstTextAt: null, updates: [], lastChars: 0, running: true, raf: 0,
+      }
+      const tick = () => {
+        if (!probe.running) return
+        const answers = document.querySelectorAll(".log .answer")
+        const root = answers[answers.length - 1]
+        const chars = root ? (root.textContent || "").length : 0
+        if (chars > probe.lastChars) {
+          const at = performance.timeOrigin + performance.now()
+          if (probe.firstTextAt === null) probe.firstTextAt = at
+          probe.updates.push(at)
+          probe.lastChars = chars
+        }
+        probe.raf = requestAnimationFrame(tick)
+      }
+      probe.raf = requestAnimationFrame(tick)
+    })
+    const readVisualProbe = () => page.evaluate(() => {
+      const probe = window.__perfVisual
+      if (!probe) return { firstTextAt: null, updates: [] }
+      probe.running = false
+      if (probe.raf) cancelAnimationFrame(probe.raf)
+      return { firstTextAt: probe.firstTextAt, updates: probe.updates }
+    })
 
     const cpuCount = (await import("node:os")).cpus().length
     await installMainSampler(app)
 
     // ----- streaming window -----
     await resetSampler()
+    await resetVisualProbe()
     await resetMainSamples(app)
     const usageBefore = await processUsage(rendererPid, gpuPid, browserPid)
     const perfBefore = cdp ? await cdpMetrics(cdp) : {}
@@ -609,6 +755,7 @@ async function measureUiIteration({ iteration, keep, idleMs }) {
     await page.getByLabel("发送", { exact: true }).click()
     await page.waitForFunction(() => document.body.innerText.includes("PERF-END-MARKER"), null, { timeout: 90000 })
     const streamWallMs = performance.now() - started
+    const visual = await readVisualProbe()
     const series = await collectCpuSeries(app, pids, cpuCount)
     const ui = await readSampler()
     await stopTimer()
@@ -616,19 +763,42 @@ async function measureUiIteration({ iteration, keep, idleMs }) {
     const perfAfter = cdp ? await cdpMetrics(cdp) : {}
     const perf = diffMetrics(perfBefore, perfAfter)
     await delay(STREAMING.settleMs)
-    const settleState = await page.evaluate(() => ({
-      active_animations_after_settle: document.getAnimations().filter(animation => {
-        const target = animation.effect?.target
-        return target instanceof Element && target.closest(".log")
-      }).length,
-      running_animations_after_settle: document.getAnimations().filter(animation => {
-        const target = animation.effect?.target
-        return target instanceof Element && target.closest(".log") && animation.playState === "running"
-      }).length,
-      animated_spans_after_settle: document.querySelectorAll(".log [data-sd-animate]").length,
-      dom_nodes_after_settle: document.querySelectorAll("*").length,
-      answer_chars: document.querySelector(".log")?.innerText.length || 0,
-    }))
+    const settleState = await page.evaluate(({ sections }) => {
+      // textContent, not innerText: settled code blocks/table wrappers use
+      // content-visibility: auto, so offscreen blocks are absent from innerText
+      // while still fully present in the DOM.
+      const answerText = [...document.querySelectorAll(".log .answer")].at(-1)?.textContent || ""
+      let sectionsPresent = 0
+      const missing = []
+      for (let index = 0; index < sections; index++) {
+        const kind = index % 9
+        const token = kind === 0 ? `第 ${index} 节`
+          : kind === 1 || kind === 4 ? `列表项 ${index}.1`
+            : kind === 2 ? `section ${index}`
+              : kind === 3 ? `第 ${index} 次`
+                : kind === 5 ? `引用段落 ${index}`
+                  : kind === 6 ? `有序步骤 ${index}`
+                    : `普通段落 ${index}`
+        if (answerText.includes(token)) sectionsPresent += 1
+        else missing.push(token)
+      }
+      return {
+        active_animations_after_settle: document.getAnimations().filter(animation => {
+          const target = animation.effect?.target
+          return target instanceof Element && target.closest(".log")
+        }).length,
+        running_animations_after_settle: document.getAnimations().filter(animation => {
+          const target = animation.effect?.target
+          return target instanceof Element && target.closest(".log") && animation.playState === "running"
+        }).length,
+        animated_spans_after_settle: document.querySelectorAll(".log [data-sd-animate]").length,
+        dom_nodes_after_settle: document.querySelectorAll("*").length,
+        answer_chars: document.querySelector(".log")?.innerText.length || 0,
+        answer_sections_present: sectionsPresent,
+        answer_sections_missing: missing,
+        answer_marker_present: answerText.includes("PERF-END-MARKER"),
+      }
+    }, { sections: STREAMING.sections })
 
     const rendererDiff = diffUsage(usageBefore, usageAfter, rendererPid)
     const gpuDiff = diffUsage(usageBefore, usageAfter, gpuPid)
@@ -678,11 +848,28 @@ async function measureUiIteration({ iteration, keep, idleMs }) {
     const browserEnd = usageEnd.get(browserPid)
     const peak = values => values.length ? Number(Math.max(...values).toFixed(3)) : null
     const average = values => values.length ? Number((values.reduce((a, b) => a + b, 0) / values.length).toFixed(3)) : null
+    // Visual update cadence: gaps between consecutive frames in which the
+    // answer's text grew. The per-frame probe quantizes this to the display
+    // frame (~16.7ms), so intervals ending on the same frame are merged.
+    const updateTimes = visual.updates || []
+    const updateIntervals = []
+    for (let index = 1; index < updateTimes.length; index++) {
+      updateIntervals.push(updateTimes[index] - updateTimes[index - 1])
+    }
+    const round1 = value => value == null || !Number.isFinite(value) ? null : Number(value.toFixed(1))
+    const firstTextLatencyMs = state.firstChunkAt != null && visual.firstTextAt != null
+      ? visual.firstTextAt - state.firstChunkAt
+      : null
 
     return {
       iteration,
       stream_wall_ms: Number(streamWallMs.toFixed(1)),
       stream_chunks: state.chunksSent || 0,
+      first_text_latency_ms: round1(firstTextLatencyMs),
+      visual_update_count: updateTimes.length,
+      visual_update_interval_median_ms: round1(updateIntervals.length ? percentile(updateIntervals, 0.5) : null),
+      visual_update_interval_p95_ms: round1(updateIntervals.length ? percentile(updateIntervals, 0.95) : null),
+      visual_update_interval_max_ms: round1(updateIntervals.length ? Math.max(...updateIntervals) : null),
       renderer_cpu_percent_avg: cpuPercent(rendererDiff, streamWallMs),
       renderer_cpu_percent_peak: peak(series.renderer),
       gpu_cpu_percent_avg: cpuPercent(gpuDiff, streamWallMs),
@@ -742,6 +929,13 @@ async function measureUiIteration({ iteration, keep, idleMs }) {
 const UI_METRICS = {
   stream_wall_ms: { extract: item => item.stream_wall_ms, unit: "ms", digits: 1 },
   stream_chunks: { extract: item => item.stream_chunks, unit: "chunks", digits: 0 },
+  first_text_latency_ms: { extract: item => item.first_text_latency_ms, unit: "ms", digits: 1 },
+  visual_update_count: { extract: item => item.visual_update_count, unit: "count", digits: 0 },
+  visual_update_interval_median_ms: { extract: item => item.visual_update_interval_median_ms, unit: "ms", digits: 1 },
+  visual_update_interval_p95_ms: { extract: item => item.visual_update_interval_p95_ms, unit: "ms", digits: 1 },
+  visual_update_interval_max_ms: { extract: item => item.visual_update_interval_max_ms, unit: "ms", digits: 1 },
+  answer_sections_present: { extract: item => item.answer_sections_present, unit: "sections", digits: 0 },
+  answer_marker_present: { extract: item => item.answer_marker_present ? 1 : 0, unit: "bool", digits: 0 },
   renderer_cpu_percent_avg: { extract: item => item.renderer_cpu_percent_avg, unit: "%", digits: 3 },
   renderer_cpu_percent_peak: { extract: item => item.renderer_cpu_percent_peak, unit: "%", digits: 3 },
   gpu_cpu_percent_avg: { extract: item => item.gpu_cpu_percent_avg, unit: "%", digits: 3 },
@@ -764,6 +958,13 @@ const UI_METRICS = {
   dom_nodes_peak: { extract: item => item.dom_nodes_peak, unit: "nodes", digits: 0 },
   dom_nodes_after_settle: { extract: item => item.dom_nodes_after_settle, unit: "nodes", digits: 0 },
   layout_ms: { extract: item => item.layout_ms, unit: "ms", digits: 2 },
+  // Layout cost per pass. A renderer that runs slower merges frames and shows
+  // a lower layout_count/layout_ms while actually doing more work per commit,
+  // so track the per-layout cost beside the totals.
+  layout_ms_per_layout: {
+    extract: item => item.layout_count > 0 && item.layout_ms != null ? item.layout_ms / item.layout_count : null,
+    unit: "ms/layout", digits: 3,
+  },
   recalc_style_ms: { extract: item => item.recalc_style_ms, unit: "ms", digits: 2 },
   script_ms: { extract: item => item.script_ms, unit: "ms", digits: 2 },
   task_ms: { extract: item => item.task_ms, unit: "ms", digits: 2 },
@@ -862,10 +1063,14 @@ async function main() {
     notes: [
       "process disk_written_bytes comes from macOS proc_pid_rusage(ri_diskio_byteswritten) and includes process startup for total_* metrics; workload_* is the delta after server handshake. workload_logical_written_bytes is the kernel's ri_logical_writes delta (reported by macOS as bytes).",
       "sqlite transactions/page writes are counted by polling the WAL file every 10ms and parsing committed frame headers; a reset between polls can undercount.",
-      "subagent snapshot volume sums the saved subagent_messages+subagents row byte sizes observed at each child model request plus the final saved snapshot; it is a byte-volume proxy for save_subagent work.",
+      "subagent snapshot volume is the message write proxy: legacy subagent_messages rows count their whole body at each child model request (rewritten each save), while incremental subagent_message_items count only new or changed item bodies between observations; final bytes are the persisted message bodies. The subagents record is reported separately as subagent_record_* and combined in subagent_total_*.",
       "renderer/GPU/browser CPU averages come from proc_pid_rusage CPU time (mach timebase converted to ns) divided by the measured wall window; 100% is one fully busy CPU core and a process with several busy threads can exceed 100%. Peaks come from Electron app.getAppMetrics percentCPUUsage sampled every ~200ms inside the Electron main process, multiplied by platform.cpus to express the same one-core scale.",
       "streaming-ui CPU/layout windows end when the final reply marker is rendered; trailing settle and idle windows are measured separately.",
+      "layout_ms_per_layout = layout_ms / layout_count for each iteration, summarized with the same median/P95. Layout and style costs depend on how many React commits Chromium has to lay out; when slower rendering merges frames, layout_count falls while the per-layout cost stays the same, so read layout_count, layout_ms and layout_ms_per_layout together.",
       "animations_created/started come from the CDP Animation domain when available; active animations are scoped to the .log reply container and sampled every 100ms in the page.",
+      "first_text_latency_ms = page time when the last .answer first had text minus the mock gateway's send time of the first streamed text chunk (performance.timeOrigin based clock, both processes); it measures delivery + render pipeline latency, not model/server time.",
+      "visual_update_count / visual_update_interval_* come from a per-frame requestAnimationFrame probe that records when the last .answer's text content grows; intervals are frame-quantized (~16.7ms) and describe the visual update cadence of the streamed reply.",
+      "answer_sections_present counts how many of the 56 deterministic workload sections are found in the settled answer's innerText; answer_marker_present checks the final PERF-END-MARKER text. Together they check the final reply did not drop text.",
       "The real sample sessions 20270102-003914-5ba7 and 20270102-004305-b1e7 were inspected for workload shape but not replayed verbatim; these workloads are equivalent synthetic scripts and do not contact any provider.",
     ],
   }

@@ -239,3 +239,15 @@ node --test tests/crash-recovery-matrix.test.mjs   # 关键故障点默认 20 �
 ```
 
 并把生成的 `docs/performance/baselines/<timestamp>.json` 与 P0 基线文件对比；崩溃恢复矩阵必须保持 0 失败，尤其确认“已完成结果不丢、未完成结果不伪造成功、有副作用工具不重复执行”。
+
+## 8. P8 汇总时的口径补充
+
+P8 最终汇总见 `docs/performance-final.md`，最终基线与记录为 `docs/performance/baselines/20270102T054316Z.json`（`--scenario all --iterations 5 --label "p8-final"`）。对本文口径的补充与修正：
+
+1. **子代理快照指标已拆分**：本文第 3.1 节的 `subagent_snapshot_final_bytes`（4,957,638）是 P0 时 `subagent_messages` + `subagents` 记录之和；P4/P5 后基线工具分别输出 `subagent_snapshot_*`（消息增量）、`subagent_record_*`（记录行）和 `subagent_total_snapshot_ratio`，并且 transcript 从 `subagents.body` 拆到 `subagent_transcript_items`，所以 P0 的 final 字节与现在的 `subagent_snapshot_final_bytes`（仅消息）不能直接比较。后续对比请使用 `subagent_snapshot_ratio`、`subagent_record_ratio`、`subagent_total_snapshot_ratio` 与对应累计写入字节。
+2. **新增 `layout_ms_per_layout`**（`layout_ms / layout_count`）：渲染器变慢时帧合并会让 `layout_ms`/`layout_count` 同时下降，只看 `layout_ms` 会误判；P8 最终为 0.395 ms/次（layout_count 89），`layout_ms` 35.95 ms 仍高于本文第 7 节建议的 ≤25 ms，原因见 `docs/performance-final.md` 第 5 节。
+3. **13.2 体验指标补测**（只增加测量，不改生产行为）：
+   - `first_text_latency_ms`：mock 网关发出第一个正文 chunk → 页面 `.answer` 首次出现文字（rAF 检查，含 ≤16.7 ms 量化误差；P8 中位 9.5 ms / P95 23.5 ms）。它测量的是传输+渲染管线延迟，不是相对原版的“额外延迟”。
+   - `visual_update_count` 与 `visual_update_interval_{median,p95,max}_ms`：每帧检查最后一个 `.answer` 的文本增长，记录视觉更新间隔（P8 中位 50.6 ms、间隔 P95 67.1 ms、最大 86.1 ms；受 `VISUAL_INTERVAL=48 ms` 与显示帧量化约束）。
+   - `answer_sections_present` / `answer_marker_present`：settle 后核对 56 个确定性章节标记与 `PERF-END-MARKER`（P8 全部 56/56 且 marker 存在）。注意检查使用 `.answer` 的 `textContent` 而非 `innerText`：已结束回复的代码块/表格带 `content-visibility: auto`，屏幕外块不会出现在 `innerText` 里，但 DOM 内容完整。
+4. **P0 报告第 6 节记录的已知失败在 P8 复现**：`tests/runtime-protocol.test.mjs` 的 2 个 Code Mode 用例（tokio 栈溢出 → SIGABRT）与 `tests/runtime.test.mjs` 的 “Code Mode stops a pure JS timer…”（同样 SIGABRT）仍失败，与本阶段存储/子代理/前端调度改动无关，未修复，详见 `docs/performance-final.md` 第 3.3 节。

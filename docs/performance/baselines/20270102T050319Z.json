@@ -1,0 +1,593 @@
+{
+  "schema": 1,
+  "tool": "scripts/perf/baseline.mjs",
+  "label": "p7-backend",
+  "created_at": "2027-01-02T05:03:19.673Z",
+  "platform": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.3.0",
+    "cpus": 10,
+    "total_memory_bytes": 17179869184,
+    "node": "v24.12.0"
+  },
+  "git": {
+    "commit": "2dec8380ecc3490bf2a13c3ba324a79525d028f8",
+    "branch": "codex/harness-refactor",
+    "dirty": true,
+    "dirty_files": 253
+  },
+  "binary": {
+    "path": "target/debug/harness",
+    "mtime": "2027-01-02T05:03:19.255Z",
+    "size": 175925768
+  },
+  "ui_build": {
+    "web_dist_mtime": "2027-01-02T04:30:26.767Z",
+    "desktop_dist_mtime": "2027-01-02T04:30:27.511Z"
+  },
+  "options": {
+    "iterations": 5,
+    "server_iterations": 5,
+    "ui_iterations": 5,
+    "idle_ms": 3000
+  },
+  "workloads": {
+    "server-multiagent": {
+      "description": "6 parallel general-purpose subagents, each 10 rounds of write (12KB) + read (16KB shared) tool calls, then a 14KB report; parent 2 direct tools and streamed final answer. Loopback Anthropic SSE mock.",
+      "params": {
+        "subagents": 6,
+        "rounds": 16,
+        "writeBytes": 12000,
+        "sharedBytes": 16000,
+        "reportBytes": 14000,
+        "parentChunks": 120
+      }
+    },
+    "streaming-ui": {
+      "description": "Electron app with isolated HOME, one streamed Markdown reply (long mixed Markdown, deterministic 78-char chunks every 35ms) rendered by Streamdown; CPU/DOM/animations sampled during stream and after a 500ms settle + 3s idle window.",
+      "params": {
+        "sections": 56,
+        "chunkTarget": 78,
+        "chunkDelayMs": 35,
+        "settleMs": 500,
+        "idleMs": 3000,
+        "markdown": 7694
+      }
+    }
+  },
+  "scenarios": {
+    "server-multiagent": {
+      "summary": {
+        "wall_ms": {
+          "unit": "ms",
+          "n": 5,
+          "median": 876.1,
+          "p95": 909.7,
+          "peak": 909.7,
+          "min": 866.1,
+          "mean": 883.5,
+          "samples": [
+            866.1,
+            867.6,
+            876.1,
+            897.8,
+            909.7
+          ]
+        },
+        "total_disk_written_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 45654016,
+          "p95": 46309376,
+          "peak": 46309376,
+          "min": 45260800,
+          "mean": 45728563,
+          "samples": [
+            45260800,
+            45322240,
+            45654016,
+            46096384,
+            46309376
+          ]
+        },
+        "workload_disk_written_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 45256704,
+          "p95": 45912064,
+          "peak": 45912064,
+          "min": 44863488,
+          "mean": 45331251,
+          "samples": [
+            44863488,
+            44924928,
+            45256704,
+            45699072,
+            45912064
+          ]
+        },
+        "workload_logical_written_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 49484872,
+          "p95": 50035548,
+          "peak": 50035548,
+          "min": 48851008,
+          "mean": 49471658,
+          "samples": [
+            48851008,
+            49366784,
+            49484872,
+            49620076,
+            50035548
+          ]
+        },
+        "sqlite_transactions": {
+          "unit": "transactions",
+          "n": 5,
+          "median": 332,
+          "p95": 340,
+          "peak": 340,
+          "min": 323,
+          "mean": 333,
+          "samples": [
+            323,
+            332,
+            332,
+            339,
+            340
+          ]
+        },
+        "sqlite_page_writes": {
+          "unit": "pages",
+          "n": 5,
+          "median": 5656,
+          "p95": 5773,
+          "peak": 5773,
+          "min": 5532,
+          "mean": 5668,
+          "samples": [
+            5532,
+            5643,
+            5656,
+            5735,
+            5773
+          ]
+        },
+        "sqlite_wal_logical_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 23302880,
+          "p95": 23784920,
+          "peak": 23784920,
+          "min": 22792000,
+          "mean": 23351496,
+          "samples": [
+            22792000,
+            23249320,
+            23302880,
+            23628360,
+            23784920
+          ]
+        },
+        "sqlite_wal_resets": {
+          "unit": "resets",
+          "n": 5,
+          "median": 5,
+          "p95": 5,
+          "peak": 5,
+          "min": 5,
+          "mean": 5,
+          "samples": [
+            5,
+            5,
+            5,
+            5,
+            5
+          ]
+        },
+        "subagent_snapshot_cumulative_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 1452150,
+          "p95": 1452150,
+          "peak": 1452150,
+          "min": 1452150,
+          "mean": 1452150,
+          "samples": [
+            1452150,
+            1452150,
+            1452150,
+            1452150,
+            1452150
+          ]
+        },
+        "subagent_snapshot_final_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 1411662,
+          "p95": 1411662,
+          "peak": 1411662,
+          "min": 1411662,
+          "mean": 1411662,
+          "samples": [
+            1411662,
+            1411662,
+            1411662,
+            1411662,
+            1411662
+          ]
+        },
+        "subagent_snapshot_ratio": {
+          "unit": "ratio",
+          "n": 5,
+          "median": 1.029,
+          "p95": 1.029,
+          "peak": 1.029,
+          "min": 1.029,
+          "mean": 1.029,
+          "samples": [
+            1.029,
+            1.029,
+            1.029,
+            1.029,
+            1.029
+          ]
+        },
+        "subagent_record_cumulative_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 151746,
+          "p95": 151746,
+          "peak": 151746,
+          "min": 151746,
+          "mean": 151746,
+          "samples": [
+            151746,
+            151746,
+            151746,
+            151746,
+            151746
+          ]
+        },
+        "subagent_record_final_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 78996,
+          "p95": 78996,
+          "peak": 78996,
+          "min": 78996,
+          "mean": 78996,
+          "samples": [
+            78996,
+            78996,
+            78996,
+            78996,
+            78996
+          ]
+        },
+        "subagent_record_ratio": {
+          "unit": "ratio",
+          "n": 5,
+          "median": 1.921,
+          "p95": 1.921,
+          "peak": 1.921,
+          "min": 1.921,
+          "mean": 1.921,
+          "samples": [
+            1.921,
+            1.921,
+            1.921,
+            1.921,
+            1.921
+          ]
+        },
+        "subagent_total_snapshot_ratio": {
+          "unit": "ratio",
+          "n": 5,
+          "median": 1.076,
+          "p95": 1.076,
+          "peak": 1.076,
+          "min": 1.076,
+          "mean": 1.076,
+          "samples": [
+            1.076,
+            1.076,
+            1.076,
+            1.076,
+            1.076
+          ]
+        },
+        "server_cpu_percent_workload": {
+          "unit": "%",
+          "n": 5,
+          "median": 369.818,
+          "p95": 373.73,
+          "peak": 373.73,
+          "min": 354.473,
+          "mean": 365.348,
+          "samples": [
+            354.473,
+            355.709,
+            369.818,
+            373.008,
+            373.73
+          ]
+        },
+        "server_phys_footprint_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 47301136,
+          "p95": 48939512,
+          "peak": 48939512,
+          "min": 46318096,
+          "mean": 47419101,
+          "samples": [
+            46318096,
+            47038992,
+            47301136,
+            47497768,
+            48939512
+          ]
+        },
+        "server_lifetime_max_phys_footprint_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 47301136,
+          "p95": 48939512,
+          "peak": 48939512,
+          "min": 46318096,
+          "mean": 47419101,
+          "samples": [
+            46318096,
+            47038992,
+            47301136,
+            47497768,
+            48939512
+          ]
+        },
+        "db_file_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 7839744,
+          "p95": 7897088,
+          "peak": 7897088,
+          "min": 7712768,
+          "mean": 7807795,
+          "samples": [
+            7712768,
+            7712768,
+            7839744,
+            7876608,
+            7897088
+          ]
+        },
+        "trajectory_bytes": {
+          "unit": "bytes",
+          "n": 5,
+          "median": 1224606,
+          "p95": 1226410,
+          "peak": 1226410,
+          "min": 1221407,
+          "mean": 1224644,
+          "samples": [
+            1221407,
+            1224491,
+            1224606,
+            1226304,
+            1226410
+          ]
+        }
+      },
+      "iterations": [
+        {
+          "iteration": 0,
+          "wall_ms": 897.8,
+          "task_status": "idle",
+          "total_disk_written_bytes": 46309376,
+          "workload_disk_written_bytes": 45912064,
+          "workload_disk_read_bytes": 0,
+          "workload_logical_written_bytes": 49620076,
+          "server_cpu_percent_workload": 354.473,
+          "server_cpu_ms_workload": 3182.5,
+          "server_phys_footprint_bytes": 47038992,
+          "server_lifetime_max_phys_footprint_bytes": 47038992,
+          "sqlite_transactions": 323,
+          "sqlite_page_writes": 5532,
+          "sqlite_wal_logical_bytes": 22792000,
+          "sqlite_wal_resets": 5,
+          "sqlite_wal_polls": 92,
+          "sqlite_wal_read_errors": 0,
+          "subagent_snapshot_cumulative_bytes": 1452150,
+          "subagent_snapshot_observed_rounds": 96,
+          "subagent_snapshot_final_bytes": 1411662,
+          "subagent_snapshot_ratio": 1.029,
+          "subagent_record_cumulative_bytes": 151746,
+          "subagent_record_final_bytes": 78996,
+          "subagent_record_ratio": 1.921,
+          "subagent_total_snapshot_cumulative_bytes": 1603896,
+          "subagent_total_snapshot_final_bytes": 1490658,
+          "subagent_total_snapshot_ratio": 1.076,
+          "subagent_requests": 102,
+          "parent_requests": 3,
+          "db_file_bytes": 7897088,
+          "wal_file_bytes": 4404312,
+          "messages_rows": 6,
+          "messages_bytes": 107075,
+          "trajectory_rows": 396,
+          "trajectory_bytes": 1224491,
+          "pending_result_rows": 0
+        },
+        {
+          "iteration": 1,
+          "wall_ms": 909.7,
+          "task_status": "idle",
+          "total_disk_written_bytes": 45322240,
+          "workload_disk_written_bytes": 44924928,
+          "workload_disk_read_bytes": 0,
+          "workload_logical_written_bytes": 48851008,
+          "server_cpu_percent_workload": 355.709,
+          "server_cpu_ms_workload": 3235.9,
+          "server_phys_footprint_bytes": 46318096,
+          "server_lifetime_max_phys_footprint_bytes": 46318096,
+          "sqlite_transactions": 340,
+          "sqlite_page_writes": 5735,
+          "sqlite_wal_logical_bytes": 23628360,
+          "sqlite_wal_resets": 5,
+          "sqlite_wal_polls": 91,
+          "sqlite_wal_read_errors": 0,
+          "subagent_snapshot_cumulative_bytes": 1452150,
+          "subagent_snapshot_observed_rounds": 96,
+          "subagent_snapshot_final_bytes": 1411662,
+          "subagent_snapshot_ratio": 1.029,
+          "subagent_record_cumulative_bytes": 151746,
+          "subagent_record_final_bytes": 78996,
+          "subagent_record_ratio": 1.921,
+          "subagent_total_snapshot_cumulative_bytes": 1603896,
+          "subagent_total_snapshot_final_bytes": 1490658,
+          "subagent_total_snapshot_ratio": 1.076,
+          "subagent_requests": 102,
+          "parent_requests": 3,
+          "db_file_bytes": 7712768,
+          "wal_file_bytes": 4243632,
+          "messages_rows": 6,
+          "messages_bytes": 107075,
+          "trajectory_rows": 396,
+          "trajectory_bytes": 1224606,
+          "pending_result_rows": 0
+        },
+        {
+          "iteration": 2,
+          "wall_ms": 876.1,
+          "task_status": "idle",
+          "total_disk_written_bytes": 45260800,
+          "workload_disk_written_bytes": 44863488,
+          "workload_disk_read_bytes": 0,
+          "workload_logical_written_bytes": 49484872,
+          "server_cpu_percent_workload": 373.73,
+          "server_cpu_ms_workload": 3274.3,
+          "server_phys_footprint_bytes": 48939512,
+          "server_lifetime_max_phys_footprint_bytes": 48939512,
+          "sqlite_transactions": 339,
+          "sqlite_page_writes": 5656,
+          "sqlite_wal_logical_bytes": 23302880,
+          "sqlite_wal_resets": 5,
+          "sqlite_wal_polls": 89,
+          "sqlite_wal_read_errors": 0,
+          "subagent_snapshot_cumulative_bytes": 1452150,
+          "subagent_snapshot_observed_rounds": 96,
+          "subagent_snapshot_final_bytes": 1411662,
+          "subagent_snapshot_ratio": 1.029,
+          "subagent_record_cumulative_bytes": 151746,
+          "subagent_record_final_bytes": 78996,
+          "subagent_record_ratio": 1.921,
+          "subagent_total_snapshot_cumulative_bytes": 1603896,
+          "subagent_total_snapshot_final_bytes": 1490658,
+          "subagent_total_snapshot_ratio": 1.076,
+          "subagent_requests": 102,
+          "parent_requests": 3,
+          "db_file_bytes": 7839744,
+          "wal_file_bytes": 4334272,
+          "messages_rows": 6,
+          "messages_bytes": 107075,
+          "trajectory_rows": 396,
+          "trajectory_bytes": 1226304,
+          "pending_result_rows": 0
+        },
+        {
+          "iteration": 3,
+          "wall_ms": 866.1,
+          "task_status": "idle",
+          "total_disk_written_bytes": 45654016,
+          "workload_disk_written_bytes": 45256704,
+          "workload_disk_read_bytes": 0,
+          "workload_logical_written_bytes": 49366784,
+          "server_cpu_percent_workload": 373.008,
+          "server_cpu_ms_workload": 3230.8,
+          "server_phys_footprint_bytes": 47497768,
+          "server_lifetime_max_phys_footprint_bytes": 47497768,
+          "sqlite_transactions": 332,
+          "sqlite_page_writes": 5773,
+          "sqlite_wal_logical_bytes": 23784920,
+          "sqlite_wal_resets": 5,
+          "sqlite_wal_polls": 87,
+          "sqlite_wal_read_errors": 0,
+          "subagent_snapshot_cumulative_bytes": 1452150,
+          "subagent_snapshot_observed_rounds": 96,
+          "subagent_snapshot_final_bytes": 1411662,
+          "subagent_snapshot_ratio": 1.029,
+          "subagent_record_cumulative_bytes": 151746,
+          "subagent_record_final_bytes": 78996,
+          "subagent_record_ratio": 1.921,
+          "subagent_total_snapshot_cumulative_bytes": 1603896,
+          "subagent_total_snapshot_final_bytes": 1490658,
+          "subagent_total_snapshot_ratio": 1.076,
+          "subagent_requests": 102,
+          "parent_requests": 3,
+          "db_file_bytes": 7712768,
+          "wal_file_bytes": 4387832,
+          "messages_rows": 6,
+          "messages_bytes": 107075,
+          "trajectory_rows": 396,
+          "trajectory_bytes": 1226410,
+          "pending_result_rows": 0
+        },
+        {
+          "iteration": 4,
+          "wall_ms": 867.6,
+          "task_status": "idle",
+          "total_disk_written_bytes": 46096384,
+          "workload_disk_written_bytes": 45699072,
+          "workload_disk_read_bytes": 0,
+          "workload_logical_written_bytes": 50035548,
+          "server_cpu_percent_workload": 369.818,
+          "server_cpu_ms_workload": 3208.4,
+          "server_phys_footprint_bytes": 47301136,
+          "server_lifetime_max_phys_footprint_bytes": 47301136,
+          "sqlite_transactions": 332,
+          "sqlite_page_writes": 5643,
+          "sqlite_wal_logical_bytes": 23249320,
+          "sqlite_wal_resets": 5,
+          "sqlite_wal_polls": 88,
+          "sqlite_wal_read_errors": 0,
+          "subagent_snapshot_cumulative_bytes": 1452150,
+          "subagent_snapshot_observed_rounds": 96,
+          "subagent_snapshot_final_bytes": 1411662,
+          "subagent_snapshot_ratio": 1.029,
+          "subagent_record_cumulative_bytes": 151746,
+          "subagent_record_final_bytes": 78996,
+          "subagent_record_ratio": 1.921,
+          "subagent_total_snapshot_cumulative_bytes": 1603896,
+          "subagent_total_snapshot_final_bytes": 1490658,
+          "subagent_total_snapshot_ratio": 1.076,
+          "subagent_requests": 102,
+          "parent_requests": 3,
+          "db_file_bytes": 7876608,
+          "wal_file_bytes": 4441392,
+          "messages_rows": 6,
+          "messages_bytes": 107075,
+          "trajectory_rows": 396,
+          "trajectory_bytes": 1221407,
+          "pending_result_rows": 0
+        }
+      ]
+    }
+  },
+  "unmeasured": [
+    "chrome_performance_trace",
+    "js_cpu_profile",
+    "paint_duration",
+    "react_commit_count",
+    "system_wide_physical_disk_bytes"
+  ],
+  "notes": [
+    "process disk_written_bytes comes from macOS proc_pid_rusage(ri_diskio_byteswritten) and includes process startup for total_* metrics; workload_* is the delta after server handshake. workload_logical_written_bytes is the kernel's ri_logical_writes delta (reported by macOS as bytes).",
+    "sqlite transactions/page writes are counted by polling the WAL file every 10ms and parsing committed frame headers; a reset between polls can undercount.",
+    "subagent snapshot volume is the message write proxy: legacy subagent_messages rows count their whole body at each child model request (rewritten each save), while incremental subagent_message_items count only new or changed item bodies between observations; final bytes are the persisted message bodies. The subagents record is reported separately as subagent_record_* and combined in subagent_total_*.",
+    "renderer/GPU/browser CPU averages come from proc_pid_rusage CPU time (mach timebase converted to ns) divided by the measured wall window; 100% is one fully busy CPU core and a process with several busy threads can exceed 100%. Peaks come from Electron app.getAppMetrics percentCPUUsage sampled every ~200ms inside the Electron main process, multiplied by platform.cpus to express the same one-core scale.",
+    "streaming-ui CPU/layout windows end when the final reply marker is rendered; trailing settle and idle windows are measured separately.",
+    "animations_created/started come from the CDP Animation domain when available; active animations are scoped to the .log reply container and sampled every 100ms in the page.",
+    "The real sample sessions 20270102-003914-5ba7 and 20270102-004305-b1e7 were inspected for workload shape but not replayed verbatim; these workloads are equivalent synthetic scripts and do not contact any provider."
+  ]
+}
