@@ -6,6 +6,7 @@ import { clip, filterTrajectory, formatDuration as time, formatTokens, KIND_LABE
 import "./trajectory.css"
 
 type Props = { taskId?: number; session: string; running?: boolean; online?: boolean; onClose: () => void }
+const bytes = (n: number) => n < 1024 ? n + " B" : n < 1048576 ? (n/1024).toFixed(1) + " KiB" : (n/1048576).toFixed(2) + " MiB"
 const lanes = ["输入", "模型", "工具"]
 const lane = (i: Item) => i.kind === "tool" || i.kind === "subagent" ? 2 : ["user", "note"].includes(i.kind) ? 0 : 1
 const nested = (i: Item) => i.kind === "tool" && i.toolId?.startsWith("code_")
@@ -68,7 +69,12 @@ function Row({ item: i, first, duration }: { item: Item; first: boolean; duratio
           typeof commands?.timeouts === "number" && commands.timeouts > 0 && "超时 " + commands.timeouts,
           typeof commands?.skipped === "number" && commands.skipped > 0 && "跳过重复命令 " + commands.skipped].filter(Boolean).join(" · ")}</p>
         <p>{[typeof r.history_messages === "number" && r.history_messages + " 条历史消息",
-          typeof r.request_bytes === "number" && Math.round(r.request_bytes / 1024) + " KB",
+          typeof r.request_bytes === "number" && "请求体 " + bytes(r.request_bytes),
+          typeof r.image_count === "number" && r.image_count > 0 && r.image_count + " 张图片"
+            + (typeof r.user_image_count === "number" && typeof r.tool_image_count === "number" ? "（用户 " + r.user_image_count + " / 工具 " + r.tool_image_count + "）" : ""),
+          typeof r.media_bytes === "number" && r.media_bytes > 0 && "媒体 Base64 " + bytes(r.media_bytes)
+            + (typeof r.user_media_bytes === "number" && typeof r.tool_media_bytes === "number" ? "（用户 " + bytes(r.user_media_bytes) + " / 工具 " + bytes(r.tool_media_bytes) + "）" : ""),
+          typeof r.total_wire_bytes === "number" && "传输体积（含重试）" + bytes(r.total_wire_bytes),
           typeof r.cache_hit_ratio === "number" && "缓存命中 " + (100 * r.cache_hit_ratio).toFixed(1) + "%",
           i.usage?.cacheRead != null && "缓存读取 " + i.usage.cacheRead.toLocaleString() + " token",
           i.usage?.input != null && i.usage.cacheRead != null && i.usage.input >= i.usage.cacheRead &&
@@ -110,17 +116,25 @@ export default function Trajectory({ taskId, session, running, online, onClose }
     return () => window.removeEventListener("keydown", escape)
   }, [onClose])
   useEffect(() => {
-    let stopped = false, timer = 0
+    let stopped = false, timer = 0, loading = false
+    const clear = () => { if (timer) { clearTimeout(timer); timer = 0 } }
     async function load() {
+      if (loading) return
+      loading = true
+      clear()
       try {
         if (taskId) void api.runtimeMetrics(taskId).then(data => { if (!stopped) setMetrics(data.metrics) }).catch(() => {})
         const result = await api.trajectory(session)
         if (!stopped) { setEvents(result.events ?? []); fail("") }
       } catch (e) { if (!stopped) fail(String(e)) }
-      if (!stopped && running && online) timer = window.setTimeout(load, 5000)
+      finally { loading = false }
+      // A hidden window pauses the 5s refresh; becoming visible reloads at once.
+      if (!stopped && running && online && document.visibilityState === "visible") timer = window.setTimeout(load, 5000)
     }
+    const visible = () => { if (document.visibilityState === "visible" && !stopped) void load() }
+    document.addEventListener("visibilitychange", visible)
     void load()
-    return () => { stopped = true; clearTimeout(timer) }
+    return () => { stopped = true; loading = false; clear(); document.removeEventListener("visibilitychange", visible) }
   }, [session, taskId, version, running, online])
   const items = useMemo(() => readingRows(events ?? []), [events])
   const visible = useMemo(() => {
@@ -128,6 +142,11 @@ export default function Trajectory({ taskId, session, running, online, onClose }
     return query.trim() ? filterTrajectory(list, { query, kinds: [] }).items : list
   }, [items, tools, children, query])
   const requests = items.filter(i => i.kind === "request")
+  const transferred = requests.reduce((total, {raw}) => {
+    if (typeof raw.total_wire_bytes === "number") return total + raw.total_wire_bytes
+    if (Array.isArray(raw.attempts) && raw.attempts.length) return total + raw.attempts.reduce((n, a) => n + (a.wire_bytes ?? 0), 0)
+    return total + (typeof raw.wire_bytes === "number" ? raw.wire_bytes : 0)
+  }, 0)
   const slow = requests.reduce<Item | undefined>((a, b) => (b.durationMs ?? 0) > (a?.durationMs ?? 0) ? b : a, undefined)
   function jump(index: number) {
     const item = visible[index]
@@ -158,7 +177,7 @@ export default function Trajectory({ taskId, session, running, online, onClose }
         lane(i) === l ? <button key={i.id} style={{left: (100 * index / visible.length) + "%", width: "min(9px," + (100 / visible.length) + "%)"}} title={description(i)} aria-label={"定位" + label(i) + (index+1)} onClick={() => jump(index)}/> : null
       )}</div></div>)}</div>}
     {slow && duration && visible.includes(slow) && <button className="traj-slow" onClick={() => jump(visible.indexOf(slow))}>
-      {requests.length} 次请求　最慢一次 {time(slow.durationMs)}{slow.ttftMs != null && " · 等待首包 " + time(slow.ttftMs)}{typeof slow.raw.stream_ms === "number" && " · 接收 " + time(slow.raw.stream_ms)}
+      {requests.length} 次请求{transferred > 0 && "　累计请求体 " + bytes(transferred)}　最慢一次 {time(slow.durationMs)}{slow.ttftMs != null && " · 等待首包 " + time(slow.ttftMs)}{typeof slow.raw.stream_ms === "number" && " · 接收 " + time(slow.raw.stream_ms)}
     </button>}
     <div className="trajectory-body">
       {metrics && duration && <details className="traj-runtime">

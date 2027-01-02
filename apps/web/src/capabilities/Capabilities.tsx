@@ -19,9 +19,9 @@ function CapabilitiesSection({ info }: { info?: Info }) {
       event.preventDefault()
       setSaving(true); fail("")
       try {
-        const { full_access, subagents, tool_mode } = config
+        const { full_access, subagents } = config
         const chrome = config.chrome !== state.data?.config.chrome ? config.chrome : undefined
-        client.setQueryData(["extensions"], await api.saveExtensions({ full_access, subagents, tool_mode, chrome }))
+        client.setQueryData(["extensions"], await api.saveExtensions({ full_access, subagents, chrome }))
         setDraft(undefined)
       } catch (error) { fail(String(error)) }
       finally { setSaving(false) }
@@ -34,9 +34,6 @@ function CapabilitiesSection({ info }: { info?: Info }) {
         <h3>权限与工具</h3>
         <label className="switch-row"><input type="checkbox" checked={config.full_access} onChange={event => setDraft({ ...config, full_access: event.target.checked })}/><span><strong>允许完全访问</strong><small>Agent 的 Bash、SSH 和文件修改直接执行，不再逐条确认</small></span></label>
         <label className="switch-row"><input type="checkbox" checked={config.chrome} onChange={event => setDraft({ ...config, chrome: event.target.checked })}/><span><strong>允许自动使用本机 Chrome</strong><small>需要登录状态或已分享的标签页时，Agent 可通过扩展使用 Chrome。关闭后仍可用 /chrome 指定单次请求。</small></span></label>
-        <label className="default-mode"><span><strong>新任务默认工具模式</strong><small>{config.full_access ? "完全访问下工具调用不再逐条审批" : "权限审批仍适用于所有模式"}</small></span><select aria-label="默认工具模式" value={config.tool_mode} onChange={event => setDraft({ ...config, tool_mode: event.target.value as ExtensionConfig["tool_mode"] })}>
-        <option value="minimal">Minimal · Bash</option><option value="standard">Standard · 工作区与浏览器</option><option value="full">Full · 全部已启用能力</option>
-      </select></label>
       </section>
       <div className="settings-actions"><span className="settings-save-note">{state.data?.restart_required ? "已保存，重启工作区后生效" : draft ? "有未保存的修改" : ""}</span><button className="primary" disabled={saving || !draft}>保存更改</button></div>
     </form>}
@@ -53,7 +50,7 @@ function CapabilitiesSection({ info }: { info?: Info }) {
       </p> : <p className="note">{state.data?.active.full_access ? "本机工具按工作区设置执行，完全访问已开启，Agent 的命令与修改无需确认。" : "本机工具按工作区设置执行，所有有副作用的调用仍经过审批。"}</p>}
       {info?.runtime?.ssh_targets?.map(target => {
         const name = typeof target === "string" ? target : target.name
-        return <p className="note" key={name}>SSH 目标 {name} · 由 full 工具模式下的 ssh 工具按普通权限规则使用</p>
+        return <p className="note" key={name}>SSH 目标 {name} · 由 ssh 工具按普通权限规则使用</p>
       })}
     </div></section>
   </div>
@@ -69,7 +66,7 @@ function scheduleDraft(schedule?: Schedule) {
 }
 export function SchedulesSection({ enabled, models, openTask }: { enabled: boolean; models: string[]; openTask: (id: number | null, session: string | null) => void }) {
   const client = useQueryClient()
-  const schedules = useQuery({ queryKey: ["schedules"], queryFn: api.schedules, enabled, refetchInterval: enabled ? 3000 : false })
+  const schedules = useQuery({ queryKey: ["schedules"], queryFn: api.schedules, enabled, refetchIntervalInBackground: false, refetchInterval: enabled ? 3000 : false })
   const [editing, setEditing] = useState<Schedule>()
   const [form, setForm] = useState(() => scheduleDraft())
   const [expanded, expand] = useState(false)
@@ -82,7 +79,7 @@ export function SchedulesSection({ enabled, models, openTask }: { enabled: boole
     finally { setPending(false) }
   }
   return <div className="settings-content schedule-settings">
-    <div className="settings-intro schedule-intro"><div><h2 id="settings-title">定时任务</h2><p>任务沿用工作区模型、工具模式和审批。</p></div>{!expanded && <button className="primary" onClick={() => { setEditing(undefined); setForm(scheduleDraft()); expand(true) }}>新建任务</button>}</div>
+    <div className="settings-intro schedule-intro"><div><h2 id="settings-title">定时任务</h2><p>任务沿用工作区模型和审批。</p></div>{!expanded && <button className="primary" onClick={() => { setEditing(undefined); setForm(scheduleDraft()); expand(true) }}>新建任务</button>}</div>
     <p className="settings-schedule-note">仅当此工作区服务运行时触发，不会唤醒电脑或启动应用。错过的重复时段会合并为一次补跑。</p>
     {schedules.data?.map(schedule => <div className="schedule-entry" key={schedule.id}>
       <div className="schedule-row"><h4>{schedule.title}</h4><span className="note">{schedule.enabled ? "已启用" : "已暂停"}</span></div>

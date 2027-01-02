@@ -3,19 +3,19 @@
   --focus-outline: var(--accent);
   --switch-checked: light-dark(#0085ff, #0a84ff);
   --switch-bg: light-dark(#cccdd0, #55565a);
-  --line: light-dark(#ececee, #ffffff19);
-  --muted: light-dark(#696b70, #a2a2a7);
-  --surface-hover: light-dark(#00000008, #ffffff0c);
-  --surface-active: light-dark(#0000000d, #ffffff16);
+  --line: light-dark(#e9e9e9, #ffffff19);
+  --muted: light-dark(#6b6b6b, #a2a2a7);
+  --surface-hover: light-dark(#0000000a, #ffffff0c);
+  --surface-active: light-dark(#00000010, #ffffff16);
   --section-gap: clamp(28px, 5vh, 44px);
   width: 100%; height: 100%; max-width: none; max-height: none; padding: 0; border: 0;
-  color: light-dark(#1a1c1f, var(--text)); background: light-dark(white, var(--canvas)); overflow: hidden;
+  color: light-dark(#0d0d0d, var(--text)); background: light-dark(white, var(--canvas)); overflow: hidden;
 }
 .settings-dialog::backdrop { background: var(--canvas); }
 .settings-layout { display: grid; height: 100%; grid-template-columns: clamp(196px, 20vw, 256px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .settings-nav {
   padding: 40px 7px 20px 5px; overflow-y: auto; border-right: 1px solid var(--line);
-  background: light-dark(#f9f9fa, #202022); -webkit-app-region: drag; user-select: none;
+  background: light-dark(#f9f9f9, #202022); -webkit-app-region: drag; user-select: none;
 }
 .settings-nav button { width: 100%; justify-content: flex-start; height: 31px; padding: 0 8px; color: inherit; }
 .settings-nav .settings-back { font-weight: 500; }

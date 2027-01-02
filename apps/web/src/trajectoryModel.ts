@@ -116,15 +116,6 @@ export function mergeUsage(a?: TrajectoryUsage, b?: TrajectoryUsage): Trajectory
   }
 }
 
-/** Sum of all reported token kinds; undefined when no field is present. */
-export function usageTotal(usage?: TrajectoryUsage): number | undefined {
-  if (!usage) return undefined
-  // Normalized input already includes cached tokens.
-  const parts = [usage.input, usage.output]
-    .filter((value): value is number => value !== undefined)
-  return parts.length ? parts.reduce((a, b) => a + b, 0) : undefined
-}
-
 export function formatTokens(value?: number): string {
   if (value === undefined || !Number.isFinite(value)) return ""
   if (value >= 1_000_000) return (value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1).replace(/\.0$/, "") + "M"

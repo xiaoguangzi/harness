@@ -46,6 +46,8 @@ export function ContextMeter({ task, percent, title, compacting, failed, refresh
   </Menu>
 }
 
+const formatBytes = (n: number) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KiB" : (n / 1048576).toFixed(2) + " MiB"
+
 /** Total tokens used by this task, with the input/cache/output breakdown. */
 export function TokenUsageMenu({ usage }: { usage?: TokenUsage }) {
   if (!usage || !usage.requests) return null
@@ -62,6 +64,9 @@ export function TokenUsageMenu({ usage }: { usage?: TokenUsage }) {
         <div><dt>未缓存输入</dt><dd>{uncached.toLocaleString()} tok</dd></div>
         <div><dt>缓存读取</dt><dd>{cacheRead.toLocaleString()} tok</dd></div>
         <div><dt>输出</dt><dd>{usage.output_tokens.toLocaleString()} tok</dd></div>
+        {typeof usage.images === "number" && <div><dt>图片</dt><dd>{usage.images}{(usage.images > 0 ? "（用户 " + (usage.user_images ?? 0) + " · 工具 " + (usage.tool_images ?? 0) + "）" : "")}</dd></div>}
+        {typeof usage.media_bytes === "number" && usage.media_bytes > 0 && <div><dt>媒体 Base64</dt><dd>{formatBytes(usage.media_bytes)}</dd></div>}
+        {typeof usage.wire_bytes === "number" && usage.wire_bytes > 0 && <div><dt>累计传输（含重试）</dt><dd>{formatBytes(usage.wire_bytes)}</dd></div>}
       </dl>
     </div>
   </Menu>

@@ -44,5 +44,5 @@ export const api = {
   // A project coordinator: a separate entry that dispatches sessions instead
   // of doing the work itself.
   startOrchestrator: (prompt: string, model: string, images: unknown[], effort: string, title?: string) =>
-    request<Task>("tasks", { prompt, model, images, effort, title, orchestrator: true, tool_mode: "full" }),
+    request<Task>("tasks", { prompt, model, images, effort, title, orchestrator: true }),
 }

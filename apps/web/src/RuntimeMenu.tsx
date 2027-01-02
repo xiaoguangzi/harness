@@ -13,11 +13,13 @@ export type BackgroundView = {
 // Keep this subscription local to the background view. A burst of task events
 // should not render the complete transcript again. Runtime v1 events supply
 // recovery state that the legacy task snapshot does not carry.
-export function useBackgroundTasks(id: number | undefined, runtime?: RuntimeSnapshot): BackgroundView {
+export function useBackgroundTasks(id: number | undefined, runtime?: RuntimeSnapshot, active = true): BackgroundView {
   const [records, update] = useState(() => new Map<string, RuntimeTask>())
   useEffect(() => {
+    // A closed panel keeps no runtime connection open; reopening reloads the
+    // snapshot so background recovery state stays complete.
+    if (!id || !active) { update(previous => previous.size ? new Map() : previous); return }
     update(new Map())
-    if (!id) return
     return runtimeEvents(id, event => {
       if (event.type === "runtime.reset") {
         update(new Map(event.snapshot.tasks.filter(visible).map(t => [t.id, t])))
@@ -31,12 +33,14 @@ export function useBackgroundTasks(id: number | undefined, runtime?: RuntimeSnap
         })
       }
     })
-  }, [id])
+  }, [id, active])
   const calls = runtime?.calls ?? [], processes = runtime?.processes ?? [], remote = runtime?.tasks ?? []
   const shown = new Set([...calls, ...processes, ...remote].map(t => t.runtime_task))
   // Only background work and interrupted work that needs review belong here;
-  // ordinary foreground tool calls stay out of the sidebar.
-  const recovery = [...records.values()].filter(t => !shown.has(t.id) && isBackground(t))
+  // ordinary foreground tool calls stay out of the sidebar. A subagent call
+  // already has its entry in the agents list, so it is not a background
+  // command to list here.
+  const recovery = [...records.values()].filter(t => !shown.has(t.id) && isBackground(t) && !isAgentCall(t))
   return { processes, remote, recovery, records }
 }
 
@@ -47,6 +51,11 @@ function visible(task: RuntimeTask) {
 function isBackground(task: RuntimeTask) {
   return task.background || task.kind === "background_process" || task.kind === "service"
     || !!task.result_ref?.startsWith("process:") || !!task.recovery && task.recovery !== "acknowledged"
+}
+
+/** A background subagent run is registered as an `agent` task on the parent. */
+function isAgentCall(task: RuntimeTask) {
+  return task.kind === "subagent" || task.tool === "agent"
 }
 
 export default function BackgroundTasks({ id, view, select }: {

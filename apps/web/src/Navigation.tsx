@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react"
+import { memo, useEffect, useRef, useState, type CSSProperties } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import {
   Share as CopyIcon, Archive, ArchiveRestore, BookOpen, Bot, CalendarClock, Check, ChevronDown, ChevronLeft, ChevronRight,
@@ -13,13 +13,14 @@ import { deletionWarning, outsideProject } from "./workspace/location"
 import { usePanel, type Tab } from "./workspace/state"
 import type { SettingsSection } from "./SettingsDialog"
 import Menu from "./Menu"
+import ScrollTitle from "./ScrollTitle"
 import { clampSidebarWidth, loadSidebarWidth, saveSidebarWidth } from "./sidebar"
 
 export function busy(task?: Task) {
   return task?.status === "running" || task?.status === "waiting"
 }
 
-export const TITLE_LIMIT = 10
+export const TITLE_LIMIT = 20
 // Count Unicode code points, matching the server's title length rule.
 export const titleLength = (value: string) => [...value.trim()].length
 const clipInput = (value: string, limit = TITLE_LIMIT) => [...value].slice(0, limit).join("")
@@ -32,7 +33,7 @@ type TitleActive = NonNullable<Info["config"]["active"]> & { title_model?: strin
 function RenameDialog({ entry, active, onClose, onRenamed }: {
   entry: Entry; active?: TitleActive | null; onClose: () => void; onRenamed: (id: string, title: string) => Promise<void>
 }) {
-  const limit = entry.orchestrator ? 40 : TITLE_LIMIT
+  const limit = entry.orchestrator ? 40 : Math.max(TITLE_LIMIT, titleLength(entry.title))
   const dialog = useRef<HTMLDialogElement>(null)
   const [value, setValue] = useState(() => clipInput(entry.title, limit))
   const [model, setModel] = useState(() => active?.title_model || active?.default_model || "")
@@ -126,18 +127,21 @@ type Props = Projects & {
   newTask: () => void; newProject: () => void; resume: (entry: Entry) => void; settings: (section?: SettingsSection) => void
   navigate: (delta: number) => void; back: boolean; forward: boolean
   changeSession: (entry: Entry, action: SessionAction) => void; changing?: string
-  batchSessions?: (projectId: string, entries: Entry[], action: "archive" | "delete") => Promise<BatchResult>
+  batchSessions?: (entries: Entry[], action: "archive" | "delete") => Promise<BatchResult>
   moveSession: (entry: Entry, project_id: string | null) => void | Promise<void>
   info?: Info
   onSessionRenamed?: (id: string, title: string) => void
 }
 
-export function Navigation({ groups, project, creatingProject, entries, outsideChats, conversations, current, newTask, newProject, resume, settings, hasWorkspace, unavailable, navigate, back, forward, changeSession, changing, batchSessions, moveSession, forkCurrent, forkEntry, forking, info, onSessionRenamed, ...projects }: Props) {
+// The sidebar keeps its props stable (memoized lists and stable handlers), so
+// polling that returns the same data or a transcript update elsewhere in the
+// window never commits this tree.
+export const Navigation = memo(function Navigation({ groups, project, creatingProject, entries, outsideChats, conversations, current, newTask, newProject, resume, settings, hasWorkspace, unavailable, navigate, back, forward, changeSession, changing, batchSessions, moveSession, forkCurrent, forkEntry, forking, info, onSessionRenamed, ...projects }: Props) {
   const { cwd, projects: known, switchProject } = projects
   const rows = known ?? []
   const client = useQueryClient()
   const active = info?.config.active as TitleActive | null | undefined
-  const [editing, setEditing] = useState<{ key: string; value: string; error: string; saving: boolean } | null>(null)
+  const [editing, setEditing] = useState<{ key: string; value: string; limit: number; error: string; saving: boolean } | null>(null)
   const [dialogEntry, setDialogEntry] = useState<Entry | null>(null)
   const [dialogKey, setDialogKey] = useState(0)
   const renameInput = useRef<HTMLInputElement>(null)
@@ -235,7 +239,8 @@ export function Navigation({ groups, project, creatingProject, entries, outsideC
     await refreshTitles()
   }
   function startRename(entry: Entry) {
-    setEditing({ key: entry.key, value: clipInput(entry.title), error: "", saving: false })
+    const limit = Math.max(TITLE_LIMIT, titleLength(entry.title))
+    setEditing({ key: entry.key, value: clipInput(entry.title, limit), limit, error: "", saving: false })
     requestAnimationFrame(() => { renameInput.current?.focus(); renameInput.current?.select() })
   }
   async function submitRename() {
@@ -243,7 +248,7 @@ export function Navigation({ groups, project, creatingProject, entries, outsideC
     const title = editing.value.trim()
     const original = entries.find(item => item.key === editing.key)?.title ?? ""
     if (!title || title === original) { setEditing(null); return }
-    const invalid = titleError(title)
+    const invalid = titleError(title, editing.limit)
     if (invalid) { setEditing({ ...editing, error: invalid }); return }
     setEditing({ ...editing, saving: true, error: "" })
     try {
@@ -279,24 +284,24 @@ export function Navigation({ groups, project, creatingProject, entries, outsideC
       return <div key={key} className="session-row editing">
         <form className="session-rename" onSubmit={event => { event.preventDefault(); void submitRename() }}>
           <input ref={renameInput} aria-label="会话名称" value={editing.value} disabled={editing.saving}
-            placeholder="输入会话名称（最多 10 字）" spellCheck={false} autoComplete="off"
-            onChange={event => setEditing(current => current ? { ...current, value: clipInput(event.target.value), error: "" } : current)}
+            placeholder={`输入会话名称（最多 ${editing.limit} 字）`} spellCheck={false} autoComplete="off"
+            onChange={event => setEditing(current => current ? { ...current, value: clipInput(event.target.value, current.limit), error: "" } : current)}
             onKeyDown={event => {
               if (event.key === "Escape" && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); setEditing(null) }
             }}
             onBlur={event => {
               if (!editing.saving && !event.currentTarget.form?.contains(event.relatedTarget as Node | null)) void submitRename()
             }}/>
-          <span className="session-rename-count">{titleLength(editing.value)}/{TITLE_LIMIT}</span>
+          <span className="session-rename-count">{titleLength(editing.value)}/{editing.limit}</span>
           {editing.saving && <LoaderCircle className="spinner session-rename-spinner"/>}
           {editing.error && <p className="session-rename-error" role="alert">{editing.error}</p>}
         </form>
       </div>
     }
     return <div key={key} className="session-row">
-      <button title={title} aria-label={title} aria-current={selected ? "page" : undefined} className={selected ? "session selected" : "session"}
+      <button aria-label={title} aria-current={selected ? "page" : undefined} className={selected ? "session selected" : "session"}
         disabled={changing === key} onClick={() => { setDrawer(false); resume(entry) }}>
-        <span className="truncate">{title}</span>
+        <ScrollTitle text={title}/>
         <span className="session-state" aria-hidden="true">
           {task?.pending_permissions || task?.pending_questions || (task?.interrupted ?? entry.interrupted) ? <CirclePause className="waiting"/> :
             busy(task) || changing === key ? <LoaderCircle className="spinner"/> : task?.status === "error" ? <CircleAlert className="failed"/> : null}
@@ -325,9 +330,9 @@ export function Navigation({ groups, project, creatingProject, entries, outsideC
       const running = group.entries.some(e => busy(e.task))
       const action = groupBusy[group.id]
       return <div className="project-group" key={group.id}>
-        <button className="project-group-title" title={group.name} aria-current={selected ? "page" : undefined}
+        <button className="project-group-title" aria-current={selected ? "page" : undefined}
           onClick={() => { setDrawer(false); resume(group.main ?? group.entries[0]) }}>
-          <Layers/><span className="truncate">{group.name}</span>
+          <Layers/><ScrollTitle text={group.name}/>
           <span className="project-state" aria-hidden="true">
             {waiting ? <span className="project-dot" aria-label="等你确认"/> : running ? <LoaderCircle className="spinner"/> : null}
           </span>
@@ -358,7 +363,7 @@ export function Navigation({ groups, project, creatingProject, entries, outsideC
     setGroupBusy(map => ({ ...map, [projectId]: action }))
     setGroupNotice("")
     try {
-      const result = await batchSessions(projectId, items, action)
+      const result = await batchSessions(items, action)
       const text = `项目「${name}」：${summarize(action, result)}`
       setGroupNotice(text)
     } catch (error) {
@@ -486,8 +491,8 @@ export function Navigation({ groups, project, creatingProject, entries, outsideC
     </aside>}
     <header className={"titlebar" + (!visible || overlay ? " standalone" : "")}>
       {!visible && sideToggle}
-      {project?.main && project.main.key !== project.selected && <button className="project-back" aria-label="返回项目主对话" title={project.name} onClick={() => project.open(project.main!)}><ChevronLeft size={15}/><span className="truncate">{project.name}</span></button>}
-      <Menu className="task-menu" label="会话菜单" trigger={<><span className="truncate">{creatingProject ? "新建项目" : current?.title || "新聊天"}</span><ChevronDown size={13}/></>}>
+      {project?.main && project.main.key !== project.selected && <button className="project-back" aria-label="返回项目主对话" onClick={() => project.open(project.main!)}><ChevronLeft size={15}/><ScrollTitle text={project.name}/></button>}
+      <Menu className="task-menu" label="会话菜单" trigger={<><ScrollTitle text={creatingProject ? "新建项目" : current?.title || "新聊天"}/><ChevronDown size={13}/></>}>
         <button onClick={create}><SquarePen size={15}/>新聊天</button>
         <button onClick={() => openTab("changes")}><FileDiff size={15}/>查看更改</button>
         <button onClick={() => openTab("terminal")}><SquareTerminal size={15}/>终端</button>
@@ -518,4 +523,4 @@ export function Navigation({ groups, project, creatingProject, entries, outsideC
     {dialogEntry && <RenameDialog key={dialogKey} entry={dialogEntry} active={active} onClose={() => setDialogEntry(null)}
       onRenamed={renamed}/>}
   </>
-}
+})

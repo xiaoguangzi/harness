@@ -2,7 +2,7 @@
 .brand-name, .workspace-switch, .current-project, .project-role, .create-heading > span {
   display: flex; align-items: center; gap: 8px; min-width: 0;
 }
-.brand-name { margin: 0 auto 0 9px; font-size: 18px; letter-spacing: -.5px; font-weight: 630; }
+.brand-name { margin: 0 auto 0 9px; font-size: 18px; letter-spacing: -.3px; font-weight: 600; }
 .brand-name .welcome-mark { flex: none; font-size: 12px; }
 .brand { height: 48px; gap: 3px; padding-bottom: 8px; }
 .workspace-switch { padding: 2px 4px 2px 2px; margin: 0 2px 11px; gap: 3px; border-radius: 10px; background: var(--canvas); border: 1px solid var(--line); }
@@ -16,7 +16,7 @@
 .sidebar-scroll .shortcuts button, .sidebar-scroll .project-group-title, .sidebar-scroll .current .session { height: 34px; padding-left: 10px; gap: 10px; }
 .sidebar-scroll .current .session-list > small, .sidebar-scroll .current .expand-list { padding-left: 10px; }
 .sidebar-scroll .section-heading h3 { font-size: 12px; font-weight: 500; }
-.sidebar-scroll .project-group-title[aria-current] { background: var(--surface-active); color: var(--active-text); }
+.sidebar-scroll .project-group-title[aria-current] { background: var(--surface-active); color: var(--active-text); font-weight: 500; }
 .sidebar-scroll .project-group-title { padding-right: 62px; }
 .sidebar-scroll .project-row .project-group-title { padding: 0 8px 0 28px; }
 .sidebar-scroll .project-row .project-new-chat { right: 2px; }

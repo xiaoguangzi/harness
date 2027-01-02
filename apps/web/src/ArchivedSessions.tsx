@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { api } from "@harness/sdk"
 import { deletionWarning } from "./workspace/location"
 import type { Session } from "@harness/sdk"
+import { fetchTasks } from "./taskRuntime"
 
 const titleOf = (session: Session) => session.title || "未命名会话"
 
@@ -16,7 +17,9 @@ function failure(reason: unknown) {
 export default function ArchivedSessions({ onDeleted }: { onDeleted?: (ids: string[]) => void }) {
   const client = useQueryClient()
   const sessions = useQuery({ queryKey: ["sessions"], queryFn: api.sessions, refetchInterval: 3000, refetchIntervalInBackground: false })
-  const tasks = useQuery({ queryKey: ["tasks"], queryFn: api.tasks, refetchInterval: 3000, refetchIntervalInBackground: false })
+  // The window shell already polls the shared task list; read the same
+  // normalized data instead of adding a second timer or a raw observer.
+  const tasks = useQuery({ queryKey: ["tasks"], queryFn: fetchTasks })
   const archived = useMemo(() => (sessions.data || []).filter(session => session.archived), [sessions.data])
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [pending, setPending] = useState(false)

@@ -26,6 +26,7 @@ export function useSubagents(task?: number) {
     queryKey: ["subagents", task],
     queryFn: () => api.subagents(task!),
     enabled: !!task,
+    refetchIntervalInBackground: false,
     refetchInterval: query => query.state.data?.some(agent => agent.status === "running") ? 2000 : false,
   })
 }

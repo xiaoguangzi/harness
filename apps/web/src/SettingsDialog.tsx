@@ -13,7 +13,7 @@ import ArchivedSessions from "./ArchivedSessions"
 import "./settings.css"
 
 export type SettingsSection = "models" | "skills" | "mcp" | "plugins" | "capabilities" | "memory" | "schedules" | "archived" | "appearance" | "background" | "notifications" | "deepseek"
-type ModelOperation = { kind: "enabled" | "model" | "delete"; provider: string } | { kind: "default"; model: string } | { kind: "title"; model: string | null }
+type ModelOperation = { kind: "enabled" | "model" | "delete"; provider: string } | { kind: "default"; model: string } | { kind: "title" | "advisor"; model: string | null }
 type ModelNotice = { provider?: string; kind: "success" | "error"; text: string }
 
 const MODEL_PREVIEW_LIMIT = 6
@@ -34,7 +34,7 @@ const groups: { label: string; items: { key: SettingsSection; label: string; ico
   ] },
   { label: "扩展", items: [
     { key: "plugins", label: "插件", icon: Puzzle, keywords: "市场 目录 安装 Skills 技能 命令 MCP 连接器" },
-    { key: "capabilities", label: "能力", icon: Bot, keywords: "任务能力 权限 完全访问 子代理 工具模式 运行环境" },
+    { key: "capabilities", label: "能力", icon: Bot, keywords: "任务能力 权限 完全访问 子代理 运行环境" },
   ] },
   { label: "工作区", items: [
     { key: "memory", label: "记忆", icon: BookOpen, keywords: "长期说明 偏好 记住 遗忘 memory" },
@@ -133,6 +133,15 @@ function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: stri
     } catch (reason) { setNotice({ provider, kind: "error", text: "设置默认模型失败。" + String(reason) }) }
     finally { finish() }
   }
+  async function chooseAdvisorModel(model: string | null) {
+    if ((active?.advisor_model ?? null) === model || !begin({ kind: "advisor", model })) return
+    try {
+      const result = await api.setAdvisorModel(model)
+      saved(result.info)
+      setNotice({ kind: "success", text: model ? "顾问模型已更新为 " + model : "已关闭顾问模型" })
+    } catch (reason) { setNotice({ kind: "error", text: "设置顾问模型失败。" + String(reason) }) }
+    finally { finish() }
+  }
   async function chooseTitleModel(model: string | null) {
     if ((active?.title_model ?? null) === model || !begin({ kind: "title", model })) return
     try {
@@ -190,6 +199,16 @@ function Models({ info, onModelSaved }: { info?: Info; onModelSaved: (name: stri
         <select aria-label="自动命名模型" disabled={busy} value={active.title_model ?? ""}
           onChange={event => void chooseTitleModel(event.target.value || null)}>
           <option value="">跟随默认模型</option>
+          {active.models.map(model => <option key={model} value={model}>{model}</option>)}
+        </select>
+      </div>}
+      {active && <div className="default-model-row">
+        <div><strong>顾问模型</strong><p>主模型可按需咨询。仅将问题和附带的上下文发送给所选服务，可能产生额外用量。</p></div>
+        <select aria-label="顾问模型" disabled={busy} value={active.advisor_model ?? ""}
+          onChange={event => void chooseAdvisorModel(event.target.value || null)}>
+          <option value="">关闭</option>
+          {active.advisor_model && !active.models.includes(active.advisor_model) &&
+            <option value={active.advisor_model} disabled>{active.advisor_model}（未列出）</option>}
           {active.models.map(model => <option key={model} value={model}>{model}</option>)}
         </select>
       </div>}

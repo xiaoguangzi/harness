@@ -11,7 +11,7 @@ import "./library.css"
 
 const sources = {
   skills: { label: "技能", icon: BookOpen, description: "加载个人和插件提供的技能与命令" },
-  mcp: { label: "MCP 连接器", icon: Plug, description: "完整模式可用。本地命令在沙箱外运行" },
+  mcp: { label: "MCP 连接器", icon: Plug, description: "开启后可用。本地命令在沙箱外运行" },
   plugins: { label: "插件包", icon: Puzzle, description: "加载已启用的插件。技能和子代理需分别开启" },
 }
 type Source = keyof typeof sources
@@ -228,7 +228,7 @@ export default function Plugins({ initial, info, invoke }: {
         <p>{server.url ? "HTTP" : "stdio · " + server.command} · {serverState(!!active?.mcp, disabled(server.name), status(server.name))}</p>
         {status(server.name)?.error && <div role="alert" className="settings-error">{status(server.name)?.error}</div>}
         {status(server.name)?.tools?.map(name => <code key={name}>{name}</code>)}
-        <p>使用 MCP 工具需要完整模式。停用会保留服务配置。</p>
+        <p>开启 MCP 并使用 MCP 工具。停用会保留服务配置。</p>
         <div className="settings-actions">
           <button onClick={() => navigate({ kind: "edit", server })}>编辑</button>
           {status(server.name)?.error && <button onClick={refresh}>重试连接</button>}

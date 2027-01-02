@@ -1,0 +1,24 @@
+/*
+ * Two identical fades for the text that is still arriving. The arriving run
+ * alternates between them, so a span React reuses for the newest text starts a
+ * fresh animation instead of keeping the finished one.
+ * Streamdown's [data-sd-animate] rule reads these through --sd-animation.
+ */
+@keyframes harness-ink-a {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes harness-ink-b {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
