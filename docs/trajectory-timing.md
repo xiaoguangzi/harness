@@ -39,7 +39,7 @@ SQL
 
 - 请求详情中的 `effort` 和 `max_output_tokens` 来自合并额外参数后的请求体。输出预算包含推理。网关返回 `reasoning_tokens` 且数值有效时，`non_reasoning_ratio` 为扣除推理后的输出占比，包含工具参数。网关缺失该值时，界面仅在观察到推理流时显示最后一次尝试的字节占比，不能据此推算 Token。
 - 对于 Responses 协议，如果网关提供有效的推理 Token 计数，且没有需要回传的推理项（加密内容，或 DeepSeek 的明文推理），下一轮上下文估算会扣除这部分推理。用量和计费统计保持不变。
-- DeepSeek 提前压缩要求已有上下文计数和至少 12 条消息。`round_model.checkpoint_input_tokens` 为上一轮实际输入，`checkpoint_threshold` 通常为 16 万，上一轮缓存命中率至少 80% 时为 24 万。`checkpoint_deferred` 区分等待高命中阈值（`warm_cache`）和输入量尚小（`input_below_threshold`）。每个用户回合最多尝试两次，间隔至少 12 轮请求，失败后不再提前尝试。手动压缩、窗口压力和超窗恢复独立处理。
+- DeepSeek 提前压缩要求已有上下文计数和至少 12 条消息。`round_model.checkpoint_input_tokens` 为上一轮实际输入，`checkpoint_threshold` 为 50 万，与缓存命中率无关。实际输入不足时，`checkpoint_deferred` 为 `input_below_threshold`。每个用户回合最多尝试两次，间隔至少 12 轮请求，失败后不再提前尝试。手动压缩、窗口压力和超窗恢复独立处理。
 - 查看 `purpose=compact` 的请求即可定位生成摘要时的缓存命中情况。HTTP 成功但摘要被截断时，新轨迹中 `ok=false` 且 `stop_reason=max_tokens`，保留原历史。`overflow_retries` 大于零表示本次请求在超窗后缩短过历史副本。成功压缩后，`purpose=main` 且 `after_compaction=true` 的请求开始使用较短的历史，未命中的部分需要重新缓存。
 - `compared_to_main` 对照最近一次成功主请求的系统提示、按顺序序列化的工具定义、模型和缓存相关设置（含推理强度与输出上限）。只写入 `system_matches`、`tools_match`、`settings_match` 三个布尔值，缺少对照时为 null。三项一致也不能证明历史完全相同、网关路由未变或缓存仍有效。实际命中以服务返回的 `usage.cache_read_tokens` 为准。
 - `round_tools.commands` 统计前台慢命令（至少 30 秒）、超时和跳过次数。同一工作目录的相同命令连续超时两次后，最近一次超时起 5 分钟内跳过重复执行。新用户输入或被跟踪的文件变更会重置记录。

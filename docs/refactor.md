@@ -116,19 +116,13 @@ Agent 仅可操作本轮创建的标签。默认逐次审批，点击「查看�
 
 ### 正常任务入口
 
-侧栏「插件」与 `/plugins`、`/skills`、`/mcp` 共用一个插件页。用户配置中的 `desktop` 控制扩展加载，`desktopDisabledSkills` 和 `desktopDisabledMcpServers` 记录逐项停用状态。三个扩展来源默认关闭。界面通过 `POST /api/extensions/switch` 单独更新开关，通过 `POST /api/extensions/skills` 添加独立的 SKILL.md。MCP 编辑器管理用户的 `mcpServers`。保存更改后，界面与 `/reload-plugins` 共用 `POST /api/extensions/reload`，替换当前工作区的工具和状态，复用配置未变的健康连接。运行中的任务在本轮完成后更新工具。完整访问、子代理和默认工具模式仍以启动配置为准。
+侧栏「插件」与 `/plugins`、`/skills`、`/mcp` 共用一个插件页。用户配置中的 `desktop` 控制扩展加载，`desktopDisabledSkills` 和 `desktopDisabledMcpServers` 记录逐项停用状态。三个扩展来源默认关闭。界面通过 `POST /api/extensions/switch` 单独更新开关，通过 `POST /api/extensions/skills` 添加独立的 SKILL.md。MCP 编辑器管理用户的 `mcpServers`。保存更改后，界面与 `/reload-plugins` 共用 `POST /api/extensions/reload`，替换当前工作区的工具和状态，复用配置未变的健康连接。运行中的任务在本轮完成后更新工具。完整访问和子代理仍以启动配置为准。
 
 桌面端仅加载用户技能、命令、用户级自定义代理和已启用插件的声明式组件。插件技能和命令受技能开关控制。项目指令、项目技能、项目插件、项目代理和插件 hooks/MCP/LSP/bin 均关闭。用户和插件代理会移除自动记忆、后台启动、初始提示和工作树隔离。技能中的内嵌命令沿用 Bash 审批，frontmatter 不授予权限或加载 hooks。
 
 桌面每个 MCP 服务的启动总预算为八秒，包含配置辅助程序、初始化和全部 tools/list 分页。超时保留失败状态并清理 stdio 子进程，避免阻塞 Electron 的二十秒握手窗口。CLI 与旧 Web 的连接超时语义保持不变。
 
-| 工具模式 | 可用范围 |
-| --- | --- |
-| Minimal | Bash 与后台命令生命周期控制 |
-| Standard | 文件、Code Mode、网页访问、浏览器、成果、提问、已启用 Skills 和只读记忆检索 |
-| Full | Standard 加已启用 MCP、内置子代理、配置的 SSH 和已有专用工具 |
-
-工具模式按会话固定。过滤后重建 Code Mode 和子代理注册表，每个任务持有独立 Forks，避免 Skills 通过其他会话的代理工具集执行。JSONL 头与 SQLite 会话保存 tool_mode，重载模型、恢复和分叉保持原范围，未知模式拒绝恢复。CLI 暂只恢复旧版无模式及 Full 会话，受限模式需在桌面继续。权限模式独立，不因工具模式改变。
+工具模式已移除，任务始终使用所有已启用能力的工具。过滤后重建 Code Mode 和子代理注册表，每个任务持有独立 Forks，避免 Skills 通过其他会话的代理工具集执行。会话按名称保存工具集，重载模型、恢复和分叉时尽量保持；CLI 与桌面端共享同一工具集。权限模式独立，不因能力开关改变。
 
 运行中可追加普通文本与文件引用，下一步进入模型请求。停止会保存尚未消费的用户输入。界面显示模型请求阶段、重试、上下文占用和压缩结果，可以输入压缩保留重点。子代理复用 explore、general-purpose 和 fork，可查看状态、工具活动并停止。
 
@@ -144,7 +138,7 @@ Agent 仅可操作本轮创建的标签。默认逐次审批，点击「查看�
 
 继续复用用户配置的 Seatbelt 和 bubblewrap。/api/info 返回脱敏运行状态，界面明确显示未隔离的本机执行。Agent Bash 与 SSH 默认均需逐次批准，用户开启完全访问（`desktop.full_access`）后按用户 `permissions` 配置执行。用户交互终端和 MCP 进程不在 Agent 命令沙箱内。
 
-用户配置 ssh.targets 后，Full 模式可调用 ssh 工具。模型只能选择配置的目标并提交命令和超时，不能提供 SSH 选项或主机。固定 OpenSSH 参数启用 BatchMode、严格主机密钥检查，禁用转发、TTY、复用和本地命令。客户端不继承模型密钥。本机沙箱限制客户端，不能隔离远端。远端需有 Bash，预先建立 known_hosts 与无交互认证。
+用户配置 ssh.targets 后，可调用 ssh 工具。模型只能选择配置的目标并提交命令和超时，不能提供 SSH 选项或主机。固定 OpenSSH 参数启用 BatchMode、严格主机密钥检查，禁用转发、TTY、复用和本地命令。客户端不继承模型密钥。本机沙箱限制客户端，不能隔离远端。远端需有 Bash，预先建立 known_hosts 与无交互认证。
 
 当前 SSH 提供远程命令执行，本地文件工具、终端、预览和检查点继续操作本机。尚未实现远程工作区同步、远程成果预览、断线续跑或远端沙箱。超时或取消关闭 SSH 客户端，不保证终止远端脱离连接的进程。
 
@@ -152,7 +146,7 @@ Agent 仅可操作本轮创建的标签。默认逐次审批，点击「查看�
 
 新增 Electron 能力验收覆盖用户 Skills 真正加载与展开、能力开关重启生效、记忆冲突保留草稿、上下文和手动压缩、定时任务触发、暂停、持久化、历史恢复和删除。原桌面验收增加运行中追加、取消后保存和重启恢复。SSH 使用本地进程与命令构建测试，没有连接真实服务器。
 
-本轮 `cargo test --workspace --locked --offline` 在允许本机回环监听与临时工作树的环境中通过 578 项，忽略 6 项。新增 HTTP 集成测试覆盖真实 stdio MCP 的启用、审批与调用，用户及项目扩展加载边界，子代理执行，Code Mode 过滤，以及工具模式在配置重载、分叉和重启恢复后保持。MCP 超时测试检查初始化和工具发现挂起后的失败状态与子进程回收，任务测试检查追加指令与取消竞争及错误保存。
+本轮 `cargo test --workspace --locked --offline` 在允许本机回环监听与临时工作树的环境中通过 578 项，忽略 6 项。新增 HTTP 集成测试覆盖真实 stdio MCP 的启用、审批与调用，用户及项目扩展加载边界，子代理执行，Code Mode 过滤，以及会话工具集在配置重载、分叉和重启恢复后的行为。MCP 超时测试检查初始化和工具发现挂起后的失败状态与子进程回收，任务测试检查追加指令与取消竞争及错误保存。
 
 `cargo build --release --locked --offline`、`cargo clippy --workspace --all-targets --locked --offline`、React 与 Electron 构建均通过。`pnpm test:desktop` 六项全部通过，使用真实 Electron 与 Rust 后端及本机模拟模型。构建仍有前端大 chunk、依赖中的 use client 指令和 Clippy 风格告警。受限沙箱不允许部分测试需要的回环监听、FSEvent 和工作树目录写入，需要授权测试环境。
 
@@ -167,7 +161,7 @@ Agent 仅可操作本轮创建的标签。默认逐次审批，点击「查看�
 ## Phase N · 会话项目归属与编排
 
 - **项目归属**：会话在 `sessions` 表的 `project_id` 列记录归属（旧库启动时 `ALTER TABLE` 补列）。`POST /api/tasks` 创建任务时接受 `project_id`，`POST /api/sessions/{id}/project` 可修改或传 `null` 清除；归属不改变会话按工作区列出的方式，`GET /api/sessions/projects` 按该列分组。
-- **会话编排工具**：Full 工具模式且启用子代理的主代理（非子代理类型）获得六个工具，`session_create` / `session_list` / `session_send` / `session_wait` / `session_read` / `session_stop`，操作同一工作区任务表中的其他会话：创建（默认继承调用方的 `project_id`，立即返回 `session_id`，结束时向调用方收件箱推入 `<session-notification>` 报告并在其空闲时开始一轮）、列出、发消息、等待（`session_wait` 始终非阻塞，只返回状态快照；仅当创建者取回自己已完成子会话的快照时确认该子会话的完成报告，第三方查询不消费创建者的通知；同一会话的重复完成报告替换未消费条目）、读取、停止。实现复用 `POST /api/tasks` 与普通消息路径，使被编排的会话与用户直接启动的任务行为一致。
+- **会话编排工具**：启用子代理的主代理（非子代理类型）获得六个工具，`session_create` / `session_list` / `session_send` / `session_wait` / `session_read` / `session_stop`，操作同一工作区任务表中的其他会话：创建（默认继承调用方的 `project_id`，立即返回 `session_id`，结束时向调用方收件箱推入 `<session-notification>` 报告并在其空闲时开始一轮）、列出、发消息、等待（`session_wait` 始终非阻塞，只返回状态快照；仅当创建者取回自己已完成子会话的快照时确认该子会话的完成报告，第三方查询不消费创建者的通知；同一会话的重复完成报告替换未消费条目）、读取、停止。实现复用 `POST /api/tasks` 与普通消息路径，使被编排的会话与用户直接启动的任务行为一致。
 - **项目概览接口**：`GET /api/sessions/overview` 按 `project_id` 分组返回会话列表（每项含 `status`、`waiting_on_user`、`last_text`，没有活动任务的已保存会话按空闲列入），并给出每组 `running` 与 `waiting_on_user` 计数，供桌面侧栏展示。
 - **工作区与项目区分**：侧栏文件夹列表改称「工作区」，`project_id` 归组与概览称「项目」，两者不是同一概念。
 - **协调者独立入口**：侧栏新增「新建项目」入口，创建 `orchestrator: true` 的任务：自动生成或继承 `project_id`，只保留 `session_*` 与只读上下文工具（无 `bash`/`edit`/`write`），系统提示改为项目协调者——必须用 `session_create` 派发每项工作，不得亲自执行；派发的会话继承其项目。`orchestrator` 随会话 `Meta` 与 SQLite 列持久化，`session_json`、`Task summary` 和概览输出均带该标记，概览显示「协调者」徽标。
