@@ -72,9 +72,9 @@ const NOT_IN_SCRIPTS: [&str; 4] = ["agent", "message_agent", "stop_agent", "wait
 pub fn offered(tools: &ToolRegistry, name: &str) -> bool {
     match name {
         NAME | "bash" | "bash_output" | "kill_shell" | "edit" | "write" => true,
-        "ask_user_question" | "skill" | "tool_search" | "browser" => true,
+        "advisor" | "ask_user_question" | "skill" | "tool_search" | "browser" => true,
         // When to save is in its description, which only a direct tool has.
-        "memory_forget" | "memory_recall" | "memory_read" | "memory_save" | "memory_delete" => true,
+        "memory_read" | "memory_save" | "memory_delete" => true,
         _ if NOT_IN_SCRIPTS.contains(&name) => true,
         "deepseek_search" | "deepseek_fetch" => super::deepseek::active().is_some(),
         "read" | "grep" | "glob" => tools.get("bash").is_none(),
@@ -93,12 +93,21 @@ fn description(tools: &ToolRegistry) -> String {
     if has("bash") {
         text.push_str(" For a single command call `bash` itself.");
     }
+    if has("read") && has("bash") {
+        // Where the lookups are not offered directly, the model would
+        // otherwise reach for `cat`, `head`, `grep` or `ls` in `bash`.
+        text.push_str(
+            "\n\nA file lookup that is not among your direct tools goes through a script here (`view`, `views`, \
+             `search`, `glob`, or `tools.*`), never through `bash`: no `cat`, `head`, `tail`, `sed`, `grep`, `find` \
+             or `ls` to read files.",
+        );
+    }
     text.push_str(
         "\n\nWhat comes back is what the script `print`s and the value of its last expression (awaited, also promises \
-         inside an object or array), up to 36000 bytes, with up to 8 images and 4 PDFs its calls returned. Select what \
-         you need rather than print whole results.\n\
+         inside an object or array), up to 36000 bytes, without automatic images or PDFs. To inspect media use showMedia instead of tools.NAME, e.g. await showMedia(\"read\",{path:\"plot.png\"}) or await showMedia(\"office\",{action:\"verify\",path,render:true}). Office verify defaults to structural checks. Visually inspect the final layout and recheck changed pages with action=render. Optional 1-based attachment indices, default all, up to 8 images and 4 PDFs. Select what \
+         you need rather than print whole results. Call tools.NAME(args), never a bare NAME(args) for registered tools.\n\
          - Top-level `await` works, and top-level variables stay for later scripts: reuse them instead of reading again.\n\
-         - Start independent calls together with `Promise.all`. A call that fails throws; catch it if the others should go on.\n\
+         - Start independent calls together with `Promise.all`. Only $ commands support .nothrow(). search(), view() and tools.* return Promises. Use .catch() or Promise.allSettled() to handle independent failures.\n\
          - Hooks and permissions apply to each call as to a direct one.\n\
          - No Node, file system or network: only the tools. `sleep(ms)` and `setTimeout` exist.\n\n```ts\n",
     );
@@ -117,7 +126,8 @@ fn description(tools: &ToolRegistry) -> String {
     }
     if has("read") {
         text.push_str(
-            "// Numbered lines from a 1-based offset; views reads several, giving a failed one's error in its place.\n\
+            "// tools.read({path}) returns a numbered string. Use {path, raw:true, meta:true} for clean .text and paging metadata. Use showMedia for images.\n\
+             // view uses numbered lines (1-based). views returns errors in place.\n\
              view(path: string, offset = 1, limit = 200): Promise<string>\n\
              views(items: (string | [path: string, offset?: number, limit?: number])[]): Promise<string[]>\n",
         );
@@ -177,14 +187,10 @@ fn description(tools: &ToolRegistry) -> String {
     }
     if has("grep") && has("edit") {
         text.push_str(
-            "\nExample, a rename with its check:\n```js\n\
+            "\nExample, rename across files:\n```js\n\
              const files = await tools.grep({pattern: \"oldName\", path: \"src\"});\n\
-             await Promise.all(files.map(path => tools.edit({path, old_string: \"oldName\", new_string: \"newName\", replace_all: true})));\n",
+             await Promise.all(files.map(path => tools.edit({path, old_string: \"oldName\", new_string: \"newName\", replace_all: true})));\nfiles\n```",
         );
-        text.push_str(match has("bash") {
-            true => "({files, check: $`cargo check`.nothrow()})\n```",
-            false => "files\n```",
-        });
     }
     text.trim_end().into()
 }
@@ -318,7 +324,7 @@ impl Tool for CodeTool {
         let mut media = Media::default();
         let mut notes = String::new();
         let mut changes = Vec::new();
-        let mut unawaited = Vec::new();
+        let mut late = LateCalls::default();
         // Take each file claim on submission, before hooks can run out of order.
         let order = crate::runtime::file_order();
         let (end, interrupt) = crate::runtime::script::execute_script(
@@ -335,15 +341,20 @@ impl Tool for CodeTool {
             },
             |Returned {
                  id,
-                 output,
+                 name,
+                 mut output,
+                 selection,
                  halted,
                  change,
              },
              accepting| {
-                media.add(&output.images);
-                changes.extend(change);
-                if let Some(note) = output.notes {
-                    notes.push_str(&note);
+                media.collect(
+                    &mut output,
+                    selection.as_deref(),
+                    name == super::office_author::NAME,
+                );
+                if let Some(note) = output.notes.as_deref() {
+                    notes.push_str(note);
                 }
                 let reply = if accepting && !halted {
                     Some(Reply {
@@ -353,9 +364,10 @@ impl Tool for CodeTool {
                         value: output.value.map(|v| *v),
                     })
                 } else {
-                    unawaited.push((id, output.content, output.is_error));
+                    late.record(id, change.as_deref().unwrap_or(&name), &output);
                     None
                 };
+                changes.extend(change);
                 (reply, halted)
             },
         )
@@ -374,32 +386,36 @@ impl Tool for CodeTool {
                 },
             )
         });
-        let mut output = finish(printed, end, stopped, media);
-        if !unawaited.is_empty() {
-            output.content.push_str(
-                "\n\n(The script did not wait for these calls; they were left to finish and their results follow.)",
-            );
-            for (id, content, is_error) in unawaited {
-                output.content.push_str(&format!(
-                    "\n\n[call {id}{}]\n{content}",
-                    if is_error { " failed" } else { "" }
-                ));
-            }
+        finish(printed, end, stopped, media, changes, notes, late)
+    }
+}
+
+/// Replies that could no longer reach JS. Never promote a tool body to
+/// model output just because the script ended before its promise settled.
+#[derive(Default)]
+struct LateCalls {
+    count: usize,
+    failures: String,
+    successes: String,
+}
+
+impl LateCalls {
+    fn record(&mut self, id: u64, name: &str, output: &ToolOutput) {
+        self.count += 1;
+        let summary = if output.is_error {
+            &mut self.failures
+        } else {
+            &mut self.successes
+        };
+        if summary.len() >= 4096 {
+            return;
         }
-        if output.is_error && !changes.is_empty() {
-            output.content.push_str(
-                "\n\nThese calls had already succeeded. Go on from there; do not repeat them:",
-            );
-            for change in changes.iter().take(MAX_CHANGES) {
-                output.content.push_str(&format!("\n- {change}"));
-            }
-            if changes.len() > MAX_CHANGES {
-                let more = changes.len() - MAX_CHANGES;
-                output.content.push_str(&format!("\n- and {more} more"));
-            }
-        }
-        output.content.push_str(&notes);
-        output
+        let status = if output.is_error {
+            format!("failed: {}", super::truncate(&output.content, 512))
+        } else {
+            format!("succeeded ({} bytes omitted)", output.content.len())
+        };
+        summary.push_str(&format!("\n- [call {id}] {name}: {status}"));
     }
 }
 
@@ -408,6 +424,8 @@ const MAX_CHANGES: usize = 30;
 
 /// A call a script made that is done.
 struct Returned {
+    name: String,
+    selection: Option<Vec<usize>>,
     id: u64,
     output: ToolOutput,
     /// Whether a hook stopped the turn.
@@ -446,7 +464,9 @@ async fn nested_call(
     ))
     .await;
     Returned {
+        name: call.name,
         id: call.id,
+        selection: call.selection,
         change: what.filter(|_| !output.is_error),
         output,
         halted,
@@ -468,11 +488,74 @@ struct Media {
     blocks: Vec<Value>,
     images: usize,
     documents: usize,
+    hidden: usize,
+    duplicates: usize,
 }
 
 impl Media {
-    fn add(&mut self, blocks: &[Value]) {
-        for block in blocks {
+    fn collect(&mut self, output: &mut ToolOutput, selection: Option<&[usize]>, office: bool) {
+        let before = self.blocks.len();
+        let prior_duplicates = self.duplicates;
+        self.add(&output.images, selection);
+        if !office {
+            return;
+        }
+        let Some(value) = output.value.as_deref_mut() else {
+            return;
+        };
+        let Some(generated) = value["preview_generated"].as_u64() else {
+            return;
+        };
+        let original = serde_json::to_string_pretty(value).unwrap();
+        let attached = self.blocks.len() - before;
+        let omitted = generated.saturating_sub(attached as u64);
+        // The Office result counts the child tool's images. The script
+        // sees only those selected and admitted to its own attachment list.
+        let duplicates = self.duplicates - prior_duplicates;
+        value["preview_count"] = json!(attached);
+        if value["previews"].is_number() {
+            value["previews"] = json!(attached);
+        }
+        if value["render"]["previews"].is_number() {
+            value["render"]["previews"] = json!(attached);
+        }
+        value["preview_attached"] = json!(attached);
+        value["preview_omitted"] = json!(omitted);
+        let mut notice = format!(
+            "{generated} previews generated, {attached} attached to the script result, {omitted} omitted."
+        );
+        if duplicates > 0 {
+            notice.push_str(&format!(
+                " {duplicates} omitted previews already appear in this script result."
+            ));
+        }
+        if omitted > duplicates as u64 {
+            notice.push_str(
+                " Use showMedia(\"office\", ...) with specific pages to inspect missing previews.",
+            );
+        }
+        if value["preview_ephemeral"] == true {
+            notice.push_str(" Temporary PNGs were removed. Pass output_dir to retain files.");
+        }
+        value["preview_notice"] = json!(notice);
+        // Preserve any hook feedback surrounding the Office JSON.
+        output.content =
+            output
+                .content
+                .replacen(&original, &serde_json::to_string_pretty(value).unwrap(), 1);
+    }
+
+    fn add(&mut self, blocks: &[Value], selection: Option<&[usize]>) {
+        for (index, block) in blocks.iter().enumerate() {
+            if selection.is_some_and(|indices| !indices.contains(&(index + 1))) {
+                self.hidden += 1;
+                continue;
+            }
+            // Repeated selections must not consume slots needed by new pages.
+            if self.blocks.contains(block) {
+                self.duplicates += 1;
+                continue;
+            }
             let (count, max) = match block["type"].as_str() {
                 Some("image") => (&mut self.images, MAX_IMAGES),
                 Some("document") => (&mut self.documents, MAX_DOCUMENTS),
@@ -489,23 +572,40 @@ impl Media {
     fn left_out(&self) -> Option<String> {
         let images = self.images.saturating_sub(MAX_IMAGES);
         let documents = self.documents.saturating_sub(MAX_DOCUMENTS);
-        let what = match (images, documents) {
-            (0, 0) => return None,
-            (i, 0) => format!("{i} image(s)"),
-            (0, d) => format!("{d} PDF document(s)"),
-            (i, d) => format!("{i} image(s) and {d} PDF document(s)"),
-        };
-        Some(format!(
-            "({what} the script's calls returned are not shown: a script brings back at most {MAX_IMAGES} images and \
-             {MAX_DOCUMENTS} PDFs.)"
-        ))
+        let omitted = images + documents + self.hidden + self.duplicates;
+        if omitted == 0 {
+            return None;
+        }
+        let mut note = format!(
+            "Media in script result: {} attached, {omitted} omitted ({} unselected, {} duplicates, {} over limit).",
+            self.blocks.len(),
+            self.hidden,
+            self.duplicates,
+            images + documents
+        );
+        if self.hidden > 0 {
+            note.push_str(" Use showMedia instead of tools.NAME to include selected attachments.");
+        }
+        if images + documents > 0 {
+            note.push_str(&format!(
+                " Limit: {MAX_IMAGES} images and {MAX_DOCUMENTS} PDFs."
+            ));
+        }
+        Some(note)
     }
 }
 
-/// The call's output: what the script printed, then how it failed if it
-/// did, with the images and documents its calls returned.
-fn finish(printed: String, end: End, stopped: Option<String>, media: Media) -> ToolOutput {
-    let mut text = printed.trim_end().to_string();
+/// Budget diagnostics first so a long print cannot hide a failure or a
+/// completed write. Only the remaining space belongs to ordinary output.
+fn finish(
+    printed: String,
+    end: End,
+    stopped: Option<String>,
+    media: Media,
+    changes: Vec<String>,
+    notes: String,
+    late: LateCalls,
+) -> ToolOutput {
     let failure = match end {
         End::Done => None,
         End::Threw(error) => Some(format!("The script failed: {error}")),
@@ -514,11 +614,47 @@ fn finish(printed: String, end: End, stopped: Option<String>, media: Media) -> T
             stopped.as_deref().unwrap_or("it was cancelled")
         )),
     };
-    for note in failure.iter().cloned().chain(media.left_out()) {
+    let mut diagnostics = failure
+        .as_deref()
+        .map(|error| spill::shorten_bounded(error, 10_000, NAME))
+        .unwrap_or_default();
+    if failure.is_some() && !changes.is_empty() {
+        diagnostics.push_str(
+            "\n\nThese calls had already succeeded. Go on from there; do not repeat them:",
+        );
+        for change in changes.iter().take(MAX_CHANGES) {
+            diagnostics.push_str(&format!("\n- {change}"));
+        }
+        if changes.len() > MAX_CHANGES {
+            let more = changes.len() - MAX_CHANGES;
+            diagnostics.push_str(&format!("\n- and {more} more"));
+        }
+    }
+    if let Some(note) = media.left_out() {
+        diagnostics.push_str("\n\n");
+        diagnostics.push_str(&note);
+    }
+    if !notes.is_empty() {
+        diagnostics.push_str("\n\n");
+        diagnostics.push_str(&spill::shorten_bounded(notes.trim_start(), 4000, NAME));
+    }
+    if late.count > 0 {
+        diagnostics.push_str(&format!(
+            "\n\nCalls without a JS reply ({} total):",
+            late.count
+        ));
+        diagnostics.push_str(&super::truncate(&late.failures, 4096));
+        diagnostics.push_str(&super::truncate(&late.successes, 4096));
+    }
+    let diagnostics =
+        spill::shorten_bounded(diagnostics.trim_start(), MAX_OUTPUT_BYTES - 1024, NAME);
+    let budget = MAX_OUTPUT_BYTES - diagnostics.len() - 2 * usize::from(!diagnostics.is_empty());
+    let mut text = spill::shorten_bounded(printed.trim_end(), budget, NAME);
+    if !diagnostics.is_empty() {
         if !text.is_empty() {
             text.push_str("\n\n");
         }
-        text.push_str(&note);
+        text.push_str(&diagnostics);
     }
     if text.is_empty() {
         text = match media.blocks.is_empty() {
@@ -527,7 +663,6 @@ fn finish(printed: String, end: End, stopped: Option<String>, media: Media) -> T
         }
         .into();
     }
-    let text = spill::shorten(&text, MAX_OUTPUT_BYTES, NAME);
     let mut output = if failure.is_some() {
         ToolOutput::error(text)
     } else {
@@ -552,6 +687,104 @@ mod tests {
             tools.register(EditTool::new(FileTracker::default()));
         }
         tools
+    }
+
+    #[test]
+    fn diagnostics_survive_large_print_and_late_results() {
+        let mut late = LateCalls::default();
+        late.record(1, "grep", &ToolOutput::ok("private_payload".repeat(40_000)));
+        late.record(
+            2,
+            "read",
+            &ToolOutput::error(format!("denied {}", "界".repeat(50_000))),
+        );
+        let out = finish(
+            "文".repeat(100_000),
+            End::Threw("TypeError: not a function".into()),
+            None,
+            Media::default(),
+            vec!["write a.txt".into()],
+            "\nimportant note".into(),
+            late,
+        );
+        assert!(out.is_error);
+        assert!(out.content.len() <= MAX_OUTPUT_BYTES);
+        for expected in [
+            "TypeError",
+            "write a.txt",
+            "important note",
+            "grep: succeeded",
+            "read: failed: denied",
+            "bytes left out",
+        ] {
+            assert!(out.content.contains(expected), "{expected}");
+        }
+        assert!(!out.content.contains("private_payload"));
+    }
+
+    #[tokio::test]
+    async fn png_read_reaches_script_output() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plot.png");
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        std::fs::write(
+            &path,
+            base64::engine::general_purpose::STANDARD
+                .decode(png)
+                .unwrap(),
+        )
+        .unwrap();
+        let read = ReadTool::new(FileTracker::default())
+            .run(serde_json::json!({"path":path}))
+            .await;
+        let mut media = Media::default();
+        media.add(&read.images, Some(&[]));
+        assert!(media.blocks.is_empty());
+        media.add(
+            &[json!({"type":"image"}), read.images[0].clone()],
+            Some(&[2]),
+        );
+        let output = finish(
+            String::new(),
+            End::Done,
+            None,
+            media,
+            vec![],
+            String::new(),
+            LateCalls::default(),
+        );
+        assert_eq!(output.images[0]["source"]["data"], png);
+    }
+
+    #[test]
+    fn office_counts_follow_selection_duplicates_and_script_limits() {
+        let image = |n: usize| json!({"type":"image","source":{"data":n.to_string()}});
+        let preview = || {
+            let v = json!({"preview_generated":3,"preview_ephemeral":true,"render":{"previews":3}});
+            let mut out = ToolOutput::ok(serde_json::to_string_pretty(&v).unwrap()).with_value(v);
+            out.images = vec![image(1), image(2), image(3)];
+            out
+        };
+        let mut media = Media::default();
+        for (selection, expected) in [(Some(vec![]), 0), (Some(vec![1, 3]), 2), (None, 1)] {
+            let mut out = preview();
+            media.collect(&mut out, selection.as_deref(), true);
+            let v = out.value.unwrap();
+            assert_eq!(v["preview_attached"], expected);
+            assert_eq!(v["preview_count"], expected);
+            assert_eq!(v["render"]["previews"], expected);
+            assert_eq!(v["preview_omitted"], 3 - expected);
+            assert_eq!(serde_json::from_str::<Value>(&out.content).unwrap(), *v);
+            assert!(out.content.contains("output_dir"));
+        }
+        assert_eq!(media.blocks.len(), 3);
+        let mut full = Media::default();
+        full.add(&(10..10 + MAX_IMAGES).map(image).collect::<Vec<_>>(), None);
+        let mut out = preview();
+        full.collect(&mut out, None, true);
+        assert_eq!(out.value.unwrap()["preview_attached"], 0);
+        assert!(full.left_out().unwrap().contains("3 over limit"));
     }
 
     #[test]

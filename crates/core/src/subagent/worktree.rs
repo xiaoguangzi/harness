@@ -15,8 +15,8 @@
 //! unsandboxed.
 
 mod allocator;
-pub use allocator::{AutoIsolation, WorktreeAllocator};
 use allocator::Creation;
+pub use allocator::{AutoIsolation, WorktreeAllocator};
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
@@ -374,7 +374,12 @@ fn sweep(owners: &Path) {
                 base: base.to_string(),
                 common,
                 root: dir.parent().map(Path::to_path_buf).unwrap_or_default(),
-                reason: if owner_is_automatic(&text) { "recovered" } else { "explicit" }.into(),
+                reason: if owner_is_automatic(&text) {
+                    "recovered"
+                } else {
+                    "explicit"
+                }
+                .into(),
                 owned: true,
                 report: Default::default(),
             };
@@ -621,8 +626,11 @@ impl Worktree {
             creation.check()?;
             let source = self.repo.join(rel);
             let target = self.dir.join(rel);
-            if target.symlink_metadata().is_ok() || !source.is_file()
-                || !under(&self.repo, &source) || !under(&self.dir, &target) {
+            if target.symlink_metadata().is_ok()
+                || !source.is_file()
+                || !under(&self.repo, &source)
+                || !under(&self.dir, &target)
+            {
                 continue;
             }
             if let Some(parent) = target.parent() {
@@ -652,8 +660,11 @@ impl Worktree {
             }
             let source = self.repo.join(relative);
             let target = self.dir.join(relative);
-            if !source.is_dir() || target.symlink_metadata().is_ok()
-                || !under(&self.repo, &source) || !under(&self.dir, &target) {
+            if !source.is_dir()
+                || target.symlink_metadata().is_ok()
+                || !under(&self.repo, &source)
+                || !under(&self.dir, &target)
+            {
                 continue;
             }
             if let Some(parent) = target.parent() {
@@ -669,13 +680,16 @@ impl Worktree {
 
     fn run_setup(&self, creation: &Creation) -> Result<()> {
         for command in &settings().config.setup {
-            let output = creation.execute(Command::new("sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(&self.dir)
-                .env("HARNESS_WORKTREE", &self.dir)
-                .env("HARNESS_WORKTREE_BRANCH", &self.branch)
-                .env("HARNESS_MAIN_CHECKOUT", &self.repo))
+            let output = creation
+                .execute(
+                    Command::new("sh")
+                        .arg("-c")
+                        .arg(command)
+                        .current_dir(&self.dir)
+                        .env("HARNESS_WORKTREE", &self.dir)
+                        .env("HARNESS_WORKTREE_BRANCH", &self.branch)
+                        .env("HARNESS_MAIN_CHECKOUT", &self.repo),
+                )
                 .context("running worktree setup")?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -993,7 +1007,8 @@ impl Worktree {
                 }
             }
             let mut refs: Vec<&str> = vec![merge_ref];
-            if self.branch != merge_ref && (commits > 0 || self.changes().is_ok_and(|c| c.commits > 0))
+            if self.branch != merge_ref
+                && (commits > 0 || self.changes().is_ok_and(|c| c.commits > 0))
             {
                 refs.push(&self.branch);
             }
@@ -1003,7 +1018,11 @@ impl Worktree {
                 }
                 if let Ok(out) = git(
                     &self.dir,
-                    &["diff", "--name-only", &format!("{}..{reference}", self.base)],
+                    &[
+                        "diff",
+                        "--name-only",
+                        &format!("{}..{reference}", self.base),
+                    ],
                 ) {
                     for line in out.lines().filter(|l| !l.is_empty()) {
                         worktree_changed.insert(line.to_string());
@@ -1324,7 +1343,17 @@ impl Worktree {
         let label = format!("branch `{}`", self.branch);
         let removed_report = |info: &MergeInfo| {
             self.report_value(
-                info, 0, 0, 0, keep, false, 0, &label, &self.branch, false, true,
+                info,
+                0,
+                0,
+                0,
+                keep,
+                false,
+                0,
+                &label,
+                &self.branch,
+                false,
+                true,
             )
         };
         match self.changes() {
@@ -1334,8 +1363,19 @@ impl Worktree {
             }) => {
                 let info = self.merge_info(&self.branch, 0);
                 if keep {
-                    let mut report =
-                        self.report_value(&info, 0, 0, 0, true, false, 0, &label, &self.branch, true, false);
+                    let mut report = self.report_value(
+                        &info,
+                        0,
+                        0,
+                        0,
+                        true,
+                        false,
+                        0,
+                        &label,
+                        &self.branch,
+                        true,
+                        false,
+                    );
                     report["note"] = json!("background processes are still running");
                     self.save_report(report);
                     return format!(
@@ -1350,11 +1390,25 @@ impl Worktree {
                         "It worked in a git worktree of its own and changed nothing there; the worktree was removed.".into()
                     }
                     Err(e) => {
-                        let mut report =
-                            self.report_value(&info, 0, 0, 0, false, false, 0, &label, &self.branch, true, false);
+                        let mut report = self.report_value(
+                            &info,
+                            0,
+                            0,
+                            0,
+                            false,
+                            false,
+                            0,
+                            &label,
+                            &self.branch,
+                            true,
+                            false,
+                        );
                         report["error"] = json!(format!("{e:#}"));
                         self.save_report(report);
-                        format!("It worked in a git worktree of its own, {}, and changed nothing there ({e:#}).", self.dir.display())
+                        format!(
+                            "It worked in a git worktree of its own, {}, and changed nothing there ({e:#}).",
+                            self.dir.display()
+                        )
                     }
                 }
             }
@@ -1419,17 +1473,8 @@ impl Worktree {
                     )
                 };
                 let report = self.report_value(
-                    &info,
-                    files,
-                    commits,
-                    untracked,
-                    keep,
-                    switched,
-                    own,
-                    &label,
-                    &merge_ref,
-                    true,
-                    false,
+                    &info, files, commits, untracked, keep, switched, own, &label, &merge_ref,
+                    true, false,
                 );
                 self.save_report(report);
                 format!(
@@ -1893,7 +1938,6 @@ impl Drop for Worktree {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1902,7 +1946,13 @@ mod tests {
 
     fn git_at(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
-            .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C"])
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+            ])
             .arg(dir)
             .args(args)
             .output()
@@ -2034,9 +2084,14 @@ mod tests {
 
         let unchanged_dir = temp.path().join("trees").join("unchanged");
         add_worktree(&repo, &unchanged_dir, "harness/unchanged", &base);
-        let unchanged = tree_at(&repo, &unchanged_dir, "harness/unchanged", &base, "automatic");
-        let unchanged_lease =
-            unchanged.lease("session-2", None, "web task 8", "active", None);
+        let unchanged = tree_at(
+            &repo,
+            &unchanged_dir,
+            "harness/unchanged",
+            &base,
+            "automatic",
+        );
+        let unchanged_lease = unchanged.lease("session-2", None, "web task 8", "active", None);
         let stale = Worktree::recover_lease(&unchanged_lease, false).expect("stale lease");
         assert_eq!(stale["status"], "stale", "{stale}");
         assert!(!is_protected(&unchanged_dir));

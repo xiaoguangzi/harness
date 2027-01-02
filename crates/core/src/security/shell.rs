@@ -89,7 +89,6 @@ pub(crate) fn commands(command: &str) -> Option<Vec<&str>> {
 /// logs, not what it runs. `PATH`, `NODE_OPTIONS`, `GIT_*`, `LD_*` and the
 /// like are not here: they can make a command run something else.
 const SAFE_VARS: &[&str] = &[
-    "CARGO_TERM_COLOR",
     "CI",
     "CLICOLOR",
     "CLICOLOR_FORCE",
@@ -104,9 +103,6 @@ const SAFE_VARS: &[&str] = &[
     "NODE_ENV",
     "PYTHONDONTWRITEBYTECODE",
     "PYTHONUNBUFFERED",
-    "RUST_BACKTRACE",
-    "RUST_LOG",
-    "RUST_TEST_THREADS",
     "TERM",
     "TZ",
 ];

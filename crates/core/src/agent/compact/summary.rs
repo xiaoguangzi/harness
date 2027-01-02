@@ -1,6 +1,6 @@
 //! The request that has the model summarize the conversation.
 //!
-//! It is the last main request over again with one more message: same system
+//! It reuses the main request up to the cut, then adds one message: same system
 //! prompt, tools, effort and history, so the provider reads all but the
 //! instruction from its cache.
 
@@ -15,7 +15,7 @@ use super::{Compaction, MARGIN_PERCENT, has_tool_results, size};
 use crate::llm::{Message, StreamEvent, Usage};
 
 const PROMPT: &str = "CONTEXT CHECKPOINT. The conversation above is about to be replaced by a summary that you write \
-now. Whoever continues has only that summary, the user's recent messages word for word, the current todo list and \
+now. Whoever continues has only that summary, the user's recent messages word for word and \
 some recently read files, all added for you. Don't call tools, don't continue the task, and reply with the summary \
 only, in the language the user writes in.
 
@@ -42,25 +42,28 @@ pub(in super::super) fn with_instruction(history: &[Message], text: String) -> V
 }
 
 impl Agent {
-    /// Asks the model to summarize `history`, with what the user asked it
+    /// Asks the model to summarize the planned prefix, with what the user asked it
     /// to `focus` on. A reply that is no summary is asked for once more; a
     /// request too long even for that leaves out the oldest part. The
     /// summary is not shown as it streams.
     pub(super) async fn summarize(
         &self,
-        history: &[Message],
+        plan: super::plan::Plan,
         focus: Option<&str>,
         auxiliary: &RequestPrefix,
         observer: &mut dyn Observer,
         report: &mut Compaction,
     ) -> Result<String> {
         let mut prompt = PROMPT.to_string();
+        if plan.cut < plan.end {
+            prompt.push_str("\nThis is an earlier prefix only. Later messages will follow verbatim. Record state at the cut, including exact file ranges, decisions and failed attempts. Do not speculate about later progress.");
+        }
         if let Some(focus) = focus.map(str::trim).filter(|f| !f.is_empty()) {
             prompt.push_str(&format!(
                 "\n\nThe user asked the summary to focus on: {focus}"
             ));
         }
-        let mut request = with_instruction(history, prompt);
+        let mut request = with_instruction(&self.messages[..plan.cut], prompt);
         let mut rewritten = false;
         loop {
             match self
@@ -144,9 +147,9 @@ impl Agent {
                 observer.on_usage(usage);
                 report.add_usage(usage);
             }
-            self.usage.record_advisor(&response);
             read_reply(&response)
         });
+        trace.note_media_origins(request);
         let mut metrics = trace.metrics(
             "compact",
             request.len(),
@@ -156,6 +159,13 @@ impl Agent {
         );
         metrics["compact_trigger"] = json!(report.trigger);
         metrics["overflow_retries"] = json!(report.overflow_retries);
+        log.record_transfer(
+            model,
+            metrics["user_image_count"].as_u64().unwrap_or(0),
+            metrics["tool_image_count"].as_u64().unwrap_or(0),
+            metrics["media_bytes"].as_u64().unwrap_or(0),
+            metrics["total_wire_bytes"].as_u64().unwrap_or(0),
+        );
         observer.on_request_end(&RequestTiming {
             request: request_no,
             model: model.to_string(),

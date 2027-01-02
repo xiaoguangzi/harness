@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_workspace::documents::{
-    Actor, CellValue, DocError, DocOp, DocOpKind, DocumentSnapshot, DocumentStore, OfficeEdit,
-    ResolveAction, SheetRef, Underline,
+    Actor, CellEdit, CellStyle, CellValue, DocError, DocOp, DocOpKind, DocumentSnapshot,
+    DocumentStore, OfficeEdit, ResolveAction, Selection, SheetRef, TxnRequest, Underline,
+    txn::op_kind_name,
 };
 use harness_workspace::scheduling;
 use serde::Deserialize;
@@ -98,6 +99,91 @@ async fn blocking_doc<T: Send + 'static>(
         .map_err(doc_error)
 }
 
+/// Derive the XLSX selection scope (sheet + bounding A1 range) for a batch
+/// that does not carry one. Refuses batches spanning more than one sheet.
+fn derive_xlsx_selection(ops: &[DocOp]) -> Option<Selection> {
+    let same = |a: &SheetRef, b: &SheetRef| match (a, b) {
+        (SheetRef::Name(x), SheetRef::Name(y)) => x == y,
+        (SheetRef::Index(x), SheetRef::Index(y)) => x == y,
+        _ => false,
+    };
+    let mut sheet: Option<SheetRef> = None;
+    let mut cells: Vec<String> = Vec::new();
+    for op in ops {
+        match &op.kind {
+            DocOpKind::SetCell { sheet: s, cell, .. }
+            | DocOpKind::SetFormula { sheet: s, cell, .. } => {
+                match &sheet {
+                    None => sheet = Some(s.clone()),
+                    Some(existing) => {
+                        if !same(existing, s) {
+                            return None;
+                        }
+                    }
+                }
+                cells.push(cell.clone());
+            }
+            DocOpKind::ApplyCells { sheet: s, edits } => {
+                match &sheet {
+                    None => sheet = Some(s.clone()),
+                    Some(existing) => {
+                        if !same(existing, s) {
+                            return None;
+                        }
+                    }
+                }
+                for edit in edits {
+                    let target = edit.sheet.as_ref().unwrap_or(s);
+                    if !same(sheet.as_ref()?, target) {
+                        return None;
+                    }
+                    cells.push(edit.cell.clone());
+                }
+            }
+            _ => return None,
+        }
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    let mut min_row = u32::MAX;
+    let mut min_col = u32::MAX;
+    let mut max_row = 0u32;
+    let mut max_col = 0u32;
+    for cell in cells {
+        let pos = harness_workspace::documents::xlsx_validate::parse_a1(&cell).ok()?;
+        min_row = min_row.min(pos.row);
+        min_col = min_col.min(pos.col);
+        max_row = max_row.max(pos.row);
+        max_col = max_col.max(pos.col);
+    }
+    let a1 = harness_workspace::documents::xlsx_validate::a1_of;
+    let range = if min_row == max_row && min_col == max_col {
+        a1(harness_workspace::documents::xlsx_validate::CellPos {
+            row: min_row,
+            col: min_col,
+        })
+    } else {
+        format!(
+            "{}:{}",
+            a1(harness_workspace::documents::xlsx_validate::CellPos {
+                row: min_row,
+                col: min_col
+            }),
+            a1(harness_workspace::documents::xlsx_validate::CellPos {
+                row: max_row,
+                col: max_col
+            })
+        )
+    };
+    Some(Selection {
+        unit: Some("range".into()),
+        sheet,
+        range: Some(range),
+        ..Selection::default()
+    })
+}
+
 fn summary(snapshot: &DocumentSnapshot) -> Value {
     json!({
         "doc_id": snapshot.doc_id,
@@ -109,6 +195,8 @@ fn summary(snapshot: &DocumentSnapshot) -> Value {
         "save_state": snapshot.save_state,
         "owner": snapshot.owner,
         "read_only": snapshot.read_only,
+        "read_only_reason": snapshot.read_only_reason,
+        "backend": snapshot.backend,
         "conflict": snapshot.conflict,
         "size": snapshot.size,
         "staged_ops": snapshot.staged_ops.len(),
@@ -139,30 +227,31 @@ fn open_result(snapshot: &DocumentSnapshot) -> Value {
             .iter()
             .take(20)
             .map(|block| {
-                {
-                    let mut value = json!({
-                        "id": block.id,
-                        "label": block.label,
-                        "text": truncate_chars(&block.text, 500),
-                        "editable": block.editable,
-                        "table": block.table,
-                    });
-                    for (key, field) in [
-                        ("block_id", block.block_id.as_ref().map(|v| json!(v))),
-                        ("style", block.style.as_ref().map(|v| json!(v))),
-                        ("sheet", block.sheet.as_ref().map(|v| json!(v))),
-                        ("sheet_index", block.sheet_index.map(|v| json!(v))),
-                        ("cell", block.cell.as_ref().map(|v| json!(v))),
-                        ("formula", block.formula.as_ref().map(|v| json!(v))),
-                        ("slide", block.slide.map(|v| json!(v))),
-                        ("shape", block.shape.as_ref().map(|v| json!(v))),
-                        ("shape_id", block.shape_id.map(|v| json!(v))),
-                        ("table_ref", block.table_ref.as_ref().map(|v| json!(v))),
-                    ] {
-                        if let Some(field) = field { value[key] = field; }
+                let mut value = json!({
+                    "id": block.id,
+                    "label": block.label,
+                    "text": truncate_chars(&block.text, 500),
+                    "editable": block.editable,
+                    "table": block.table,
+                });
+                for (key, field) in [
+                    ("block_id", block.block_id.as_ref().map(|v| json!(v))),
+                    ("style", block.style.as_ref().map(|v| json!(v))),
+                    ("sheet", block.sheet.as_ref().map(|v| json!(v))),
+                    ("sheet_index", block.sheet_index.map(|v| json!(v))),
+                    ("cell", block.cell.as_ref().map(|v| json!(v))),
+                    ("formula", block.formula.as_ref().map(|v| json!(v))),
+                    ("slide", block.slide.map(|v| json!(v))),
+                    ("shape", block.shape.as_ref().map(|v| json!(v))),
+                    ("shape_id", block.shape_id.map(|v| json!(v))),
+                    ("bounds_emu", block.bounds_emu.map(|v| json!(v))),
+                    ("table_ref", block.table_ref.as_ref().map(|v| json!(v))),
+                ] {
+                    if let Some(field) = field {
+                        value[key] = field;
                     }
-                    value
                 }
+                value
             })
             .collect();
         value["block_count"] = json!(blocks.len());
@@ -444,6 +533,33 @@ struct ApplyOpInput {
     shape: Option<String>,
     #[serde(default)]
     shape_id: Option<u32>,
+    x: Option<i64>,
+    y: Option<i64>,
+    cx: Option<i64>,
+    cy: Option<i64>,
+    /// XLSX apply_cells: batch of cell edits (A1 addresses).
+    #[serde(default)]
+    cells: Option<Vec<AgentCellEdit>>,
+}
+
+/// Agent-facing cell edit (A1 address, optional style). Converted to the
+/// shared `CellEdit` type before the transaction layer validates it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentCellEdit {
+    cell: String,
+    #[serde(default)]
+    value: Option<CellValue>,
+    #[serde(default)]
+    formula: Option<String>,
+    #[serde(default)]
+    blank: Option<bool>,
+    #[serde(default)]
+    style: Option<CellStyle>,
+    #[serde(default)]
+    style_reset: Option<bool>,
+    #[serde(default)]
+    sheet: Option<SheetRef>,
 }
 
 #[derive(Deserialize)]
@@ -452,6 +568,12 @@ struct ApplyInput {
     doc_id: String,
     base_revision: String,
     ops: Vec<ApplyOpInput>,
+    #[serde(default)]
+    selection: Option<Selection>,
+    #[serde(default)]
+    expected_digest: Option<String>,
+    #[serde(default)]
+    allowed_ops: Option<Vec<String>>,
 }
 
 pub struct DocApplyTool {
@@ -482,15 +604,21 @@ impl Tool for DocApplyTool {
          worksheet number; cell like A1; writes inlineStr so sharedStrings is untouched); \
          set_formula {sheet, cell, formula} (leading = optional; clears stale cached value and sets \
          workbook calcPr fullCalcOnLoad=1; protected sheets and shared/array formulas are rejected). \
+         apply_cells {sheet, cells:[{cell, value?|formula?|blank?, style?, styleReset?}]} is a single \
+         region transaction through the restricted Node xlsx-gateway engine: full-range precheck \
+         (protected sheets/ranges, merged cells, shared/array formulas, unloaded areas reject the \
+         whole batch), style-only edits use writeValue=false, interactive formula results are \
+         cached for dependent formulas, and Rust independently validates the candidate. A Node \
+         session also accepts set_cell/set_formula mapped to the same engine. \
          DOCX: block_id is the stable block_id from doc_open/doc_read (w14:paraId or content hash; \
          numeric block id also accepted). insert_paragraph {after_block_id|before_block_id, text, style?} \
          (style e.g. Heading1/Normal); delete_paragraph {block_id} (sectPr/last paragraph protected); \
          set_paragraph_style {block_id, style}; set_run_format {block_id, bold?, italic?, \
          underline?, color?} (color RRGGBB or auto; underline bool or single/double/none); \
          set_table_cell {table, row, col, text} (0-based indexes). \
-         PPTX: set_shape_text {slide, shape?|shape_id?, text} (slide = 1-based slide number as in \
+         PPTX: set_shape_bounds {slide, shape_id, x, y, cx, cy} in EMU (9525 per px; see block.bounds_emu), set_shape_text {slide, shape?|shape_id?, text} (slide = 1-based slide number as in \
          block.slide; shape = cNvPr name, shape_id = cNvPr id; newlines become paragraphs). \
-         Call doc_save afterwards to write the disk."
+         Selection protocol (optional): pass `selection` (slide/shape/shape_id/block_id/range),          `expected_digest` and `allowed_ops`; ops outside the selection or capability table are          rejected explicitly, the candidate is validated by Rust and committed atomically          (idempotent by op_id). Use doc_inspect to read the session backend, capabilities and          read-only reason. Call doc_save afterwards to write the disk."
     }
 
     fn input_schema(&self) -> Value {
@@ -501,10 +629,10 @@ impl Tool for DocApplyTool {
                 "type": "string",
                 "enum": [
                     "replace_text", "replace_office_blocks",
-                    "set_cell", "set_formula",
+                    "set_cell", "set_formula", "apply_cells",
                     "insert_paragraph", "delete_paragraph", "delete_block",
                     "set_paragraph_style", "set_run_format", "set_table_cell",
-                    "set_shape_text"
+                    "set_shape_text", "set_shape_bounds"
                 ]
             },
             "text": { "type": "string", "description": "replace_text/insert_paragraph/set_table_cell/set_shape_text text (paragraph/shape text may contain newlines)." },
@@ -525,6 +653,24 @@ impl Tool for DocApplyTool {
             "cell": { "type": "string", "description": "XLSX cell address, e.g. B2." },
             "value": { "description": "set_cell value: string, number (int/float) or boolean." },
             "formula": { "type": "string", "description": "set_formula formula, with or without leading =." },
+            "cells": {
+                "type": "array",
+                "description": "apply_cells: batch of cell edits on one sheet; each item {cell, value|formula|blank, style?, styleReset?, sheet?}. A style-only item keeps stored content (writeValue=false).",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["cell"],
+                    "properties": {
+                        "cell": { "type": "string" },
+                        "value": {},
+                        "formula": { "type": "string" },
+                        "blank": { "type": "boolean" },
+                        "style": { "type": "object" },
+                        "styleReset": { "type": "boolean" },
+                        "sheet": {}
+                    }
+                }
+            },
             "after_block_id": { "type": "string", "description": "insert_paragraph target: insert after this DOCX block_id." },
             "before_block_id": { "type": "string", "description": "insert_paragraph target: insert before this DOCX block_id." },
             "style": { "type": "string", "description": "insert_paragraph / set_paragraph_style style id such as Heading1 or Normal." },
@@ -538,6 +684,8 @@ impl Tool for DocApplyTool {
             "col": { "type": "integer", "description": "set_table_cell 0-based column index." },
             "slide": { "type": "integer", "description": "set_shape_text 1-based slide number." },
             "shape": { "type": "string", "description": "set_shape_text shape cNvPr name." },
+            "x": {"type":"integer"}, "y": {"type":"integer"},
+            "cx": {"type":"integer"}, "cy": {"type":"integer"},
             "shape_id": { "type": "integer", "description": "set_shape_text shape cNvPr id." }
         });
         let ops = json!({
@@ -558,7 +706,26 @@ impl Tool for DocApplyTool {
             "properties": {
                 "doc_id": { "type": "string", "description": "Document id from doc_open." },
                 "base_revision": { "type": "string", "description": "view_revision the ops are based on." },
-                "ops": ops
+                "ops": ops,
+                "selection": {
+                    "type": "object",
+                    "description": "Optional selection scope (unit slide/block/range/document, slide, shape, shape_id, block_id, sheet, range).",
+                    "properties": {
+                        "unit": { "type": "string" },
+                        "block_id": { "type": "string" },
+                        "slide": { "type": "integer" },
+                        "shape": { "type": "string" },
+                        "shape_id": { "type": "integer" },
+                        "sheet": {},
+                        "range": { "type": "string" }
+                    }
+                },
+                "expected_digest": { "type": "string", "description": "Digest of the selected object/content expected by the selection." },
+                "allowed_ops": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Allowed action names for this selection."
+                }
             }
         })
     }
@@ -593,23 +760,58 @@ impl Tool for DocApplyTool {
                     DocOpKind::ReplaceOfficeBlocks { edits }
                 }
                 "set_cell" => {
-                    let (Some(sheet), Some(cell), Some(value)) = (raw.sheet, raw.cell, raw.value) else {
+                    let (Some(sheet), Some(cell), Some(value)) = (raw.sheet, raw.cell, raw.value)
+                    else {
                         return ToolOutput::error("set_cell requires sheet, cell and value");
                     };
                     DocOpKind::SetCell { sheet, cell, value }
                 }
                 "set_formula" => {
-                    let (Some(sheet), Some(cell), Some(formula)) = (raw.sheet, raw.cell, raw.formula) else {
+                    let (Some(sheet), Some(cell), Some(formula)) =
+                        (raw.sheet, raw.cell, raw.formula)
+                    else {
                         return ToolOutput::error("set_formula requires sheet, cell and formula");
                     };
-                    DocOpKind::SetFormula { sheet, cell, formula }
+                    DocOpKind::SetFormula {
+                        sheet,
+                        cell,
+                        formula,
+                    }
+                }
+                "apply_cells" => {
+                    let Some(sheet) = raw.sheet else {
+                        return ToolOutput::error("apply_cells requires sheet");
+                    };
+                    let Some(cells) = raw.cells.filter(|list| !list.is_empty()) else {
+                        return ToolOutput::error("apply_cells requires a non-empty cells list");
+                    };
+                    let edits: Vec<CellEdit> = cells
+                        .into_iter()
+                        .map(|cell| CellEdit {
+                            cell: cell.cell,
+                            value: cell.value,
+                            formula: cell.formula,
+                            blank: cell.blank.unwrap_or(false),
+                            style: cell.style,
+                            style_reset: cell.style_reset.unwrap_or(false),
+                            sheet: cell.sheet,
+                        })
+                        .collect();
+                    if let Err(error) =
+                        harness_workspace::documents::xlsx_validate::validate_apply_cells(&edits)
+                    {
+                        return doc_error(error);
+                    }
+                    DocOpKind::ApplyCells { sheet, edits }
                 }
                 "insert_paragraph" => {
                     let Some(text) = raw.text else {
                         return ToolOutput::error("insert_paragraph requires text");
                     };
                     if raw.after_block_id.is_none() && raw.before_block_id.is_none() {
-                        return ToolOutput::error("insert_paragraph requires after_block_id or before_block_id");
+                        return ToolOutput::error(
+                            "insert_paragraph requires after_block_id or before_block_id",
+                        );
                     }
                     DocOpKind::InsertParagraph {
                         after_block_id: raw.after_block_id,
@@ -626,7 +828,9 @@ impl Tool for DocApplyTool {
                 }
                 "set_paragraph_style" => {
                     let (Some(block_id), Some(style)) = (raw.block_id, raw.style) else {
-                        return ToolOutput::error("set_paragraph_style requires block_id and style");
+                        return ToolOutput::error(
+                            "set_paragraph_style requires block_id and style",
+                        );
                     };
                     DocOpKind::SetParagraphStyle { block_id, style }
                 }
@@ -646,9 +850,33 @@ impl Tool for DocApplyTool {
                     let (Some(table), Some(row), Some(col), Some(text)) =
                         (raw.table, raw.row, raw.col, raw.text)
                     else {
-                        return ToolOutput::error("set_table_cell requires table, row, col and text");
+                        return ToolOutput::error(
+                            "set_table_cell requires table, row, col and text",
+                        );
                     };
-                    DocOpKind::SetTableCell { table, row, col, text }
+                    DocOpKind::SetTableCell {
+                        table,
+                        row,
+                        col,
+                        text,
+                    }
+                }
+                "set_shape_bounds" => {
+                    let (Some(slide), Some(shape_id), Some(x), Some(y), Some(cx), Some(cy)) =
+                        (raw.slide, raw.shape_id, raw.x, raw.y, raw.cx, raw.cy)
+                    else {
+                        return ToolOutput::error(
+                            "set_shape_bounds requires slide, shape_id, x, y, cx, cy",
+                        );
+                    };
+                    DocOpKind::SetShapeBounds {
+                        slide,
+                        shape_id,
+                        x,
+                        y,
+                        cx,
+                        cy,
+                    }
                 }
                 "set_shape_text" => {
                     let Some(slide) = raw.slide else {
@@ -664,12 +892,13 @@ impl Tool for DocApplyTool {
                         slide,
                         shape: raw.shape,
                         shape_id: raw.shape_id,
+                        creation_id: None,
                         text,
                     }
                 }
                 other => {
                     return ToolOutput::error(format!(
-                        "unsupported op kind `{other}` (expected replace_text, replace_office_blocks, set_cell, set_formula, insert_paragraph, delete_paragraph, set_paragraph_style, set_run_format, set_table_cell or set_shape_text)"
+                        "unsupported op kind `{other}` (expected replace_text, replace_office_blocks, set_cell, set_formula, insert_paragraph, delete_paragraph, set_paragraph_style, set_run_format, set_table_cell, set_shape_bounds or set_shape_text)"
                     ));
                 }
             };
@@ -694,10 +923,95 @@ impl Tool for DocApplyTool {
                 kind,
             });
         }
+        // Capability table: the UI and the agent share one backend per document
+        // session, so unsupported actions are rejected here explicitly instead
+        // of falling back to another writer.
+        let doc_id = input.doc_id.clone();
+        let inspect = match self.documents.inspect_doc(Some(&doc_id), None, None) {
+            Ok(inspect) => inspect,
+            Err(error) => return doc_error(error),
+        };
+        for op in &ops {
+            let name = op_kind_name(&op.kind);
+            if !inspect
+                .capabilities
+                .allowed_ops
+                .iter()
+                .any(|item| item == name)
+            {
+                let reason = inspect
+                    .capabilities
+                    .unsupported_ops
+                    .iter()
+                    .find(|item| item.op == name)
+                    .map(|item| item.reason.clone())
+                    .unwrap_or_else(|| format!("后端 {} 不支持 {name}", inspect.backend.as_str()));
+                return doc_error(DocError::Unsupported(format!(
+                    "后端 {} 不支持 {name}: {reason}",
+                    inspect.backend.as_str()
+                )));
+            }
+        }
+        let mut selection = input.selection;
+        let expected_digest = input.expected_digest;
+        let allowed_ops = input.allowed_ops;
+        let base_revision = input.base_revision;
+        // XLSX ops (set_cell / set_formula / apply_cells on the restricted
+        // Node engine) always run as a controlled transaction: derive the
+        // selection scope from the batch when the caller did not pass one, so
+        // the same scope/precheck path as the UI applies.
+        let xlsx_batch = ops.iter().all(|op| {
+            matches!(
+                op.kind,
+                DocOpKind::SetCell { .. }
+                    | DocOpKind::SetFormula { .. }
+                    | DocOpKind::ApplyCells { .. }
+            )
+        });
+        if xlsx_batch && inspect.format == harness_workspace::documents::DocumentFormat::Xlsx {
+            if selection.is_none() {
+                if let Some(derived) = derive_xlsx_selection(&ops) {
+                    selection = Some(derived);
+                }
+            }
+        }
         // Submit the whole batch in one store transaction: validation failures
         // leave the session untouched instead of staging a partial prefix.
+        if selection.is_some() || expected_digest.is_some() || allowed_ops.is_some() {
+            for op in &mut ops {
+                if op.base_revision.is_empty() {
+                    op.base_revision = base_revision.clone();
+                }
+            }
+            let store = self.documents.clone();
+            let doc_id = doc_id.clone();
+            let request = TxnRequest {
+                ops,
+                actions: Vec::new(),
+                base_revision: Some(base_revision),
+                selection,
+                client_id: None,
+                source: Some("agent".into()),
+                backend: None,
+                expected_digest,
+                allowed_ops,
+            };
+            let committed = match store.transaction(&doc_id, request).await {
+                Ok(result) => result,
+                Err(error) => return doc_error(error),
+            };
+            if committed.snapshot.dirty {
+                let absolute = self.documents.absolute(&committed.snapshot.path);
+                crate::session::checkpoint::before_change(&absolute).await;
+            }
+            let mut value = summary(&committed.snapshot);
+            value["staged_ops"] = json!(committed.snapshot.staged_ops.len());
+            value["ops_submitted"] = json!(ops_len);
+            value["replayed"] = json!(committed.replayed);
+            value["candidate"] = json!(committed.result);
+            return tool_json(value);
+        }
         let store = self.documents.clone();
-        let doc_id = input.doc_id.clone();
         let snapshot = match blocking_doc(move || store.apply(&doc_id, ops, None)).await {
             Ok(snapshot) => snapshot,
             Err(error) => return error,
@@ -768,10 +1082,14 @@ impl Tool for DocSaveTool {
             Err(error) => return doc_error(error),
         };
         let absolute = store.absolute(&path);
-        if store.snapshot(&doc_id, None).is_ok_and(|snapshot| snapshot.dirty) {
+        if store
+            .snapshot(&doc_id, None)
+            .is_ok_and(|snapshot| snapshot.dirty)
+        {
             crate::session::checkpoint::before_change(&absolute).await;
         }
-        match blocking_doc(move || store.save(&doc_id, None, input.view_revision.as_deref())).await {
+        match blocking_doc(move || store.save(&doc_id, None, input.view_revision.as_deref())).await
+        {
             Ok(snapshot) => {
                 if let Ok(bytes) = tokio::fs::read(&absolute).await {
                     crate::session::checkpoint::after_change(&absolute, &bytes);
@@ -914,13 +1232,94 @@ impl Tool for DocReloadTool {
     }
 }
 
-/// Registers the seven document tools on `registry`. Called only when a
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectInput {
+    #[serde(default)]
+    doc_id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+pub struct DocInspectTool {
+    documents: Arc<DocumentStore>,
+}
+
+impl DocInspectTool {
+    pub fn new(documents: Arc<DocumentStore>) -> Self {
+        Self { documents }
+    }
+}
+
+#[async_trait]
+impl Tool for DocInspectTool {
+    fn name(&self) -> &str {
+        "doc_inspect"
+    }
+
+    fn description(&self) -> &str {
+        "Inspect a document session (by doc_id) or a workspace path before editing: returns the \
+         write backend (rust|node), capability table (allowed/unsupported ops with reasons), \
+         read-only reason, engine availability, pending candidates, version history and \
+         undo/redo availability. The web UI and the agent share the same session state."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "doc_id": { "type": "string", "description": "Open document session id." },
+                "path": { "type": "string", "description": "Workspace-relative path to inspect without opening." }
+            }
+        })
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn access(&self, input: &Value) -> scheduling::Access {
+        if let Some(doc_id) = input["doc_id"].as_str() {
+            return doc_access(&self.documents, doc_id);
+        }
+        if let Some(path) = input["path"].as_str() {
+            return file_access_for(&self.documents, &absolute_for(&self.documents, path));
+        }
+        root_access(&self.documents)
+    }
+
+    async fn run(&self, input: Value) -> ToolOutput {
+        let input: InspectInput = parse_input!(input);
+        if input.doc_id.is_none() && input.path.is_none() {
+            return ToolOutput::error("doc_inspect requires doc_id or path");
+        }
+        let path = match input.path.as_deref() {
+            Some(path) => match relative_path(&self.documents, path) {
+                Ok(path) => Some(path),
+                Err(error) => return error,
+            },
+            None => None,
+        };
+        let store = self.documents.clone();
+        let doc_id = input.doc_id;
+        match blocking_doc(move || store.inspect_doc(doc_id.as_deref(), path.as_deref(), None))
+            .await
+        {
+            Ok(result) => tool_json(json!(result)),
+            Err(error) => error,
+        }
+    }
+}
+
+/// Registers the document tools on `registry`. Called only when a
 /// `DocumentStore` has been injected, so headless/CLI registries stay unchanged.
 pub fn register(registry: &mut super::ToolRegistry, documents: Arc<DocumentStore>) {
     registry.register(DocOpenTool::new(documents.clone()));
     registry.register(DocListTool::new(documents.clone()));
     registry.register(DocReadTool::new(documents.clone()));
     registry.register(DocApplyTool::new(documents.clone()));
+    registry.register(DocInspectTool::new(documents.clone()));
     registry.register(DocSaveTool::new(documents.clone()));
     registry.register(DocSaveAsTool::new(documents.clone()));
     registry.register(DocReloadTool::new(documents));
@@ -956,11 +1355,17 @@ mod tests {
     }
 
     fn package(part: &str, xml: &str) -> Vec<u8> {
+        package_parts(&[(part, xml)])
+    }
+
+    fn package_parts(parts: &[(&str, &str)]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        writer
-            .start_file(part, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(xml.as_bytes()).unwrap();
+        for &(part, xml) in parts {
+            writer
+                .start_file(part, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(xml.as_bytes()).unwrap();
+        }
         writer.finish().unwrap().into_inner()
     }
 
@@ -982,9 +1387,7 @@ mod tests {
         assert!(registry.get("doc_discard").is_none());
         assert!(registry.get("doc_resolve").is_none());
 
-        let open = registry
-            .run("doc_open", json!({"path": "note.txt"}))
-            .await;
+        let open = registry.run("doc_open", json!({"path": "note.txt"})).await;
         assert!(!open.is_error, "{}", open.content);
         let opened = parse(&open);
         let doc_id = opened["doc_id"].as_str().unwrap().to_string();
@@ -1162,7 +1565,11 @@ mod tests {
             )
             .await;
         assert!(write.is_error);
-        assert!(write.content.contains("doc_read") && write.content.contains("document session"), "{}", write.content);
+        assert!(
+            write.content.contains("doc_read") && write.content.contains("document session"),
+            "{}",
+            write.content
+        );
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "hello");
 
         let edit = registry
@@ -1286,8 +1693,14 @@ mod tests {
         let _ = files;
 
         // docm is read-only preview: opening it as a document session is refused.
-        std::fs::write(dir.path().join("macro.docm"), package("word/document.xml", docx_xml)).unwrap();
-        let read_only = registry.run("doc_open", json!({"path": "macro.docm"})).await;
+        std::fs::write(
+            dir.path().join("macro.docm"),
+            package("word/document.xml", docx_xml),
+        )
+        .unwrap();
+        let read_only = registry
+            .run("doc_open", json!({"path": "macro.docm"}))
+            .await;
         assert!(read_only.is_error);
         assert_eq!(parse(&read_only)["code"], "unsupported_format");
     }
@@ -1366,7 +1779,10 @@ mod tests {
         assert_eq!(staged[0].op_id, "batch-1");
         assert_eq!(staged[0].base_revision, base);
         assert_eq!(staged[1].op_id, "batch-2");
-        assert_eq!(staged[1].base_revision, harness_workspace::files::digest(b"first"));
+        assert_eq!(
+            staged[1].base_revision,
+            harness_workspace::files::digest(b"first")
+        );
     }
 
     #[tokio::test]
@@ -1379,7 +1795,10 @@ mod tests {
         )
         .unwrap();
         let opened = parse(&registry.run("doc_open", json!({"path": "doc.docx"})).await);
-        let block_id = opened["blocks_preview"][0]["block_id"].as_str().unwrap().to_string();
+        let block_id = opened["blocks_preview"][0]["block_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(block_id.starts_with("p-"));
         let applied = registry
             .run(
@@ -1398,14 +1817,22 @@ mod tests {
             )
             .await;
         assert!(!applied.is_error, "{}", applied.content);
-        let read = parse(&registry.run("doc_read", json!({"doc_id": opened["doc_id"]})).await);
+        let read = parse(
+            &registry
+                .run("doc_read", json!({"doc_id": opened["doc_id"]}))
+                .await,
+        );
         assert_eq!(read["blocks"][1]["text"], "inserted");
         assert_eq!(read["blocks"][1]["style"], "Heading1");
 
         let xlsx_xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
         std::fs::write(
             dir.path().join("book.xlsx"),
-            package("xl/worksheets/sheet1.xml", xlsx_xml),
+            package_parts(&[
+                ("xl/workbook.xml", r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+                ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+                ("xl/worksheets/sheet1.xml", xlsx_xml),
+            ]),
         )
         .unwrap();
         let book = parse(&registry.run("doc_open", json!({"path": "book.xlsx"})).await);
@@ -1438,9 +1865,16 @@ mod tests {
         assert!(!saved.is_error, "{}", saved.content);
         let snapshot = _store.open("book.xlsx", None).unwrap();
         let blocks = snapshot.blocks.unwrap();
-        assert!(blocks.iter().any(|block| block.cell.as_deref() == Some("B2") && block.text == "2.5"));
-        assert!(blocks
-            .iter()
-            .any(|block| block.cell.as_deref() == Some("C1") && block.formula.as_deref() == Some("A1*2")));
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.cell.as_deref() == Some("B2") && block.text == "2.5")
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.cell.as_deref() == Some("C1")
+                    && block.formula.as_deref() == Some("A1*2"))
+        );
     }
 }

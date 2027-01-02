@@ -1,12 +1,15 @@
 //! Compaction: before the conversation outgrows the model's context window,
 //! the model summarizes it, and a short handoff replaces the history.
 //!
-//! - this file: when to compact, and swapping the history
+//! - this file: triggers and lifecycle
+//! - plan.rs and install.rs: choose and commit a history boundary
 //! - `summary.rs`: the summarization request, which reuses the prompt cache
 //! - `handoff.rs`: what replaces the history, and how much of it
 //! - `size.rs`: token estimates
 
 mod handoff;
+mod install;
+mod plan;
 mod size;
 mod summary;
 
@@ -77,10 +80,6 @@ impl Compaction {
 /// than `max_tokens` of the context window for the response, plus this
 /// share of the window for what the token estimate misses.
 const MARGIN_PERCENT: u64 = 5;
-/// DeepSeek sessions are compacted well below the provider's hard window,
-/// but later while the cache makes the growing prefix cheap to send.
-const DEEPSEEK_COLD: u64 = 160_000;
-const DEEPSEEK_WARM: u64 = 240_000;
 /// Fewer messages than this since the last compaction means something
 /// refills the context about as fast as compaction frees it.
 const QUICK_REFILL: usize = 8;
@@ -95,8 +94,6 @@ pub(super) enum Due {
     Window,
     /// The provider said that a request did not fit.
     Overflow,
-    /// It fits, but going on this way costs more than starting shorter.
-    Early,
 }
 
 impl Due {
@@ -104,7 +101,6 @@ impl Due {
         match self {
             Due::Window => "window",
             Due::Overflow => "overflow",
-            Due::Early => "deepseek_long_context",
         }
     }
 }
@@ -112,7 +108,6 @@ impl Due {
 /// How automatic compaction went in the running turn.
 #[derive(Default)]
 pub(super) struct TurnState {
-    no_early: bool,
     failed: bool,
     quick_refills: u32,
 }
@@ -143,12 +138,6 @@ fn context_limit(window: u64, max_tokens: u64) -> u64 {
     window
         .saturating_sub(max_tokens + window / 100 * MARGIN_PERCENT)
         .max(window / 2)
-}
-
-fn early_threshold(usage: Usage) -> u64 {
-    let warm = usage.input_tokens > 0
-        && usage.cache_read_tokens >= usage.input_tokens - usage.input_tokens / 5;
-    if warm { DEEPSEEK_WARM } else { DEEPSEEK_COLD }
 }
 
 impl Agent {
@@ -182,37 +171,8 @@ impl Agent {
     }
 
     /// Whether to compact before a request of about `size` tokens.
-    pub(super) fn compaction_due(
-        &self,
-        state: &TurnState,
-        size: u64,
-        phases: &mut Value,
-    ) -> Option<Due> {
-        if size >= self.context_limit() {
-            return Some(Due::Window);
-        }
-        if state.no_early
-            || !crate::llm::config::is_deepseek(self.model())
-            || size < DEEPSEEK_COLD
-            || self.messages.len() < 12
-        {
-            return None;
-        }
-        // The estimate may count thousands of reasoning tokens that the
-        // gateway won't receive back: only a measured request counts.
-        self.context?;
-        let usage = self.last_request.as_ref()?.usage?;
-        let threshold = early_threshold(usage);
-        phases["checkpoint_threshold"] = json!(threshold);
-        phases["checkpoint_input_tokens"] = json!(usage.input_tokens);
-        if usage.input_tokens >= threshold {
-            return Some(Due::Early);
-        }
-        phases["checkpoint_deferred"] = json!(match threshold {
-            DEEPSEEK_WARM => "warm_cache",
-            _ => "input_below_threshold",
-        });
-        None
+    pub(super) fn compaction_due(&self, size: u64) -> Option<Due> {
+        (size >= self.context_limit()).then_some(Due::Window)
     }
 
     /// Compacts the conversation now (`/compact`), outside a turn. `focus`
@@ -226,7 +186,7 @@ impl Agent {
         self.settle();
         let auxiliary = self.auxiliary(None);
         let outcome = self
-            .compact_history("manual", focus, &auxiliary, observer)
+            .compact_history(None, focus, &auxiliary, observer)
             .await?;
         if matches!(outcome, Outcome::Nothing) {
             observer.on_compact_unneeded();
@@ -251,9 +211,6 @@ impl Agent {
         let spent = phases["compact_ms"].as_u64().unwrap_or_default();
         phases["compact_ms"] = json!(spent + started.elapsed().as_millis() as u64);
         phases["compact_applied"] = json!(matches!(relief, Ok(Relief::Compacted)));
-        if !matches!(relief, Ok(Relief::Compacted)) {
-            state.no_early = true;
-        }
         relief
     }
 
@@ -265,26 +222,24 @@ impl Agent {
         observer: &mut dyn Observer,
     ) -> Result<Relief> {
         let limit = self.context_limit();
-        if due != Due::Early {
-            // Don't pay for a summary that cannot help.
-            let kept = self.base_size(&offered.tools)
-                + size::messages(&self.messages[self.messages.len() - self.pending()..]);
-            if kept >= limit {
-                bail!(
-                    "the system prompt, tools and new message take about {kept} tokens, over the {limit} a request \
+        // Don't pay for a summary that cannot help.
+        let kept = self.base_size(&offered.tools)
+            + size::messages(&self.messages[self.messages.len() - self.pending()..]);
+        if kept >= limit {
+            bail!(
+                "the system prompt, tools and new message take about {kept} tokens, over the {limit} a request \
                      may carry; send less at once"
-                );
-            }
-            if state.quick_refills >= MAX_QUICK_REFILLS {
-                bail!(
-                    "the context filled up again right after each of the last {MAX_QUICK_REFILLS} compactions; \
+            );
+        }
+        if state.quick_refills >= MAX_QUICK_REFILLS {
+            bail!(
+                "the context filled up again right after each of the last {MAX_QUICK_REFILLS} compactions; \
                      something the turn reads is too large for the context window"
-                );
-            }
+            );
         }
         let auxiliary = self.auxiliary(Some(offered));
         let replaced = match self
-            .compact_history("auto", None, &auxiliary, observer)
+            .compact_history(Some(due), None, &auxiliary, observer)
             .await
         {
             Ok(Outcome::Compacted(replaced)) => replaced,
@@ -325,17 +280,15 @@ impl Agent {
     /// summary is in, so failing or cancelling leaves it as it was.
     async fn compact_history(
         &mut self,
-        trigger: &str,
+        due: Option<Due>,
         focus: Option<&str>,
         auxiliary: &RequestPrefix,
         observer: &mut dyn Observer,
     ) -> Result<Outcome> {
-        let pending = self.pending();
-        let count = self.messages.len() - pending;
-        // Summarizing a summary only loses detail.
-        if count == 0 || (count == 1 && is_compacted(&self.messages[0])) {
+        let Some(plan) = self.plan_compaction(due, &auxiliary.tools) else {
             return Ok(Outcome::Nothing);
-        }
+        };
+        let trigger = if due.is_some() { "auto" } else { "manual" };
         let outcome = self
             .hooks
             .pre_compact(trigger, focus.unwrap_or_default(), self.client.spec())
@@ -364,19 +317,12 @@ impl Agent {
         };
         observer.on_compact_start_at(at);
         let summary = self
-            .summarize(
-                &self.messages[..count],
-                focus,
-                auxiliary,
-                observer,
-                &mut report,
-            )
+            .summarize(plan, focus, auxiliary, observer, &mut report)
             .await?;
         report.duration_ms = started.elapsed().as_millis() as u64;
-        let in_progress = trigger == "auto" && pending == 0;
-        let content = self.handoff(count, &summary, in_progress, &auxiliary.tools);
+        let content = self.handoff(plan.cut, &summary, plan.resume, &auxiliary.tools);
 
-        self.replace_history(count, content);
+        self.replace_history(plan.cut, content);
         report.after = self.context_size(&auxiliary.tools);
         self.active_compaction = Some(report.clone());
         // A long follow-up request should not have to complete before the
@@ -397,61 +343,7 @@ impl Agent {
             .post_compact(trigger, &summary, self.client.spec())
             .await;
         super::show_notices(&outcome, observer);
-        Ok(Outcome::Compacted(count))
-    }
-
-    /// Puts `content` in place of the first `count` messages, which move to
-    /// the archive, and resets what referred to them.
-    fn replace_history(&mut self, count: usize, content: Vec<Value>) {
-        let loaded = super::deferred::loaded(&self.messages[..count]);
-        let rest = self.messages.split_off(count);
-        // Only a prompt not answered yet can still be rewound to.
-        if self.checkpoints {
-            self.history.rebase((!rest.is_empty()).then_some(count), 1);
-        }
-        let base = self.archived_messages.len();
-        if let Some(previous) = self.active_compaction.take() {
-            previous.attach(&mut self.messages);
-        }
-        self.archived_messages.append(&mut self.messages);
-        for ((m, b), body) in self.full_results.drain() {
-            self.archived_messages[base + m].content[b]["content"] = body;
-        }
-        self.trimmed_to = 0;
-        self.read_cache.get_mut().unwrap().clear();
-        if let Some(files) = self.tools.files() {
-            files.forget_notes();
-        }
-        self.messages.push(Message::user(content));
-        // The deferred tools, and those loaded, went with the history.
-        if let Some(notice) = self.sync_tool_search(&loaded) {
-            self.messages[0].content.push(notice);
-        }
-        // So did what the model was told. A turn under way has no later
-        // prompt to carry it.
-        self.told_mode = None;
-        self.told_advisor = None;
-        let told = [self.mode_notice(), self.advisor_notice()];
-        self.messages[0].content.extend(
-            told.into_iter()
-                .flatten()
-                .map(|text| json!({"type": "text", "text": text})),
-        );
-        self.messages.extend(rest);
-        self.saved_prefix = 0;
-        self.context = None;
-        self.session_start = Some("compact");
-        // The system prompt and tools are still cached; the size is not of
-        // this history.
-        if let Some(last) = &mut self.last_request {
-            last.usage = None;
-        }
-        // The running turn now starts after the summary; if the summary took
-        // in the turn's own prompt, it has none to remove after an error.
-        if self.turn_start.is_some() {
-            self.turn_start = Some(1);
-            self.turn_compacted |= self.messages.len() == 1;
-        }
+        Ok(Outcome::Compacted(plan.cut))
     }
 }
 

@@ -14,7 +14,10 @@ pub struct WriteTool {
 
 impl WriteTool {
     pub fn new(files: FileTracker) -> Self {
-        Self { files, documents: None }
+        Self {
+            files,
+            documents: None,
+        }
     }
 
     pub fn new_with_documents(
@@ -117,8 +120,12 @@ impl Tool for WriteTool {
         }
         crate::session::checkpoint::after_change(path, input.content.as_bytes());
         // The model knows the new contents, so further writes are allowed.
-        self.files
-            .record_written(path, input.content.as_bytes(), true);
+        self.files.record_written(
+            path,
+            before.as_deref().unwrap_or_default(),
+            &input.content,
+            true,
+        );
 
         let verb = if before.is_some() {
             "Updated"

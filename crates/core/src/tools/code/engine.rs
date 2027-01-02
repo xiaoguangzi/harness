@@ -35,6 +35,7 @@ pub(super) struct Call {
     pub id: u64,
     pub name: String,
     pub input: Json,
+    pub selection: Option<Vec<usize>>,
 }
 
 /// The result of the call `id`: its text, which is its error unless `ok`,
@@ -527,13 +528,15 @@ fn install<'js>(ctx: &Ctx<'js>, tools: &[Callable], state: &State) -> rquickjs::
     let next = Cell::new(0u64);
     let send = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, name: String, input: String| -> rquickjs::Result<f64> {
+        move |ctx: Ctx<'js>, name: String, input: String, media: String| -> rquickjs::Result<f64> {
             let input = serde_json::from_str(&input).map_err(|e| {
                 let message = format!(
                     "the input of {name} is not valid JSON text (half of a character, say): {e}"
                 );
                 rquickjs::Exception::throw_message(&ctx, &message)
             })?;
+            let selection = serde_json::from_str(&media)
+                .map_err(|_| rquickjs::Exception::throw_message(&ctx, "invalid media selection"))?;
             let id = next.get() + 1;
             next.set(id);
             let calls = calls.borrow();
@@ -548,7 +551,12 @@ fn install<'js>(ctx: &Ctx<'js>, tools: &[Callable], state: &State) -> rquickjs::
             if let Some(limit) = &limit {
                 limit.waiting();
             }
-            let sent = calls.blocking_send(Call { id, name, input });
+            let sent = calls.blocking_send(Call {
+                id,
+                name,
+                input,
+                selection,
+            });
             if let Some(limit) = &limit {
                 limit.resumed();
             }
@@ -692,6 +700,12 @@ mod tests {
             });
             let end = loop {
                 if let Ok(call) = made.try_recv() {
+                    if call.input["path"] == "explicit.png" {
+                        assert_eq!(call.selection, Some(vec![1, 3]));
+                    }
+                    if call.input["path"] == "hidden.png" {
+                        assert_eq!(call.selection, Some(vec![]));
+                    }
                     let command = call.input["command"]
                         .as_str()
                         .unwrap_or(&call.name)
@@ -731,6 +745,19 @@ mod tests {
         let (text, end, _) = run(scripts);
         assert_eq!(end, End::Done, "{text}");
         text
+    }
+
+    #[test]
+    fn media_selection_is_explicit_and_per_invocation() {
+        let (_, end, commands) = run(&[
+            r#"await tools.read("hidden.png"); await showMedia("read",{path:"explicit.png"},[1,3]);"#,
+        ]);
+        assert_eq!(end, End::Done);
+        assert_eq!(commands, ["read", "read"]);
+        assert!(matches!(
+            run(&[r#"await showMedia("read",{path:"a"},[0])"#]).1,
+            End::Threw(_)
+        ));
     }
 
     #[test]

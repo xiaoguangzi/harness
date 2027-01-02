@@ -9,8 +9,9 @@ pub mod bash;
 pub mod code;
 pub mod mode;
 pub mod ssh;
-pub use mode::{BrowserMode, ToolMode};
+pub use mode::BrowserMode;
 mod edit;
+mod file_focus;
 pub mod fork;
 mod glob;
 mod grep;
@@ -25,9 +26,8 @@ pub use harness_workspace::workdir;
 pub mod deepseek;
 pub mod documents;
 pub mod install_skill;
+pub(crate) mod media;
 pub mod question;
-#[allow(dead_code)] // `todo_write` isn't registered; see `with_defaults`
-pub mod todo;
 pub mod tool_search;
 mod wait;
 pub mod web_fetch;
@@ -42,11 +42,10 @@ pub use read::ReadTool;
 pub(crate) use read::number_lines;
 pub use shells::{BashOutputTool, KillShellTool};
 #[allow(unused_imports)]
-pub use todo::TodoTool;
 pub use wait::WaitTasksTool;
 pub use write::WriteTool;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -247,7 +246,6 @@ pub struct ToolRegistry {
     multimodal: bool,
     /// Shared document sessions, when the host server has a workspace.
     documents: Option<Arc<harness_workspace::documents::DocumentStore>>,
-    mode: Option<ToolMode>,
 }
 
 impl Default for ToolRegistry {
@@ -257,22 +255,11 @@ impl Default for ToolRegistry {
             files: None,
             multimodal: true,
             documents: None,
-            mode: None,
         }
     }
 }
 
 impl ToolRegistry {
-    pub fn mode(&self) -> Option<ToolMode> {
-        self.mode
-    }
-
-    /// Filters the registry and rebuilds Code Mode from the remaining tools.
-    pub fn set_mode(&mut self, mode: ToolMode) {
-        self.retain(|tool| mode.allows(tool.name()));
-        self.mode = Some(mode);
-    }
-
     pub fn new() -> Self {
         Self::default()
     }
@@ -291,9 +278,6 @@ impl ToolRegistry {
         registry.register(question::AskUserQuestionTool);
         registry.register(GrepTool);
         registry.register(GlobTool);
-        // `todo_write` is off: current models plan well enough without it. The tool, its
-        // rendering and its compaction handling stay, so re-enabling it is this one line.
-        // registry.register(TodoTool);
         registry.register(ReadTool::new(files.clone()));
         registry.register(EditTool::new(files.clone()));
         registry.register(WriteTool::new(files.clone()));
@@ -369,10 +353,16 @@ impl ToolRegistry {
         self.documents = Some(documents.clone());
         let files = self.files.clone().unwrap_or_default();
         if self.get("edit").is_some() {
-            self.register(EditTool::new_with_documents(files.clone(), documents.clone()));
+            self.register(EditTool::new_with_documents(
+                files.clone(),
+                documents.clone(),
+            ));
         }
         if self.get("write").is_some() {
-            self.register(WriteTool::new_with_documents(files.clone(), documents.clone()));
+            self.register(WriteTool::new_with_documents(
+                files.clone(),
+                documents.clone(),
+            ));
         }
         if self.get(office_author::NAME).is_some() {
             self.register(office_author::OfficeTool::with_optional_documents(
@@ -513,7 +503,11 @@ impl ToolRegistry {
         let Some(tool) = self.tools.get(name) else {
             return ToolOutput::error(format!("Unknown tool: {name}"));
         };
-        crate::runtime::dispatch(tool.as_ref(), input).await
+        let mut output = crate::runtime::dispatch(tool.as_ref(), input).await;
+        if name != code::NAME && name != office_author::NAME {
+            media::prepare(&mut output.images, false).await;
+        }
+        output
     }
 
     /// The file keys a call of `name` with `input` writes, for holding
@@ -616,15 +610,17 @@ impl Stamp {
         Some(Self::from_bytes(&meta, contents.as_deref()))
     }
 
-    fn from_bytes(meta: &std::fs::Metadata, contents: Option<&[u8]>) -> Self {
+    fn content_hash(bytes: &[u8]) -> u64 {
         use std::hash::Hasher;
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(bytes);
+        hasher.finish()
+    }
+
+    fn from_bytes(meta: &std::fs::Metadata, contents: Option<&[u8]>) -> Self {
         let hash = contents
             .filter(|_| meta.len() <= HASHED_BYTES)
-            .map(|bytes| {
-                let mut hasher = std::hash::DefaultHasher::new();
-                hasher.write(bytes);
-                hasher.finish()
-            });
+            .map(Self::content_hash);
         Self::new(meta, hash)
     }
 
@@ -647,7 +643,7 @@ struct Seen {
     files: HashMap<PathBuf, SeenFile>,
     counter: u64,
     /// The `AGENTS.md` files of subdirectories the model was shown.
-    notes: HashSet<PathBuf>,
+    notes: HashMap<PathBuf, (PathBuf, String)>,
 }
 
 struct SeenFile {
@@ -658,6 +654,8 @@ struct SeenFile {
     whole: bool,
     /// Inclusive, merged ranges shown for this exact version.
     pages: Vec<(usize, usize)>,
+    // Recent reads and edits for compaction, independent of write permissions.
+    focus: Vec<(usize, usize)>,
 }
 
 impl FileTracker {
@@ -701,6 +699,15 @@ impl FileTracker {
         self.record_seen(path, false);
     }
 
+    pub(crate) fn record_excerpt(&self, path: &Path, start: usize, end: usize, total: usize) {
+        self.remember(
+            path,
+            Stamp::of(path),
+            false,
+            Some((start, end.min(total), total)),
+        );
+    }
+
     fn record_seen(&self, path: &Path, whole: bool) {
         self.remember(path, Stamp::of(path), whole, None);
     }
@@ -721,11 +728,17 @@ impl FileTracker {
             at,
             whole,
             pages: Vec::new(),
+            focus: Vec::new(),
         });
         if stamp.is_none() || stamp != file.stamp {
             file.stamp = stamp;
             file.whole = false;
             file.pages.clear();
+            file.focus.clear();
+        }
+        if let Some((start, end, _)) = page {
+            file.focus.insert(0, (start, end));
+            file.focus.truncate(file_focus::MAX_RANGES);
         }
         file.at = at;
         file.whole |= whole;
@@ -752,11 +765,36 @@ impl FileTracker {
 
     /// Use the bytes we wrote, without rereading the file or crediting a
     /// concurrent external replacement as our own.
-    fn record_written(&self, path: &Path, bytes: &[u8], whole: bool) {
+    fn record_written(&self, path: &Path, before: &str, after: &str, whole: bool) {
         let stamp = std::fs::metadata(path)
             .ok()
-            .map(|m| Stamp::from_bytes(&m, Some(bytes)));
+            .map(|m| Stamp::from_bytes(&m, Some(after.as_bytes())));
+        let ranges =
+            file_focus::after_write(before, after, self.focus_ranges(path, before.as_bytes()));
         self.remember(path, stamp, whole, None);
+        let key = Self::key(path);
+        if let Some(file) = self.seen.lock().unwrap().files.get_mut(&key)
+            && file.stamp == stamp
+        {
+            file.focus = ranges;
+        }
+    }
+
+    pub(crate) fn focus_ranges(&self, path: &Path, bytes: &[u8]) -> Vec<(usize, usize)> {
+        let key = Self::key(path);
+        let seen = self.seen.lock().unwrap();
+        let Some(file) = seen.files.get(&key) else {
+            return Vec::new();
+        };
+        // A stale line number is not evidence of what was read.
+        if let Some(stamp) = file.stamp
+            && stamp.len == bytes.len() as u64
+            && stamp.hash.is_some()
+            && Some(Stamp::content_hash(bytes)) == stamp.hash
+        {
+            return file.focus.clone();
+        }
+        Vec::new()
     }
 
     /// The `n` files recorded most recently, most recent first, as
@@ -787,7 +825,7 @@ impl FileTracker {
         self.seen.lock().unwrap().notes.clear();
     }
 
-    /// The `AGENTS.md` files of the directories between `root` (whose own
+    /// The instruction files of the directories between `root` (whose own
     /// is in the system prompt) and `file` that the model was not shown
     /// yet, outermost first; they count as shown from now on.
     pub fn new_notes(&self, root: &Path, file: &Path) -> Vec<PathBuf> {
@@ -807,15 +845,20 @@ impl FileTracker {
             .filter(|d| !d.as_os_str().is_empty())
             .map(|d| root.join(d))
             .collect();
-        let mut seen = self.seen.lock().unwrap();
         let mut notes = Vec::new();
         for dir in dirs.into_iter().rev() {
-            let note = dir.join("AGENTS.md");
-            if note.is_file() && !seen.notes.contains(&note) {
-                if mark {
-                    seen.notes.insert(note.clone());
+            let selected = crate::prompt::instructions::lazy(&dir);
+            let mut seen = self.seen.lock().unwrap();
+            if let Some((note, text)) = selected {
+                let signature = (note.clone(), text);
+                if seen.notes.get(&dir) != Some(&signature) {
+                    if mark {
+                        seen.notes.insert(dir, signature);
+                    }
+                    notes.push(note);
                 }
-                notes.push(note);
+            } else if mark {
+                seen.notes.remove(&dir);
             }
         }
         notes
@@ -882,13 +925,11 @@ impl FileTracker {
                 path.display()
             )),
             Some(seen) if now.is_none() || seen.stamp != now => {
-                scheduling::record_conflict(
-                    Some(&Self::key(path)),
-                    &crate::runtime::requester(),
-                );
+                scheduling::record_conflict(Some(&Self::key(path)), &crate::runtime::requester());
                 Err(format!(
                     "{} changed since it was last read (another agent, a command or the user may have \
-                     changed it); read it again before changing it", path.display()
+                     changed it); read it again before changing it",
+                    path.display()
                 ))
             }
             Some(seen) if !seen.whole => Err(format!(

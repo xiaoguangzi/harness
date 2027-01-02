@@ -15,7 +15,10 @@ pub struct EditTool {
 
 impl EditTool {
     pub fn new(files: FileTracker) -> Self {
-        Self { files, documents: None }
+        Self {
+            files,
+            documents: None,
+        }
     }
 
     pub fn new_with_documents(
@@ -203,7 +206,7 @@ impl Tool for EditTool {
         }
         crate::session::checkpoint::after_change(path, after.as_bytes());
         self.files
-            .record_written(path, after.as_bytes(), whole || old == before);
+            .record_written(path, &before, &after, whole || old == before);
 
         let line = before[..before.find(&old).unwrap_or(0)]
             .matches('\n')

@@ -2,6 +2,7 @@
 //! results back, and repeat until the model ends its turn.
 
 mod calls;
+pub(crate) use calls::AdvisorTool;
 mod compact;
 mod deferred;
 mod fold;
@@ -42,67 +43,6 @@ the user to approve. Don't change files or run commands that change things; such
 turns plan mode off.</permission-mode>";
 const PLAN_OFF: &str = "<permission-mode>Plan mode is off: you may change things now, such as carrying out the plan \
 the user approved.</permission-mode>";
-/// Tells the model it can consult the advisor, and when: the guidance
-/// Anthropic's advisor tool docs give for coding work, where models left to
-/// the tool's own description call it too seldom (see [`advisor_guidance`]).
-pub const ADVISOR_START: &str = "<advisor>";
-const ADVISOR_ON: &str = "<advisor>You have access to an `advisor` tool backed by a stronger reviewer model. It takes \
-no parameters: when you call it, your entire conversation history is forwarded, so it sees the task, every tool call \
-you've made and every result you've seen.
-
-Call the advisor before substantive work: before writing, before committing to an interpretation, before building on \
-an assumption. If the task needs orientation first (finding files, seeing what's there), do that, then call it. \
-Orientation is not substantive work; writing, editing and declaring an answer are. Also call it when you believe the \
-task is complete (make your deliverable durable first: write the file, commit the change), when stuck (errors \
-recurring, an approach not converging, results that don't fit), and when considering a change of approach. On tasks \
-longer than a few steps, call it at least once before committing to an approach and once before declaring done; on \
-short reactive tasks where the next action follows from the output you just read, you don't need to.
-
-Give the advice serious weight. If you follow a step and it fails empirically, or you have primary-source evidence \
-that contradicts a specific claim, adapt. If what you found points one way and the advisor another, don't silently \
-switch: surface the conflict in one more advisor call.</advisor>";
-/// The docs' block for Haiku on coding work, in place of [`ADVISOR_ON`]:
-/// it applies the default guidance too conservatively there.
-const ADVISOR_HAIKU: &str = "<advisor>You have access to an `advisor` tool backed by a stronger reviewer model. It takes \
-no parameters: when you call it, your entire conversation history is forwarded, so it sees the task, every tool call \
-you've made and every result you've seen.
-
-Call the advisor before substantive work: before writing, before committing to an interpretation, before building on \
-an assumption. If the task needs orientation first (finding files, seeing what's there), do that, then call it. \
-Orientation is not substantive work; writing, editing and declaring an answer are. Also call it when you believe the \
-task is complete (make your deliverable durable first), when stuck, and when considering a change of approach.
-
-Give the advice serious weight. If you follow a step and it fails empirically, or you have primary-source evidence \
-that contradicts a specific claim, adapt. If what you found points one way and the advisor another, don't silently \
-switch: surface the conflict in one more advisor call.
-
-Call the advisor for design, architecture and risk questions where you won't touch a file. If your response would be \
-analysis or a recommendation with no other tool calls, call it first.
-
-Hard rule: your first edit, write or state-changing bash call on a task must be preceded by an advisor call in the \
-same or an earlier turn. Read-only orientation commands (ls, cat, grep, find) are not state-changing. This is a \
-checkpoint, not a difficulty judgment. It applies to one-line edits too.</advisor>";
-const ADVISOR_OFF: &str =
-    "<advisor>The advisor is off now: the `advisor` tool is no longer available.</advisor>";
-
-/// What the model `spec` is told when it has the advisor, as Anthropic's
-/// advisor docs suggest for coding work: Sonnet the suggested blocks, Haiku
-/// its own; Opus calls it at a fitting rate without them (the docs advise
-/// against adding any by default), and Fable, which only Fable advises,
-/// is taken to as well.
-fn advisor_guidance(spec: &str) -> Option<&'static str> {
-    let model = spec.rsplit('/').next().unwrap_or(spec).to_ascii_lowercase();
-    if model.contains("haiku") {
-        Some(ADVISOR_HAIKU)
-    } else if ["opus", "fable", "mythos"]
-        .iter()
-        .any(|m| model.contains(m))
-    {
-        None
-    } else {
-        Some(ADVISOR_ON)
-    }
-}
 /// Starts the block that tells the model when the user sent a message.
 pub const TIMESTAMP_START: &str = "<timestamp>";
 /// How the snapshot of the git repository a session starts with begins.
@@ -112,8 +52,36 @@ const SIDE_QUESTION: &str = "A side question from the user, about the conversati
 you already know, without calling any tools; neither the question nor your answer is kept in the conversation, so \
 don't start or plan any work.";
 
+/// Read-only view of the conversation at a save boundary. Subagent snapshots
+/// only clone the tail they need instead of serializing the whole history.
+pub(crate) trait RoundSnapshot {
+    fn conversation(&self) -> Vec<Message>;
+    fn round_len(&self) -> usize;
+    fn round_tail(&self, from: usize) -> Vec<Message>;
+    /// Increments whenever the history is rewritten, truncated or restored.
+    fn round_epoch(&self) -> u64;
+}
+
 /// Gets the conversation so far, if it asks for it.
-pub(crate) type OnRound = Arc<dyn Fn(&dyn Fn() -> Vec<Message>, bool) -> Result<()> + Send + Sync>;
+pub(crate) type OnRound = Arc<dyn Fn(&dyn RoundSnapshot, bool) -> Result<()> + Send + Sync>;
+
+impl RoundSnapshot for Agent {
+    fn conversation(&self) -> Vec<Message> {
+        Agent::conversation(self)
+    }
+
+    fn round_len(&self) -> usize {
+        self.archived_messages.len() + self.messages.len()
+    }
+
+    fn round_tail(&self, from: usize) -> Vec<Message> {
+        self.conversation_from(from)
+    }
+
+    fn round_epoch(&self) -> u64 {
+        self.history_epoch
+    }
+}
 
 /// Receives progress events so the frontend decides how to display them.
 pub trait Observer: Send {
@@ -234,18 +202,18 @@ pub trait Observer: Send {
     /// A hook has something for the user: its `systemMessage`, what it
     /// blocked, or how it failed.
     fn on_hook(&mut self, _message: &str) {}
+    fn on_instructions(&mut self, _message: &str) {}
     /// Empty when no tool is waiting; otherwise the task IDs being awaited.
     fn on_waiting(&mut self, _tasks: &[String]) {}
     /// The model is about to read messages that waited in the inbox:
     /// those [`Inbox::push_message`] gave these ids.
     fn on_delivered(&mut self, _ids: &[u64]) {}
-    /// The model consults the advisor, `model`: the response pauses while
-    /// it reads the conversation.
+    /// A consultation with the advisor model has started.
     fn on_advisor_start(&mut self, _model: &str) {}
     /// The advisor answered.
     fn on_advisor_result(&mut self, _outcome: &advisor::Outcome) {}
-    /// The API refused the advisor for this model, as `reason` says; the
-    /// conversation goes on without it.
+    /// The consultation was refused, as `reason` says; the conversation
+    /// goes on without advice.
     fn on_advisor_refused(&mut self, _reason: &str) {}
 }
 
@@ -314,7 +282,6 @@ struct RequestPrefix {
 struct LastRequest {
     prefix: RequestPrefix,
     head: Option<crate::llm::trace::PromptHead>,
-    usage: Option<Usage>,
 }
 
 pub struct Agent {
@@ -334,6 +301,8 @@ pub struct Agent {
     /// History length when the running turn started; still set on the next
     /// turn only if the previous one was cancelled (its future dropped).
     turn_start: Option<usize>,
+    // The unsent suffix being prepared. Cancellation can interrupt an encoder.
+    preparing_input: Option<(usize, usize)>,
     inbox: Arc<Inbox>,
     /// Subagents this conversation started, kept for follow-ups. Their
     /// reports arrive in `inbox`.
@@ -350,6 +319,9 @@ pub struct Agent {
     /// How the next prompt is listed among the checkpoints, if not as its
     /// text.
     next_prompt: Option<String>,
+    /// Whether the running turn is `/init`, which is offered the file tools
+    /// directly so it need not reach them through a `code` script.
+    init_turn: bool,
     next_skill: Option<(
         Box<crate::extensions::skills::Skill>,
         String,
@@ -386,9 +358,8 @@ pub struct Agent {
     permissions: Arc<Permissions>,
     /// The permission mode the model was last told about, if any.
     told_mode: Option<Mode>,
-    /// What the model was last told about the advisor: the guidance for
-    /// it, or nothing (or that it is off); `None` before it was told.
-    told_advisor: Option<Option<&'static str>>,
+    /// Whether the agent allows advice.
+    advisor_permitted: bool,
     /// Whether this conversation defers tools behind `tool_search`, once
     /// decided (see `deferred`).
     tool_search: Option<bool>,
@@ -400,6 +371,9 @@ pub struct Agent {
     autosave: Option<crate::session::Autosave>,
     /// Number of active `messages` already persisted unchanged via `autosave`.
     saved_prefix: usize,
+    /// Bumped when saved history is rewritten, so incremental subagent
+    /// persistence knows its stable prefix can no longer be trusted.
+    history_epoch: u64,
     /// The results of the running round's calls that have finished, by
     /// call id: if the turn is interrupted, the model gets these rather
     /// than hear that calls whose effects are done never ran.
@@ -766,6 +740,10 @@ impl crate::llm::Attempts for Attempt<'_> {
 
 impl Agent {
     pub fn new(client: Client, mut tools: ToolRegistry, system: impl Into<String>) -> Self {
+        let advisor_permitted = tools.get(advisor::TOOL_NAME).is_some();
+        if advisor_permitted && client.advisor_client().is_err() {
+            tools.retain(|t| t.name() != advisor::TOOL_NAME);
+        }
         tools.set_multimodal(client.multimodal());
         let inbox = Arc::new(Inbox::default());
         let usage = Arc::new(UsageLog::default());
@@ -794,6 +772,7 @@ impl Agent {
             full_results: HashMap::new(),
             trimmed_to: 0,
             turn_start: None,
+            preparing_input: None,
             inbox,
             subagents,
             runtime,
@@ -801,6 +780,7 @@ impl Agent {
             history,
             checkpoints: true,
             next_prompt: None,
+            init_turn: false,
             next_skill: None,
             original_client: None,
             started: None,
@@ -816,11 +796,12 @@ impl Agent {
             color: None,
             permissions,
             told_mode: None,
-            told_advisor: None,
+            advisor_permitted,
             tool_search: None,
             switch_to: Arc::default(),
             autosave: None,
             saved_prefix: 0,
+            history_epoch: 0,
             finished: Mutex::default(),
             streaming: Mutex::default(),
             read_cache: Mutex::default(),
@@ -845,21 +826,6 @@ impl Agent {
             Mode::Plan => Some(PLAN_ON),
             _ => (was == Some(Mode::Plan)).then_some(PLAN_OFF),
         }
-    }
-
-    /// What to tell the model about having the advisor and when to consult
-    /// it, or no longer having it: `/advisor` changes it during a
-    /// conversation, whose system prompt stays as it was for the prompt
-    /// cache. Subagents go by the tool's description.
-    fn advisor_notice(&mut self) -> Option<&'static str> {
-        let on = matches!(self.client.advisor_state(), crate::llm::AdvisorState::On(_));
-        let guidance = on.then(|| advisor_guidance(self.client.spec())).flatten();
-        let was = self.told_advisor.replace(guidance);
-        if was == Some(guidance) || self.hooks.is_subagent() {
-            return None;
-        }
-        // Told how to use it, and it is gone.
-        guidance.or((!on && matches!(was, Some(Some(_)))).then_some(ADVISOR_OFF))
     }
 
     /// The context window the conversation is compacted to fit: the
@@ -906,7 +872,6 @@ impl Agent {
         if let Some(usage) = &response.usage {
             self.usage.record(self.client.spec(), usage);
         }
-        self.usage.record_advisor(&response);
         let answer: String = response
             .content
             .iter()
@@ -935,7 +900,7 @@ impl Agent {
         self.full_results.clear();
         self.trimmed_to = 0;
         self.messages = messages;
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
         self.inbox.push_blocks(results, false);
     }
 
@@ -956,6 +921,19 @@ impl Agent {
         let multimodal = client.multimodal();
         self.hooks.set_client(client.clone());
         self.client = client;
+        if self.advisor_permitted {
+            let enabled = self.client.advisor_client().is_ok();
+            if enabled != self.tools.get(advisor::TOOL_NAME).is_some() {
+                if enabled {
+                    self.tools.register(AdvisorTool);
+                    self.tools.renew_code();
+                } else {
+                    self.tools.retain(|t| t.name() != advisor::TOOL_NAME);
+                }
+                self.hooks.set_tools(&self.tools);
+                self.last_request = None;
+            }
+        }
         self.tools.set_multimodal(multimodal);
     }
 
@@ -977,7 +955,11 @@ impl Agent {
     }
 
     /// Replaces the tool set, e.g. after the providers were reloaded.
-    pub fn set_tools(&mut self, tools: ToolRegistry) {
+    pub fn set_tools(&mut self, mut tools: ToolRegistry) {
+        self.advisor_permitted = tools.get(advisor::TOOL_NAME).is_some();
+        if self.advisor_permitted && self.client.advisor_client().is_err() {
+            tools.retain(|t| t.name() != advisor::TOOL_NAME);
+        }
         self.hooks.set_tools(&tools);
         self.subagents.set_hooks(self.hooks.clone());
         self.tools = tools;
@@ -1043,13 +1025,20 @@ impl Agent {
         self.usage = log;
     }
 
+    /// A saved history changed shape (rewrite, truncate, restore), so
+    /// incremental persistence must restart from a full save.
+    fn mark_history_rewritten(&mut self) {
+        self.saved_prefix = 0;
+        self.history_epoch = self.history_epoch.wrapping_add(1);
+    }
+
     /// Saves the conversation through `autosave` after each round of tool
     /// calls in a turn; the frontend still saves it when the turn ends.
     /// Its subagents are saved with it.
     pub fn set_autosave(&mut self, autosave: Option<crate::session::Autosave>) {
         self.subagents.set_store(autosave.clone());
         self.autosave = autosave;
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
     }
 
     /// Has `hook` called after each round of tool calls, e.g. to save a
@@ -1062,7 +1051,7 @@ impl Agent {
     /// checkpoints. A failed incremental write forces a full retry next round.
     fn save_round(&mut self, observer: &mut dyn Observer) {
         if let Err(error) = self.save_messages(false) {
-            self.saved_prefix = 0;
+            self.mark_history_rewritten();
             observer.on_hook(&format!(
                 "Conversation autosave failed. Will retry a full save: {error:#}"
             ));
@@ -1095,7 +1084,7 @@ impl Agent {
         let saved = self.save_messages(true);
         self.messages.pop();
         if let Err(error) = saved {
-            self.saved_prefix = 0;
+            self.mark_history_rewritten();
             bail!("Could not checkpoint tool calls before execution: {error:#}");
         }
         Ok(())
@@ -1103,7 +1092,7 @@ impl Agent {
 
     fn save_messages(&self, checkpoint: bool) -> Result<()> {
         if let Some((_, hook)) = &self.on_round {
-            hook(&|| self.conversation(), checkpoint)?;
+            hook(self, checkpoint)?;
         }
         let Some(autosave) = &self.autosave else {
             return Ok(());
@@ -1170,14 +1159,13 @@ impl Agent {
         self.full_results.clear();
         self.trimmed_to = 0;
         self.read_cache.get_mut().unwrap().clear();
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
         if let Some(files) = self.tools.files() {
             files.retain(&[]);
         }
         self.turn_start = None;
         self.context = None;
         self.told_mode = None;
-        self.told_advisor = None;
         self.tool_search = None;
         self.tools.renew_code();
         self.started = None;
@@ -1192,12 +1180,25 @@ impl Agent {
         &self.messages
     }
 
+    // Publish input to history before yielding, including on cancellation.
+    // A steering message may extend an existing tool result message. Never
+    // re-encode any block that was already present at the delivery boundary.
+    async fn prepare_input_from(&mut self, start: usize, offset: usize) {
+        for index in start..self.messages.len() {
+            let first = if index == start { offset } else { 0 };
+            self.preparing_input = Some((index, first));
+            crate::tools::media::prepare(&mut self.messages[index].content[first..], true).await;
+        }
+        self.preparing_input = None;
+    }
+
     /// Keeps messages that a cancelled request never read in the history;
     /// returns their ids. Called after the cancelled future releases the
     /// agent, before saving.
     pub fn preserve_pending_input(&mut self) -> Vec<u64> {
         let arrived = self.inbox.take_messages();
-        for content in arrived.messages {
+        for mut content in arrived.messages {
+            crate::tools::media::prepare_pending(&mut content);
             self.messages.push(Message::user(content));
             self.context = None;
         }
@@ -1236,6 +1237,21 @@ impl Agent {
         tail
     }
 
+    /// The conversation from a full-history index, including archived
+    /// messages when `from` reaches them. Used by incremental subagent saves.
+    fn conversation_from(&self, from: usize) -> Vec<Message> {
+        let archived = self.archived_messages.len();
+        let total = archived + self.messages.len();
+        let from = from.min(total);
+        let mut tail = Vec::with_capacity(total - from);
+        if from < archived {
+            tail.extend(self.archived_messages[from..].iter().cloned());
+        }
+        let active_from = from.saturating_sub(archived);
+        tail.extend(self.conversation_tail(active_from));
+        tail
+    }
+
     /// Replaces the conversation with a saved one. Subagents it mentions
     /// are gone; the current ones are stopped.
     pub fn restore(&mut self, messages: Vec<Message>) {
@@ -1251,6 +1267,7 @@ impl Agent {
     /// the last request carried besides the messages, so that a desktop
     /// /compact on this same live task still reads the cache.
     pub fn unload(&mut self) {
+        self.preparing_input = None;
         self.messages.clear();
         self.messages.shrink_to_fit();
         self.archived_messages.clear();
@@ -1260,7 +1277,7 @@ impl Agent {
         self.turn_start = None;
         self.context = None;
         self.started = None;
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
         self.read_cache.get_mut().unwrap().clear();
         self.finished.lock().unwrap().clear();
         self.streaming.lock().unwrap().take();
@@ -1287,13 +1304,14 @@ impl Agent {
             let user = message.role == "user";
             self.messages.push(message);
             if user {
-                self.fold_repeated_results();
+                self.fold_repeated_results(false);
             }
         }
         self.trim_snapshots_again();
+        self.preparing_input = None;
         self.turn_start = None;
         self.context = None;
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
     }
 
     /// Takes the conversation back to just before the prompt whose
@@ -1307,14 +1325,11 @@ impl Agent {
             .checkpoints()
             .into_iter()
             .find(|c| c.message == message)?;
-        if let Some(last) = &mut self.last_request {
-            last.usage = None;
-        }
         self.messages.truncate(message);
         self.full_results.retain(|&(m, _), _| m < message);
         self.read_cache.get_mut().unwrap().clear();
         self.history.truncate(message);
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
         self.context = None;
         if let Some(files) = self.tools.files() {
             files.retain(&[]);
@@ -1325,6 +1340,7 @@ impl Agent {
     /// Repairs the history after a cancelled turn now, rather than when the
     /// next turn starts, e.g. before saving it.
     pub fn settle(&mut self) {
+        self.preparing_input = None;
         if self.turn_start.take().is_some() {
             self.repair_after_interrupt();
         }
@@ -1336,10 +1352,7 @@ impl Agent {
         if let Some((client, last)) = self.original_client.take() {
             self.set_client(client);
             if self.last_request.is_none() {
-                self.last_request = last.map(|last| LastRequest {
-                    usage: None,
-                    ..last
-                });
+                self.last_request = last;
             }
         }
     }
@@ -1347,6 +1360,9 @@ impl Agent {
     /// Frontends call this after dropping a cancelled future. Report it
     /// before a new turn can reuse this conversation and its hook state.
     pub async fn finish_cancelled(&mut self) {
+        if let Some((start, first)) = self.preparing_input {
+            self.prepare_input_from(start, first).await;
+        }
         if self.turn_start.is_some() {
             let hooks = self.hooks.clone();
             let model = self.client.spec().to_string();
@@ -1409,24 +1425,11 @@ impl Agent {
     /// into Chrome. Restore the original registry even if the task is aborted.
     pub async fn run_turn_with_tools(
         &mut self,
-        mut tools: ToolRegistry,
+        tools: ToolRegistry,
         content: Vec<Value>,
         observer: &mut dyn Observer,
     ) -> Result<()> {
-        struct Restore<'a>(&'a mut Agent, ToolRegistry);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                let mut tools = std::mem::take(&mut self.1);
-                tools.set_multimodal(self.0.client.multimodal());
-                self.0.set_tools(tools);
-            }
-        }
-
-        tools.set_multimodal(self.client.multimodal());
-        let original = std::mem::take(&mut self.tools);
-        let guard = Restore(self, original);
-        guard.0.set_tools(tools);
-        guard.0.run_turn(content, observer).await
+        self.run_scoped_turn(Some(tools), content, observer).await
     }
 
     /// Runs one user turn to completion. `content` is the user message's
@@ -1437,6 +1440,74 @@ impl Agent {
     /// intact, except that a compaction replaces it when the context fills
     /// up (see `compact`).
     pub async fn run_turn(
+        &mut self,
+        content: Vec<Value>,
+        observer: &mut dyn Observer,
+    ) -> Result<()> {
+        self.run_scoped_turn(None, content, observer).await
+    }
+
+    async fn run_scoped_turn(
+        &mut self,
+        registry: Option<ToolRegistry>,
+        content: Vec<Value>,
+        observer: &mut dyn Observer,
+    ) -> Result<()> {
+        use crate::prompt::instructions::Instructions;
+        let init = self
+            .next_prompt
+            .as_deref()
+            .is_some_and(crate::prompt::is_init);
+        let prior = Instructions::current();
+        self.refresh_instructions(&prior);
+        if !prior.issues.is_empty() {
+            observer.on_instructions(&prior.issues.join("\n"));
+        }
+        let result = if let Some(mut tools) = registry {
+            struct Restore<'a>(&'a mut Agent, ToolRegistry);
+            impl Drop for Restore<'_> {
+                fn drop(&mut self) {
+                    let mut tools = std::mem::take(&mut self.1);
+                    tools.set_multimodal(self.0.client.multimodal());
+                    self.0.set_tools(tools);
+                }
+            }
+
+            tools.set_multimodal(self.client.multimodal());
+            let original = std::mem::take(&mut self.tools);
+            let guard = Restore(self, original);
+            guard.0.set_tools(tools);
+            guard.0.run_prepared_turn(content, observer).await
+        } else {
+            self.run_prepared_turn(content, observer).await
+        };
+        self.init_turn = false;
+        if init {
+            let current = Instructions::current();
+            if self.refresh_instructions(&current) && self.autosave.is_some() {
+                self.save_round(observer);
+            }
+            if result.is_ok() {
+                if let Some(issue) = current.init_issue() {
+                    observer.on_instructions(issue);
+                }
+            }
+        }
+        result
+    }
+
+    fn refresh_instructions(&mut self, notes: &crate::prompt::instructions::Instructions) -> bool {
+        if let Some(system) = notes.refresh(&self.system) {
+            if let Some(store) = &self.autosave {
+                store.refresh_instructions(&system);
+            }
+            self.set_system(system);
+            return true;
+        }
+        false
+    }
+
+    async fn run_prepared_turn(
         &mut self,
         content: Vec<Value>,
         observer: &mut dyn Observer,
@@ -1489,6 +1560,9 @@ impl Agent {
             .next_prompt
             .take()
             .unwrap_or_else(|| prompt_text(&content));
+        // `/init` is offered the file tools directly rather than through a
+        // `code` script (see `initial_tools`).
+        self.init_turn = crate::prompt::is_init(&typed);
         let prompt = (!content.is_empty()).then(|| typed.clone());
         // What the user sends notes the time; tool results don't. It is kept
         // in the history and the system prompt stays as it was, so the
@@ -1538,14 +1612,14 @@ impl Agent {
             return Ok(());
         }
         // Only for a turn that runs: what they push would start one.
-        let notices = [self.mode_notice(), self.advisor_notice()];
-        let notices = notices.into_iter().flatten();
+        let notices = self.mode_notice().into_iter();
         arrived
             .notes
             .extend(notices.map(|text| json!({"type": "text", "text": text})));
         arrived.append(self.inbox.take());
         observer.on_delivered(&arrived.ids);
         let arrived = arrived.into_blocks();
+        let arrived_len = arrived.len();
         let session_start = self.session_start;
         if let Some(prompt) = prompt.filter(|_| self.checkpoints) {
             self.history.begin(self.messages.len(), prompt);
@@ -1556,13 +1630,15 @@ impl Agent {
         self.turn_compacted = false;
         self.messages.push(Message::user(
             arrived
-                .iter()
-                .cloned()
+                .into_iter()
                 .chain(notice)
                 .chain(stamp)
                 .chain(content)
                 .collect(),
         ));
+        let input = self.messages.len() - 1;
+        self.prepare_input_from(input, 0).await;
+        let arrived = self.messages[input].content[..arrived_len].to_vec();
         let (subagents, client, runtime) = (
             self.subagents.clone(),
             self.client.clone(),
@@ -1575,7 +1651,7 @@ impl Agent {
             client,
             nested,
             Box::pin(
-                crate::tools::bash::COMMAND_WATCH
+                crate::tools::bash::COMMAND_STATS
                     .scope(Default::default(), self.run_loop(observer)),
             ),
         );
@@ -1718,7 +1794,7 @@ impl Agent {
         if self.messages.len() == turn_start + 1 {
             self.messages.truncate(turn_start);
         }
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
         self.context = None;
     }
 
@@ -1743,7 +1819,7 @@ impl Agent {
     /// did get error results saying so.
     fn repair_after_interrupt(&mut self) {
         let mut finished = std::mem::take(&mut *self.finished.lock().unwrap());
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
         self.drop_unanswered_server_calls();
         let partial = self.streaming.lock().unwrap().take();
         if let Some(partial) = partial.filter(|s| !s.is_empty()) {
@@ -1774,7 +1850,7 @@ impl Agent {
         if !results.is_empty() {
             results.push(note);
             self.messages.push(Message::user(results));
-            self.fold_repeated_results();
+            self.fold_repeated_results(true);
         }
     }
 
@@ -1810,7 +1886,7 @@ impl Agent {
         if last.content.iter().all(thinking) {
             self.messages.pop();
         }
-        self.saved_prefix = 0;
+        self.mark_history_rewritten();
         // The size counted with it no longer holds.
         self.context = None;
     }
@@ -1827,8 +1903,14 @@ impl Agent {
                 == crate::security::permissions::Decision::Allow
         });
         if via_code {
-            definitions
-                .retain(|d| d.defer_loading || crate::tools::code::offered(&self.tools, &d.name));
+            // `/init` reads many small ranges; the lookups stay in its direct
+            // tools for that turn, so it need not write a script (or shell
+            // out) to read a file.
+            definitions.retain(|d| {
+                d.defer_loading
+                    || (self.init_turn && matches!(d.name.as_str(), "read" | "grep" | "glob"))
+                    || crate::tools::code::offered(&self.tools, &d.name)
+            });
         }
         (definitions.into(), via_code)
     }
@@ -1900,11 +1982,6 @@ impl Agent {
         let mut paused = false;
         let mut requests = 0u64;
         let mut compaction = compact::TurnState::default();
-        let mut discovery = 0usize;
-        let mut single_reads = 0usize;
-        let mut last_round_sig: Option<String> = None;
-        let mut repeated_rounds = 0usize;
-        let mut consecutive_error_rounds = 0usize;
         let mut unanswered = steer::Unanswered::default();
 
         loop {
@@ -1926,21 +2003,16 @@ impl Agent {
             };
             let received_input = !arrived.is_empty();
             if received_input {
-                crate::tools::bash::round_stats(true);
-                single_reads = 0;
-                discovery = 0;
-                last_round_sig = None;
-                repeated_rounds = 0;
-                consecutive_error_rounds = 0;
                 // The user may have changed files while replying.
                 self.read_cache.get_mut().unwrap().clear();
                 observer.on_delivered(&arrived.ids);
                 let expects_reply = !self.hooks.is_subagent();
-                steer::deliver(
+                let boundary = steer::deliver(
                     &mut self.messages,
                     arrived,
                     expects_reply.then_some(&mut unanswered),
                 );
+                self.prepare_input_from(boundary.0, boundary.1).await;
             }
             // A first request can take minutes or be killed before the first
             // tool result. Save the input (and any newly drained inbox entries)
@@ -2059,97 +2131,22 @@ impl Agent {
                 .run_cached_calls(&tool_uses, &response.invalid_tool_inputs, observer)
                 .await;
             let tools_ms = tools_start.elapsed().as_millis();
-            let round_sig = tool_uses
-                .iter()
-                .map(|call| format!("{}:{}", call["name"].as_str().unwrap_or(""), call["input"]))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if last_round_sig.as_deref() == Some(round_sig.as_str()) {
-                repeated_rounds += 1;
-            } else {
-                last_round_sig = Some(round_sig);
-                repeated_rounds = 1;
-            }
-            let mut tool_result_count = 0usize;
-            let mut all_errored = true;
-            for r in &results {
-                if r["type"] == "tool_result" {
-                    tool_result_count += 1;
-                    if r["is_error"] != true {
-                        all_errored = false;
-                    }
-                }
-            }
-            if tool_result_count > 0 && all_errored {
-                consecutive_error_rounds += 1;
-            } else {
-                consecutive_error_rounds = 0;
-            }
-            let mut hints = Vec::new();
-            let commands = crate::tools::bash::round_stats(activity.changed);
-            if commands.timeouts > 0 || commands.skipped > 0 {
-                hints.push("A command timed out or was skipped. Diagnose the stall using targeted evidence before running more checks. Do not rerun the same suite with a larger timeout or another output filter.".to_owned());
-            } else if commands.slow > 0 {
-                hints.push(format!("The slowest command took {}s. Reuse this result. Group related verification into one run after changes.", commands.longest_ms / 1000));
-            }
-            if activity.lookups == 1 && !activity.changed && !activity.other {
-                single_reads += 1;
-                if single_reads == 2 || single_reads % 5 == 0 {
-                    let how = if via_code {
-                        "Use one code script with views or Promise.all for independent reads and searches."
-                    } else {
-                        "Issue independent reads and searches together in one response."
-                    };
-                    hints.push(format!("{single_reads} consecutive single lookups. {how} Stop exploring once the next action is clear."));
-                }
-            } else {
-                single_reads = 0;
-            }
-            if repeated_rounds >= 2 {
-                hints.push(format!(
-                    "You repeated the exact same tool call(s) {repeated_rounds} times in a row. \
-                     Stop retrying the identical call—use the output already returned, change approach, or report the blocker."
-                ));
-            } else if consecutive_error_rounds >= 3 {
-                hints.push(format!(
-                    "{consecutive_error_rounds} consecutive rounds ended with only tool errors. \
-                     Diagnose the root cause from the errors above and switch strategy before retrying."
-                ));
-            }
-            if activity.changed || activity.other || activity.lookups == 0 {
-                discovery = 0;
-            } else {
-                discovery += 1;
-                if discovery == 4
-                    || (discovery > 4 && discovery.is_multiple_of(4))
-                    || activity.lookups >= 20
-                {
-                    hints.push(format!(
-                        "{discovery} consecutive research rounds, {} lookups this round. \
-                         Synthesize now. Answer if ready, or make the smallest supported requested change and verify it. \
-                         If evidence is missing, target only that gap in one batch. Avoid rechecking known facts.",
-                        activity.lookups
-                    ));
-                }
-            }
+            let commands = crate::tools::bash::take_round_stats();
             if let Some(reminder) = unanswered.reminder() {
-                hints = vec![reminder];
-            }
-            if !hints.is_empty() {
                 results.push(json!({
                     "type": "text",
-                    "text": format!("<harness-progress>{}</harness-progress>", hints.join(" "))
+                    "text": format!("<harness-progress>{reminder}</harness-progress>")
                 }));
             }
             self.messages.push(Message::user(results));
             let fold = Instant::now();
-            self.fold_repeated_results();
+            self.fold_repeated_results(true);
             let fold_ms = fold.elapsed().as_millis();
             self.finished.lock().unwrap().clear();
             let save = Instant::now();
             self.save_round(observer);
             observer.on_metrics(json!({"type":"round_tools","round":requests,"tools_ms":tools_ms,
-                "commands":commands,"lookups":activity.lookups,"single_lookup_streak":single_reads,
+                "commands":commands,"lookups":activity.lookups,
                 "top_level_read_cache":{"hits":activity.read_cache_hits,"misses":activity.read_cache_misses,
                     "batch_reuses":activity.batch_reuses,"cleared":activity.changed || activity.other},
                 "fold_ms":fold_ms,"save_round_ms":save.elapsed().as_millis(),
@@ -2173,7 +2170,7 @@ impl Agent {
     ) -> Result<Option<Response>> {
         let estimate = Instant::now();
         let size = self.context_size(&prefix.tools);
-        let due = self.compaction_due(compaction, size, phases);
+        let due = self.compaction_due(size);
         phases["estimated_input_tokens"] = json!(size);
         phases["estimate_ms"] = json!(estimate.elapsed().as_millis());
         // What to say if the request does not fit after all.
@@ -2191,9 +2188,7 @@ impl Agent {
                     observer.on_hook(&format!(
                         "Automatic compaction failed; going on with the full history: {error:#}"
                     ));
-                    if due == Due::Window {
-                        failed = Some(error);
-                    }
+                    failed = Some(error);
                 }
             }
         }
@@ -2253,7 +2248,6 @@ impl Agent {
             self.usage.record(self.client.spec(), usage);
             observer.on_usage(usage);
         }
-        self.usage.record_advisor(&response);
         Ok(Some(response))
     }
 
@@ -2320,11 +2314,6 @@ impl Agent {
                 observer.on_retry_start(attempt, max);
                 observer.on_retry_at(error, attempt, max, wait, crate::protocol::unix_now());
             }
-            StreamEvent::AdvisorStart(model) => {
-                observer.on_advisor_start(model);
-            }
-            StreamEvent::AdvisorResult(outcome) => observer.on_advisor_result(&outcome),
-            StreamEvent::AdvisorRefused(reason) => observer.on_advisor_refused(reason),
         };
         let client = self.prefix_client(prefix);
         let attempt = Attempt {
@@ -2355,6 +2344,7 @@ impl Agent {
         for text in attempt.notices.into_inner().unwrap() {
             observer.on_hook(&text);
         }
+        trace.note_media_origins(&self.messages);
         {
             let mut metrics = trace.metrics(
                 "main",
@@ -2368,6 +2358,13 @@ impl Agent {
             {
                 metrics["after_compaction"] = json!(true);
             }
+            self.usage.record_transfer(
+                model,
+                metrics["user_image_count"].as_u64().unwrap_or(0),
+                metrics["tool_image_count"].as_u64().unwrap_or(0),
+                metrics["media_bytes"].as_u64().unwrap_or(0),
+                metrics["total_wire_bytes"].as_u64().unwrap_or(0),
+            );
             let timing = RequestTiming {
                 request,
                 model: model.to_string(),
@@ -2398,11 +2395,10 @@ impl Agent {
                 self.keep_partial_text(text);
             }
         }
-        if let Ok(Some(response)) = &response {
+        if let Ok(Some(_)) = &response {
             self.last_request = Some(LastRequest {
                 prefix: prefix.clone(),
                 head: trace.head,
-                usage: response.usage,
             });
         }
         response
@@ -2606,6 +2602,72 @@ mod tests {
 
     fn tool_use(id: &str, name: &str, input: Value) -> Value {
         json!({"type": "tool_use", "id": id, "name": name, "input": input})
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_steered_images_only_prepare_new_blocks() {
+        use base64::Engine as _;
+        let mut pixels = image::RgbImage::new(512, 512);
+        for (index, pixel) in pixels.pixels_mut().enumerate() {
+            let v = (index as u32).wrapping_mul(2654435761);
+            *pixel = image::Rgb([(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8]);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        assert!(data.len() > 384 * 1024);
+        let image =
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}});
+        // A wake drains the inbox before the first request. Cancel at the
+        // first encoder yield, while the queued image has a saved receipt.
+        let mut wake = make_agent(ToolRegistry::new());
+        wake.inbox.push_message(vec![image.clone()], Some(10));
+        {
+            let mut observer = Recorder::default();
+            let run = wake.run_turn(Vec::new(), &mut observer);
+            tokio::pin!(run);
+            assert!(futures::poll!(&mut run).is_pending());
+        }
+        assert!(wake.preparing_input.is_some());
+        assert!(wake.messages[0].content.contains(&image));
+        wake.finish_cancelled().await;
+        assert_eq!(wake.inbox.take_receipts(), vec![10]);
+        assert_eq!(
+            wake.messages[0]
+                .content
+                .iter()
+                .filter(|b| b["source"]["media_type"] == "image/jpeg")
+                .count(),
+            1
+        );
+
+        let mut agent = make_agent(ToolRegistry::new());
+        agent.messages.push(Message::user(vec![
+            json!({"type":"tool_result","tool_use_id":"a","content":"done"}),
+            image.clone(),
+        ]));
+        agent.inbox.push_message(vec![image.clone()], Some(11));
+        let (start, offset) = steer::deliver(&mut agent.messages, agent.inbox.take(), None);
+        assert_eq!((start, offset), (0, 2));
+        {
+            let task = agent.prepare_input_from(start, offset);
+            tokio::pin!(task);
+            assert!(futures::poll!(&mut task).is_pending());
+        }
+        agent.finish_cancelled().await;
+        let content = &agent.messages[0].content;
+        assert_eq!(content[1], image);
+        assert_eq!(
+            content.last().unwrap()["source"]["media_type"],
+            "image/jpeg"
+        );
+        let id = agent.inbox.push_message(vec![image], Some(12));
+        assert_eq!(agent.preserve_pending_input(), vec![id]);
+        assert_eq!(
+            agent.messages[1].content[0]["source"]["media_type"],
+            "image/jpeg"
+        );
+        assert_eq!(agent.inbox.take_receipts(), vec![11, 12]);
     }
 
     #[tokio::test]
@@ -3142,6 +3204,44 @@ mod tests {
         assert_eq!(usage.cache_write_tokens, 2);
         assert_eq!(usage.output_tokens, 5);
         assert!(observer.starts[0] <= crate::protocol::unix_now());
+    }
+
+    #[test]
+    fn conversation_from_slices_archived_and_active_messages_and_tracks_rewrites() {
+        let mut agent = make_agent(ToolRegistry::new());
+        let user = |text: &str| Message::user(vec![json!({"type":"text","text":text})]);
+        agent.archived_messages = vec![user("archived")];
+        agent.messages = vec![
+            Message::user(vec![
+                json!({"type":"tool_result","tool_use_id":"t1","content":"short"}),
+            ]),
+            Message {
+                role: "assistant",
+                content: vec![json!({"type":"text","text":"done"})],
+                source: None,
+                at: None,
+            },
+        ];
+        agent.full_results.insert(
+            (0, 0),
+            json!("long original body that is restored in the saved view"),
+        );
+        let json = |messages: &[Message]| -> Vec<Value> {
+            messages.iter().map(crate::session::message_json).collect()
+        };
+        let all = agent.conversation();
+        assert_eq!(all.len(), 3);
+        assert_eq!(agent.round_len(), 3);
+        assert_eq!(json(&agent.conversation_from(0)), json(&all));
+        assert_eq!(json(&agent.conversation_from(1)), json(&all[1..]));
+        assert_eq!(json(&agent.conversation_from(2)), json(&all[2..]));
+        assert_eq!(agent.conversation_from(99).len(), 0);
+
+        let before = agent.round_epoch();
+        agent.saved_prefix = 5;
+        agent.mark_history_rewritten();
+        assert_eq!(agent.saved_prefix, 0);
+        assert_eq!(agent.round_epoch(), before + 1);
     }
 
     #[test]

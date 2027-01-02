@@ -35,8 +35,8 @@
     // What a failed command printed and its exit code, for `catch`.
     call.reject(Object.assign(new Error(text), value?.exitCode === undefined ? {} : value));
   });
-  const call = (name, input) => new Promise((resolve, reject) => {
-    const id = send(name, JSON.stringify(input === undefined ? {} : input));
+  const call = (name, input, selection = []) => new Promise((resolve, reject) => {
+    const id = send(name, JSON.stringify(input === undefined ? {} : input), JSON.stringify(selection));
     pending.set(id, { resolve, reject });
   });
 
@@ -179,6 +179,15 @@
   // an MCP tool's with what an identifier cannot hold replaced.
   const spelled = new Map(listed.map((tool) => [tool.identifier, tool.name]));
   const snake = (name) => name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+  // Select attachments by their 1-based position without putting base64 in JS.
+  share("showMedia", async (name, input, indices = null) => {
+    name = spelled.get(name) ?? name;
+    if (!names.has(name)) throw new TypeError("unknown tool " + name);
+    if (indices !== null && (!Array.isArray(indices) || indices.some(n => !Number.isSafeInteger(n) || n < 1)))
+      throw new TypeError("showMedia indices must be positive integers");
+    const { text, value } = await call(name, input, indices);
+    return value === undefined ? text : value;
+  });
   share("tools", new Proxy(Object.freeze(table), {
     get(target, name) {
       if (typeof name !== "string" || Object.hasOwn(target, name)) return target[name];
@@ -243,7 +252,7 @@
   share("print", print);
   share("console", Object.freeze({ log: print, info: print, warn: print, error: print, debug: print }));
   // The text of a script's last value, its promises awaited, also those it
-  // holds: `({ tests: $`cargo test` })`.
+  // holds: `({ tests: $`./run-tests` })`.
   fixed("__finish", async (value) => {
     value = await value;
     if (Array.isArray(value) && value.some(thenable)) value = await Promise.all(value);

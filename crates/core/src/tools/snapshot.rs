@@ -91,6 +91,27 @@ pub fn take_failure() -> Option<&'static str> {
     (!FAILURE_SHOWN.swap(true, Ordering::Relaxed)).then_some(failure)
 }
 
+/// The `PATH` the login shell ends up with: its own additions (Homebrew, nvm,
+/// ...) when it changed it, the harness's otherwise. Tools that run a program
+/// by name (`grep`, `glob`) use it so they find what `bash` finds.
+pub fn path() -> OsString {
+    vars()
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default()
+}
+
+/// Waits for the capture as a call's pre-execution work, then marks it
+/// running; returns why not to run the call when it was cancelled or
+/// superseded while waiting.
+pub(crate) async fn wait_admitted() -> Result<(), String> {
+    crate::runtime::admission(crate::runtime::Phase::Preparing, wait()).await?;
+    crate::runtime::phase(crate::runtime::Phase::Running);
+    Ok(())
+}
+
 async fn capture(shell: PathBuf) -> Snapshot {
     match run(&shell).await {
         Ok(found) => Snapshot {

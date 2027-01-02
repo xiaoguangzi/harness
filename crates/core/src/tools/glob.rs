@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::grep::ugrep;
+use super::grep::anchored_globs;
 use super::{Tool, ToolOutput, parse_input, spill};
 
 /// Paths listed unless `head_limit` says otherwise, and the most it may say.
@@ -14,16 +14,7 @@ const MAX_HEAD_LIMIT: usize = 1_000;
 const MAX_OUTPUT_BYTES: usize = 24_000;
 /// The most patterns one brace pattern expands into.
 const MAX_EXPANSIONS: usize = 64;
-/// How ugrep lists files by name alone, each with a pattern that matches
-/// at a file's start so it reads no further: the empty pattern lists every
-/// file with a line, and with `--files-without-match` any character lists
-/// the empty ones (which ugrep's empty pattern leaves out either way).
-const LISTINGS: [(&str, &str); 2] = [
-    ("--files-with-matches", ""),
-    ("--files-without-match", r"[\s\S]"),
-];
-
-/// Finds files by name with a glob pattern, through ugrep like `grep`, so
+/// Finds files by name with a glob pattern, through ripgrep like `grep`, so
 /// it honours .gitignore and the sandbox the same way.
 pub struct GlobTool;
 
@@ -48,43 +39,29 @@ struct Input {
 }
 
 impl Input {
-    /// The arguments of one of the [`LISTINGS`].
-    fn ugrep_args(&self, (listing, matching): (&str, &str)) -> Vec<String> {
+    fn rg_args(&self) -> Vec<String> {
         let mut args: Vec<String> = [
-            "--recursive",
-            "--ignore-files",
+            "--files",
+            "--no-config", // the user's rg config cannot change the tool's semantics
+            "--no-require-git", // honour .gitignore outside a repository too
             "--no-messages",
             "--color=never",
-            listing,
         ]
         .map(String::from)
         .to_vec();
-        let root = self
-            .path
-            .as_deref()
-            .map(|p| p.trim_end_matches('/'))
-            .filter(|p| !p.is_empty() && *p != ".");
-        let root = root.map(|r| r.strip_prefix("./").unwrap_or(r));
         for pattern in expand_braces(&self.pattern) {
-            // ugrep matches a pattern with a `/` against the path as it
-            // prints it, which starts with `path`; one without matches the
-            // file name at any depth.
-            let pattern = match root {
-                Some(root) if pattern.contains('/') => {
-                    format!("{}/{}", escape(root), pattern.trim_start_matches('/'))
-                }
-                _ => pattern,
-            };
-            args.push(format!("--glob={pattern}"));
+            for pattern in anchored_globs(&pattern, self.path.as_deref()) {
+                args.push(format!("--glob={pattern}"));
+            }
         }
-        args.extend(["-e".into(), matching.into(), "--".into()]);
+        args.push("--".into());
         args.push(self.path.clone().unwrap_or_else(|| ".".into()));
         args
     }
 }
 
-/// `src/*.{ts,tsx}` as `src/*.ts` and `src/*.tsx`, which ugrep's globs
-/// cannot say in one pattern.
+/// `src/*.{ts,tsx}` as `src/*.ts` and `src/*.tsx`, one pattern for each
+/// alternative.
 pub(super) fn expand_braces(pattern: &str) -> Vec<String> {
     let Some(open) = pattern.find('{') else {
         return vec![pattern.to_string()];
@@ -127,7 +104,7 @@ pub(super) fn expand_braces(pattern: &str) -> Vec<String> {
 }
 
 /// `path` with the characters globs give a meaning escaped.
-fn escape(path: &str) -> String {
+pub(super) fn escape(path: &str) -> String {
     path.chars().fold(String::new(), |mut out, c| {
         if "*?[]{}\\!".contains(c) {
             out.push('\\');
@@ -192,6 +169,13 @@ impl Tool for GlobTool {
         true
     }
 
+    async fn run_admitted(&self, input: Value, _guard: super::scheduling::Guard) -> ToolOutput {
+        if let Err(reason) = super::snapshot::wait_admitted().await {
+            return ToolOutput::error(reason);
+        }
+        self.run(input).await
+    }
+
     async fn run(&self, input: Value) -> ToolOutput {
         let mut input: Input = parse_input!(input);
         if super::workdir::current().is_some() {
@@ -199,14 +183,10 @@ impl Tool for GlobTool {
                 input.path.as_deref().unwrap_or("."),
             ));
         }
-        let (with_lines, empty) = tokio::join!(
-            ugrep(input.ugrep_args(LISTINGS[0])),
-            ugrep(input.ugrep_args(LISTINGS[1]))
-        );
-        let stdout = match (with_lines, empty) {
-            (Err(e), _) | (_, Err(e)) => return e,
-            (Ok(None), Ok(None)) => return ToolOutput::ok("No files found").with_value(json!([])),
-            (Ok(a), Ok(b)) => [a, b].into_iter().flatten().collect::<Vec<_>>().join("\n"),
+        let stdout = match super::grep::rg(input.rg_args()).await {
+            Ok(Some(stdout)) => super::grep::strip_current(&stdout),
+            Ok(None) => return ToolOutput::ok("No files found").with_value(json!([])),
+            Err(e) => return e,
         };
         // A script gets up to the direct maximum unless it asks for fewer.
         let limit = match (input.head_limit, spill::for_script()) {
@@ -274,6 +254,36 @@ impl Tool for GlobTool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn glob_finds_files_including_empty_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "").unwrap();
+        std::fs::write(dir.path().join("note.txt"), "x\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "note.txt\n").unwrap();
+        let tool = GlobTool;
+        let out = tool
+            .run(json!({"pattern": "*.rs", "path": dir.path().to_string_lossy()}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let names: Vec<String> = out
+            .value
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                std::path::Path::new(v.as_str().unwrap())
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.contains(&"a.rs".to_string()) && names.contains(&"b.rs".to_string()));
+    }
 
     #[tokio::test]
     async fn sort_path_orders_stably_and_footer_hints_continuation() {

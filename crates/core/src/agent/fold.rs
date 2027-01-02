@@ -10,7 +10,7 @@ use crate::llm::Message;
 
 /// Only plain successful text is eligible here. Never discard error recovery
 /// information, tool references, hooks or directory instructions. Media
-/// results are handled separately by [`output_media_fingerprint`].
+/// results are handled separately by [`fold_media`].
 pub(super) fn output_text(block: &Value) -> Option<&str> {
     if block["type"] != "tool_result" || block["is_error"] == true {
         return None;
@@ -24,42 +24,83 @@ fn is_media(block: &Value) -> bool {
     matches!(block["type"].as_str(), Some("image" | "document"))
 }
 
-/// A stable fingerprint of a successful result whose content is an array
-/// carrying image or document blocks. Equal fingerprints mean the model is
-/// being shown the same media again (possibly alongside the same text).
-fn output_media_fingerprint(block: &Value) -> Option<String> {
-    if block["type"] != "tool_result" || block["is_error"] == true {
-        return None;
+// Compare individual attachments, never the text next to them. Only the new
+// result may change. Earlier bytes must remain stable for prompt caching.
+fn fold_media(prior: &[Message], results: &mut [Value]) {
+    let media = |b: &Value| {
+        b["type"] == "tool_result"
+            && b["is_error"] != true
+            && b["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(is_media))
+    };
+    if !results.iter().any(media) {
+        return;
     }
-    let items = block["content"].as_array()?;
-    let media: Vec<&Value> = items.iter().filter(|b| is_media(b)).collect();
-    if media.is_empty() {
-        return None;
-    }
-    let bytes = serde_json::to_vec(&media).ok()?;
-    Some(format!("{:x}", Sha256::digest(bytes)))
-}
-
-/// What to call the media in a folded reference.
-fn media_noun(content: &Value) -> &'static str {
-    let (mut image, mut document) = (false, false);
-    for block in content.as_array().into_iter().flatten() {
-        match block["type"].as_str() {
-            Some("image") => image = true,
-            Some("document") => document = true,
-            _ => {}
+    let fingerprint = |part: &Value| {
+        let source = &part["source"];
+        let mut hash = Sha256::new();
+        hash.update(part["type"].as_str()?.as_bytes());
+        hash.update([0]);
+        hash.update(source["media_type"].as_str()?.as_bytes());
+        hash.update([0]);
+        hash.update(source["data"].as_str()?.as_bytes());
+        Some(hash.finalize())
+    };
+    let mut seen = std::collections::HashMap::new();
+    for b in prior
+        .iter()
+        .rev()
+        .take(32)
+        .flat_map(|m| &m.content)
+        .filter(|b| media(b))
+    {
+        let Some(id) = b["tool_use_id"].as_str() else {
+            continue;
+        };
+        for (index, part) in b["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| is_media(p))
+            .enumerate()
+        {
+            if let Some(key) = fingerprint(part) {
+                seen.entry(key)
+                    .or_insert_with(|| (id.to_owned(), index + 1));
+            }
         }
     }
-    match (image, document) {
-        (true, true) => "image/document media",
-        (false, true) => "document",
-        _ => "image",
+    for b in results.iter_mut().filter(|b| media(b)) {
+        let Some(current) = b["tool_use_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let parts = b["content"].as_array_mut().unwrap();
+        // Number only the attachments left after folding. A later parallel
+        // result must point to the retained image, never another reference.
+        let mut retained = 0;
+        for part in parts.iter_mut().filter(|p| is_media(p)) {
+            let Some(key) = fingerprint(part) else {
+                retained += 1;
+                continue;
+            };
+            if let Some((id, n)) = seen.get(&key) {
+                let kind = part["type"].as_str().unwrap();
+                let source = if id == &current {
+                    "this result".to_owned()
+                } else {
+                    format!("tool result {id} above")
+                };
+                *part = json!({"type":"text","text":format!("[Same {kind} as {source}. Reuse attachment {n}.]")});
+            } else {
+                retained += 1;
+                seen.insert(key, (current.clone(), retained));
+            }
+        }
+        if parts.len() == 1 && parts[0]["type"] == "text" {
+            b["content"] = parts[0]["text"].take();
+        }
     }
-}
-
-enum Seen<'a> {
-    Text(&'a str, &'a str),
-    Media(String, Value, &'a str),
 }
 
 pub(super) fn output_name<'a>(previous: &'a Message, block: &Value) -> Option<&'a str> {
@@ -169,30 +210,22 @@ impl Agent {
     /// skip. No earlier request changes, keeping its cache prefix intact.
     /// Folded results stay folded: no original body is kept for replay, so
     /// later requests see the reference too.
-    pub(super) fn fold_repeated_results(&mut self) {
+    pub(super) fn fold_repeated_results(&mut self, new_result: bool) {
         let m = self.messages.len() - 1;
         let (prior, latest) = self.messages.split_at_mut(m);
         let Some(calls) = prior.last() else { return };
-        let latest_has_media = latest[0]
-            .content
-            .iter()
-            .any(|b| output_media_fingerprint(b).is_some());
-        if !latest_has_media && !latest[0].content.iter().any(|b| output_text(b).is_some()) {
+        if new_result {
+            fold_media(prior, &mut latest[0].content);
+        }
+        if !latest[0].content.iter().any(|b| output_text(b).is_some()) {
             return;
         }
         let seen: Vec<_> = prior
             .iter()
             .rev()
             .take(32)
-            .flat_map(|msg| &msg.content)
-            .filter_map(|block| {
-                let id = block["tool_use_id"].as_str()?;
-                if let Some(text) = output_text(block) {
-                    return Some(Seen::Text(text, id));
-                }
-                let fingerprint = output_media_fingerprint(block)?;
-                Some(Seen::Media(fingerprint, block["content"].clone(), id))
-            })
+            .flat_map(|m| &m.content)
+            .filter_map(|b| Some((output_text(b)?, b["tool_use_id"].as_str()?)))
             .collect();
         for block in latest[0].content.iter_mut() {
             let Some(name @ ("read" | "grep" | "glob" | "code" | "bash")) =
@@ -200,31 +233,18 @@ impl Agent {
             else {
                 continue;
             };
-            if let Some(fingerprint) = output_media_fingerprint(block) {
-                let Some(Seen::Media(_, content, id)) = seen
-                    .iter()
-                    .find(|s| matches!(s, Seen::Media(f, _, _) if *f == fingerprint))
-                else {
-                    continue;
-                };
-                block["content"] = json!(format!(
-                    "[Same {} as tool result {id} above. Reuse that view.]",
-                    media_noun(content)
-                ));
-                continue;
-            }
             let Some(text) = output_text(block) else {
                 continue;
             };
             let note = if let Some(id) = seen.iter().find_map(|s| match s {
-                Seen::Text(other, id) if *other == text => Some(*id),
+                (other, id) if *other == text => Some(*id),
                 _ => None,
             }) {
                 format!("[Same output as tool result {id} above. Reuse that text.]")
             } else if matches!(name, "read" | "code")
                 && let Some((lines, footer, first, last)) = numbered_excerpt(text)
                 && let Some(id) = seen.iter().find_map(|s| match s {
-                    Seen::Text(other, id)
+                    (other, id)
                         if other.match_indices(lines).any(|(i, _)| {
                             let end = i + lines.len();
                             (i == 0 || other.as_bytes()[i - 1] == b'\n')
@@ -355,7 +375,7 @@ mod tests {
         agent
             .messages
             .push(Message::user(vec![tool_result("read_2", body.clone())]));
-        agent.fold_repeated_results();
+        agent.fold_repeated_results(true);
 
         let folded = agent.messages[3].content[0]["content"].as_str().unwrap();
         assert!(
@@ -366,6 +386,72 @@ mod tests {
         assert!(agent.full_results.is_empty());
         let tail = agent.conversation_tail(0);
         assert_eq!(tail[3].content[0]["content"], json!(folded));
+    }
+
+    #[test]
+    fn parallel_media_refs_use_retained_indices() {
+        let a = media("AAAA")[0].clone();
+        let b = media("BBBB")[0].clone();
+        let mut results = vec![
+            tool_result("one", json!([a, a, b])),
+            tool_result("two", json!([b, a])),
+        ];
+        fold_media(&[], &mut results);
+        assert_eq!(results[0]["content"][0], a);
+        assert_eq!(results[0]["content"][2], b);
+        assert!(
+            results[0]["content"][1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("this result. Reuse attachment 1")
+        );
+        for (part, index) in results[1]["content"].as_array().unwrap().iter().zip([2, 1]) {
+            assert!(
+                part["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("tool result one above. Reuse attachment {index}"))
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_office_results_keep_text_new_images_and_stable_history() {
+        let mut agent = agent(FileTracker::default());
+        let image = |data| media(data)[0].clone();
+        let old = json!([image("AAAA"), image("BBBB")]);
+        let warning = json!({"type":"text","text":"new warning"});
+        let new = json!([warning, image("BBBB"), image("CCCC")]);
+        for (id, body) in [("old", old), ("new", new)] {
+            agent
+                .messages
+                .push(Message::user(vec![tool_use(id, "office")]));
+            agent
+                .messages
+                .push(Message::user(vec![tool_result(id, body)]));
+        }
+        let original = agent.conversation();
+        agent.reload(original);
+        assert_eq!(
+            agent.messages[3].content[0]["content"][1],
+            image("BBBB"),
+            "legacy replay must not refold images"
+        );
+        let previous = agent.messages[1].content.clone();
+        agent.fold_repeated_results(true);
+        assert_eq!(agent.messages[1].content, previous);
+        let folded = agent.messages[3].content.clone();
+        let parts = &folded[0]["content"];
+        assert_eq!(parts[0], warning);
+        assert!(
+            parts[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("old above. Reuse attachment 2")
+        );
+        assert_eq!(parts[2], image("CCCC"));
+        agent.reload(agent.conversation());
+        assert_eq!(agent.messages[3].content, folded);
     }
 
     #[test]
@@ -391,7 +477,7 @@ mod tests {
             tool_result("v2", json!(numbered)),
             tool_result("p2", doc.clone()),
         ]));
-        agent.fold_repeated_results();
+        agent.fold_repeated_results(true);
 
         let lines = agent.messages[3].content[0]["content"].as_str().unwrap();
         assert!(

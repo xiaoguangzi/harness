@@ -5,8 +5,8 @@
 //! Changes made any other way (`bash`, an MCP tool, the user's editor) are
 //! not tracked.
 //!
-//! A conversation's checkpoints refer to its user messages by index, and go
-//! when those messages do (a rewind, a compaction). The REPL keeps them with
+//! Rewind uses active message indices. Compaction moves prompts to the
+//! transcript archive, where their reviews remain available. Save both with
 //! the saved session, in `~/.harness/file-history/<session id>/`: a file per
 //! kept version, named after its contents, and `checkpoints.json`.
 
@@ -31,6 +31,8 @@ tokio::task_local! {
 /// Runs `future`, a turn of the conversation that keeps `history`, so the
 /// files its tools change are kept there.
 pub async fn scope<F: Future>(history: Arc<FileHistory>, future: F) -> F::Output {
+    // Inbox-only turns can enter without begin(), including after cancellation.
+    history.state.lock().unwrap().writing_archived = false;
     CURRENT.scope(history, future).await
 }
 
@@ -54,7 +56,7 @@ pub fn session_dir(id: &str) -> Option<PathBuf> {
 }
 
 /// A prompt the conversation can be rewound to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Checkpoint {
     /// Index in the history of the user message the prompt starts.
     pub message: usize,
@@ -97,14 +99,37 @@ pub struct FileHistory {
 struct State {
     checkpoints: Vec<Checkpoint>,
     review_pending: Option<String>,
-    /// Live transcripts can still display cards for compacted prompts. Keep
-    /// their versions accessible without adding them back to /rewind.
+    /// The running prompt was archived, but its tools are still writing.
+    writing_archived: bool,
+    /// Archived indices are absolute in the full transcript.
     compacted: Vec<Checkpoint>,
     /// Where kept versions and the checkpoint list are saved, if anywhere.
     dir: Option<PathBuf>,
     /// Kept versions not saved in `dir`, by name.
     unsaved: HashMap<String, Arc<Vec<u8>>>,
     dirty: bool,
+}
+
+impl State {
+    fn current(&self) -> Option<&Checkpoint> {
+        if self.writing_archived {
+            self.compacted.last()
+        } else {
+            self.checkpoints.last()
+        }
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Checkpoint> {
+        if self.writing_archived {
+            self.compacted.last_mut()
+        } else {
+            self.checkpoints.last_mut()
+        }
+    }
+
+    fn reviews(&self) -> impl Iterator<Item = &Checkpoint> {
+        self.compacted.iter().chain(&self.checkpoints)
+    }
 }
 
 impl FileHistory {
@@ -115,6 +140,7 @@ impl FileHistory {
         state.checkpoints.retain(|c| c.message < message);
         let time = crate::session::now();
         state.review_pending = None;
+        state.writing_archived = false;
         state.checkpoints.push(Checkpoint {
             message,
             prompt,
@@ -131,9 +157,20 @@ impl FileHistory {
         self.state.lock().unwrap().checkpoints.clone()
     }
 
-    /// Earlier checkpoints dropped by compaction that keep their review versions.
-    pub fn compacted_checkpoints(&self) -> Vec<Checkpoint> {
-        self.state.lock().unwrap().compacted.clone()
+    /// Chronological review history, including prompts no longer rewindable.
+    pub fn review_checkpoints(&self) -> Vec<Checkpoint> {
+        self.state.lock().unwrap().reviews().cloned().collect()
+    }
+
+    /// Normalize active indices to the same transcript coordinates as the archive.
+    pub fn transcript_checkpoints(&self, archived: usize) -> Vec<Checkpoint> {
+        let state = self.state.lock().unwrap();
+        let mut all = state.compacted.clone();
+        all.extend(state.checkpoints.iter().cloned().map(|mut c| {
+            c.message += archived;
+            c
+        }));
+        all
     }
 
     /// Forgets the checkpoints of messages from index `len` on, after the
@@ -147,15 +184,22 @@ impl FileHistory {
         }
     }
 
-    /// After a compaction replaced the history: only the checkpoint of the
-    /// prompt at `from`, which is now at `to`, is still there, if any.
-    pub fn rebase(&self, from: Option<usize>, to: usize) {
+    /// Preserve every prompt boundary for replay, including turns without edits.
+    /// Prompts in the retained suffix remain rewindable after the summary.
+    pub fn rebase(&self, base: usize, count: usize, running: Option<usize>) {
         let mut state = self.state.lock().unwrap();
+        state.writing_archived = running.is_some_and(|start| start < count)
+            && (state.writing_archived
+                || state
+                    .checkpoints
+                    .last()
+                    .is_some_and(|c| Some(c.message) == running));
         for mut c in std::mem::take(&mut state.checkpoints) {
-            if Some(c.message) == from {
-                c.message = to;
+            if c.message >= count {
+                c.message = c.message - count + 1;
                 state.checkpoints.push(c);
-            } else if !c.written.is_empty() {
+            } else {
+                c.message += base;
                 state.compacted.push(c);
             }
         }
@@ -170,12 +214,7 @@ impl FileHistory {
 
     async fn keep(&self, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let kept = |state: &State| {
-            state
-                .checkpoints
-                .last()
-                .is_none_or(|c| c.files.contains_key(&path))
-        };
+        let kept = |state: &State| state.current().is_none_or(|c| c.files.contains_key(&path));
         if kept(&self.state.lock().unwrap()) {
             return;
         }
@@ -192,7 +231,7 @@ impl FileHistory {
         });
         let mut state = self.state.lock().unwrap();
         if !kept(&state)
-            && let Some(last) = state.checkpoints.last_mut()
+            && let Some(last) = state.current_mut()
         {
             last.files.insert(path, name);
             state.dirty = true;
@@ -216,7 +255,7 @@ impl FileHistory {
         };
         let (turn, before) = {
             let state = self.state.lock().unwrap();
-            let Some(c) = state.checkpoints.last() else {
+            let Some(c) = state.current() else {
                 return;
             };
             let Some(before) = c.files.get(&path) else {
@@ -257,7 +296,7 @@ impl FileHistory {
             };
         }
         let mut state = self.state.lock().unwrap();
-        if let Some(c) = state.checkpoints.last_mut().filter(|c| c.turn == turn) {
+        if let Some(c) = state.current_mut().filter(|c| c.turn == turn) {
             if unchanged {
                 c.written.remove(&path);
             } else {
@@ -311,8 +350,7 @@ impl FileHistory {
             .state
             .lock()
             .unwrap()
-            .checkpoints
-            .iter()
+            .reviews()
             .find_map(|c| c.files.get(path))
             .cloned();
         version.map(|v| self.snapshot(v.as_deref())).transpose()
@@ -410,7 +448,7 @@ impl FileHistory {
             return Ok(());
         }
         let list = dir.join(LIST_FILE);
-        if state.checkpoints.is_empty() && !list.exists() {
+        if state.checkpoints.is_empty() && state.compacted.is_empty() && !list.exists() {
             state.dirty = false;
             return Ok(());
         }
@@ -420,12 +458,12 @@ impl FileHistory {
         if !state.dirty {
             return Ok(());
         }
-        let checkpoints: Vec<Value> = state
-            .checkpoints
-            .iter()
-            .map(|c| json!({"message": c.message, "prompt": c.prompt, "time": c.time, "files": c.files, "turn": c.turn, "written": c.written}))
-            .collect();
-        let out = json!({"version": VERSION, "checkpoints": checkpoints}).to_string();
+        let out = json!({
+            "version": VERSION,
+            "checkpoints": state.checkpoints,
+            "compacted": state.compacted,
+        })
+        .to_string();
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let tmp = dir.join(format!("{LIST_FILE}.{}.tmp", std::process::id()));
         let mut file = std::fs::OpenOptions::new()
@@ -447,14 +485,15 @@ impl FileHistory {
     /// match a prompt of it are left out.
     pub fn load(&self, dir: PathBuf, messages: &[Message]) -> Result<()> {
         let list = dir.join(LIST_FILE);
-        let checkpoints = match std::fs::read_to_string(&list) {
+        let (checkpoints, compacted) = match std::fs::read_to_string(&list) {
             Ok(text) => parse_list(&text, messages)
                 .with_context(|| format!("reading {}", list.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", list.display())),
         };
         *self.state.lock().unwrap() = State {
             checkpoints,
+            compacted,
             dir: Some(dir),
             ..State::default()
         };
@@ -462,7 +501,7 @@ impl FileHistory {
     }
 }
 
-fn parse_list(text: &str, messages: &[Message]) -> Result<Vec<Checkpoint>> {
+fn parse_list(text: &str, messages: &[Message]) -> Result<(Vec<Checkpoint>, Vec<Checkpoint>)> {
     let v: Value = serde_json::from_str(text)?;
     if v["version"].as_u64() != Some(VERSION) {
         bail!("unsupported version {}", v["version"]);
@@ -470,12 +509,26 @@ fn parse_list(text: &str, messages: &[Message]) -> Result<Vec<Checkpoint>> {
     let Some(list) = v["checkpoints"].as_array() else {
         bail!("no checkpoint list")
     };
+    // Older v1 files contain only the active list.
+    let archived = v["compacted"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    Ok((
+        parse_checkpoints(list, Some(messages)),
+        parse_checkpoints(archived, None),
+    ))
+}
+
+fn parse_checkpoints(list: &[Value], messages: Option<&[Message]>) -> Vec<Checkpoint> {
     let mut checkpoints = Vec::new();
     for c in list {
         let Some(message) = c["message"].as_u64().map(|m| m as usize) else {
             continue;
         };
-        if messages.get(message).is_none_or(|m| m.role != "user") {
+        if let Some(messages) = messages
+            && messages.get(message).is_none_or(|m| m.role != "user")
+        {
             continue;
         }
         let files = c["files"].as_object().into_iter().flatten();
@@ -492,7 +545,7 @@ fn parse_list(text: &str, messages: &[Message]) -> Result<Vec<Checkpoint>> {
             written: serde_json::from_value(c["written"].clone()).unwrap_or_default(),
         });
     }
-    Ok(checkpoints)
+    checkpoints
 }
 
 /// Puts back the files in `changes`, going on past failures; says which

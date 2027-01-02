@@ -60,6 +60,7 @@ struct Input {
     offset: Option<usize>,
     limit: Option<usize>,
     column: Option<usize>,
+    raw: Option<bool>,
     meta: Option<bool>,
 }
 
@@ -71,6 +72,7 @@ impl Tool for ReadTool {
 
     fn description(&self) -> &str {
         "Read a text file and return its contents with 1-based line numbers. \
+         In code the default result is a string. Use raw:true for unnumbered lines and meta:true for separate paging notes. \
          Default preview: 700 lines or about 50 kB (2000 lines inside code). Use `offset` and \
          `limit` to target a range; an explicit limit allows up to about 256 kB. \
          Lines longer than 2000 characters are truncated with a note giving the `column` to pass \
@@ -110,6 +112,10 @@ impl Tool for ReadTool {
                     "type": "integer",
                     "description": "1-based character column to start each shown line from (default 1). Use the column from a truncated-line note to read the rest of a long line."
                 },
+                "raw": {
+                    "type": "boolean",
+                    "description": "Omit line numbers. Combine with meta:true for clean text without paging or truncation markers. Line endings normalized to LF."
+                },
                 "meta": {
                     "type": "boolean",
                     "description": "Return structured JSON metadata (text, total_lines, shown_range, next_offset, line_truncated, next_column, file_stamp) instead of plain numbered text."
@@ -144,6 +150,7 @@ impl Tool for ReadTool {
         let path: &std::path::Path = input.path.as_ref();
         let offset = input.offset.unwrap_or(1).max(1);
         let column = input.column.unwrap_or(1).max(1);
+        let raw = input.raw.unwrap_or(false);
         let meta = input.meta.unwrap_or(false);
         let script = super::spill::for_script();
         let limit = input
@@ -177,6 +184,7 @@ impl Tool for ReadTool {
                     budget,
                     script,
                     column,
+                    raw,
                     meta,
                 };
                 return self.extracted_output(path, &input.path, extracted, &page);
@@ -206,6 +214,7 @@ impl Tool for ReadTool {
                     budget,
                     script,
                     column,
+                    raw,
                     meta,
                 };
                 return self.extracted_output(path, &input.path, extracted, &page);
@@ -239,7 +248,15 @@ impl Tool for ReadTool {
             );
         }
         let lines = window.lines.iter().map(String::as_str);
-        match render(lines, offset, limit, window.total, budget, column) {
+        match render(
+            lines,
+            offset,
+            limit,
+            window.total,
+            budget,
+            column,
+            TextMode::new(raw, meta),
+        ) {
             Ok(rendered) => {
                 let page = (offset, rendered.last, window.total);
                 self.files
@@ -267,6 +284,7 @@ struct ExtractedPage {
     budget: usize,
     script: bool,
     column: usize,
+    raw: bool,
     meta: bool,
 }
 
@@ -303,6 +321,7 @@ impl ReadTool {
             total,
             page.budget,
             page.column,
+            TextMode::new(page.raw, page.meta),
         ) {
             Ok(rendered) => {
                 let stamp = std::fs::metadata(path)
@@ -497,8 +516,26 @@ pub(crate) fn number_lines(text: &str, offset: usize, limit: usize) -> Result<St
         text.lines().count(),
         MAX_OUTPUT_BYTES,
         1,
+        TextMode::Numbered,
     )
     .map(|rendered| rendered.out)
+}
+
+#[derive(PartialEq)]
+enum TextMode {
+    Numbered,
+    Unnumbered,
+    Clean,
+}
+
+impl TextMode {
+    fn new(raw: bool, meta: bool) -> Self {
+        match (raw, meta) {
+            (false, _) => Self::Numbered,
+            (true, false) => Self::Unnumbered,
+            (true, true) => Self::Clean,
+        }
+    }
 }
 
 /// What one rendered page shows.
@@ -524,6 +561,7 @@ fn render<'a>(
     total: usize,
     budget: usize,
     column: usize,
+    mode: TextMode,
 ) -> Result<Rendered, String> {
     if offset > total {
         return Err(format!("offset {offset} is past the end ({total} lines)"));
@@ -537,21 +575,25 @@ fn render<'a>(
         if out.len() >= budget {
             break;
         }
-        let line = match line.char_indices().nth(MAX_LINE_CHARS) {
-            Some((cut, _)) => {
-                truncated = true;
-                format!(
-                    "{}... [line truncated; use column={} to continue]",
-                    &line[..cut],
-                    column.saturating_add(MAX_LINE_CHARS)
-                )
-            }
-            None => line.to_string(),
-        };
         last += 1;
-        out.push_str(&format!("{last:>6}\t{line}\n"));
+        if mode == TextMode::Numbered {
+            out.push_str(&format!("{last:>6}\t"));
+        }
+        if let Some((cut, _)) = line.char_indices().nth(MAX_LINE_CHARS) {
+            truncated = true;
+            out.push_str(&line[..cut]);
+            if mode != TextMode::Clean {
+                out.push_str(&format!(
+                    "... [line truncated; use column={} to continue]",
+                    column.saturating_add(MAX_LINE_CHARS)
+                ));
+            }
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
     }
-    if last < total {
+    if last < total && mode != TextMode::Clean {
         out.push_str(&format!(
             "... [showing lines {offset}-{last} of {total}; use offset={} to continue]\n",
             last + 1
@@ -569,6 +611,22 @@ fn render<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn raw_read_keeps_indentation_and_separates_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("helper.py");
+        std::fs::write(&path, "def f():\n    pass\n# more").unwrap();
+        let tool = ReadTool::new(FileTracker::default());
+        let page = tool
+            .run(json!({"path":path,"raw":true,"meta":true,"limit":2}))
+            .await;
+        let value: serde_json::Value = serde_json::from_str(&page.content).unwrap();
+        assert_eq!(value["text"], "def f():\n    pass\n");
+        assert_eq!(value["next_offset"], 3);
+        let plain = tool.run(json!({"path":path,"raw":true})).await;
+        assert!(plain.content.starts_with("def f():"));
+    }
 
     #[tokio::test]
     async fn paging_through_a_long_line_file_makes_it_whole() {

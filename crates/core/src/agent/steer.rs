@@ -20,7 +20,7 @@ for a reaction. It takes precedence over your current plan.\n\
 - Begin your next response with a short reply in plain text, in the user's language, before any tool call. Answer a \
 question directly; if it is about progress, say what is done, what you are on and what is left.\n\
 - If it corrects, narrows or stops the work, act on that from this step on. If it adds work, say when you will do it. \
-If it asks why you are slow or have not begun, take the hint: stop exploring and do the next real step.\n\
+If it asks about a delay, explain what is taking time.\n\
 - Then go on with the task, unless the message ends it.\n</message-while-working>";
 const FROM_AGENT: &str = "<message-while-working>\nThe agent that started you sent what follows while you were \
 working. It changes or adds to your task and takes precedence over your current plan: act on it from this step on.\n\
@@ -34,12 +34,13 @@ const QUOTED: usize = 300;
 /// Adds what arrived to the history. In the middle of the work, after tool
 /// results, messages are announced; after a finished reply they are simply
 /// the next prompt. `unanswered` then expects a reply; a subagent, which
-/// speaks to nobody while it works, has none.
+/// speaks to nobody while it works, has none. Returns the first new
+/// (message index, block offset) after removing superseded hints.
 pub(super) fn deliver(
     history: &mut Vec<Message>,
     arrived: Arrived,
     unanswered: Option<&mut Unanswered>,
-) {
+) -> (usize, usize) {
     if history.last().is_none_or(|m| m.role != "user") {
         history.push(Message::user(Vec::new()));
     }
@@ -49,17 +50,21 @@ pub(super) fn deliver(
         // The hints on how to go on with the work would compete with it.
         last.content.retain(|b| !is_hint(b));
     }
+    let first = last.content.len();
     last.content.extend(arrived.notes);
     if !working {
         // Each is a prompt of its own, also beside one not answered yet.
-        if last.content.is_empty() {
+        let start = if last.content.is_empty() {
             history.pop();
-        }
+            history.len()
+        } else {
+            history.len() - 1
+        };
         history.extend(arrived.messages.into_iter().map(Message::user));
-        return;
+        return (start, first);
     }
     if arrived.messages.is_empty() {
-        return;
+        return (history.len() - 1, first);
     }
     let announcement = match unanswered {
         Some(unanswered) => {
@@ -71,6 +76,7 @@ pub(super) fn deliver(
     last.content
         .push(json!({"type": "text", "text": announcement}));
     last.content.extend(arrived.messages.into_iter().flatten());
+    (history.len() - 1, first)
 }
 
 fn is_hint(block: &Value) -> bool {
@@ -162,7 +168,7 @@ mod tests {
     fn results() -> Message {
         Message::user(vec![
             json!({"type": "tool_result", "tool_use_id": "a", "content": "ok"}),
-            text("<harness-progress>Synthesize now.</harness-progress>"),
+            text("<harness-progress>Reply to the pending message.</harness-progress>"),
         ])
     }
 

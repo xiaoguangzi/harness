@@ -112,8 +112,9 @@ impl WorktreeAllocator {
         // A task already inside a worktree inherits that checkout; it does
         // not need a second worktree branching from the first.
         let isolated = crate::subagent::worktree::current_isolation().is_some();
-        let mut intent = (writer && !isolated && explicit != Some(true) && policy != AutoIsolation::Off)
-            .then(|| scheduling::reserve_writer_at(&cwd, requester.clone()));
+        let mut intent =
+            (writer && !isolated && explicit != Some(true) && policy != AutoIsolation::Off)
+                .then(|| scheduling::reserve_writer_at(&cwd, requester.clone()));
         let reason = isolation_reason(
             policy,
             explicit,
@@ -220,9 +221,7 @@ impl WorktreeAllocator {
         let elapsed = start.elapsed();
         let (tree, notice, attempted) = result?;
         let failed = attempted && tree.is_none();
-        let recorded = if attempted
-            && let Some(runtime) = crate::runtime::current()
-        {
+        let recorded = if attempted && let Some(runtime) = crate::runtime::current() {
             runtime.manager().worktree_setup(elapsed, failed);
             true
         } else {
@@ -275,10 +274,7 @@ impl Creation {
             !self.cancelled.load(Ordering::Acquire),
             "worktree creation cancelled"
         );
-        ensure!(
-            Instant::now() < self.end,
-            "worktree creation timed out"
-        );
+        ensure!(Instant::now() < self.end, "worktree creation timed out");
         Ok(())
     }
     /// Never inherit the server's stdin. A hung hook or setup command
@@ -332,9 +328,9 @@ fn lock_for(dir: &Path, name: &str, wait: Duration) -> Result<File> {
             Err(TryLockError::WouldBlock) if Instant::now() < end => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(TryLockError::WouldBlock) => bail!(
-                "another Harness process is updating Git worktrees; retry when it finishes"
-            ),
+            Err(TryLockError::WouldBlock) => {
+                bail!("another Harness process is updating Git worktrees; retry when it finishes")
+            }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }
@@ -428,10 +424,7 @@ mod tests {
 
     #[test]
     fn owner_files_treat_legacy_five_lines_as_explicit() {
-        let base = format!(
-            "1\n/repo\nharness/x\n{}\n/tmp/x\n",
-            "a".repeat(40)
-        );
+        let base = format!("1\n/repo\nharness/x\n{}\n/tmp/x\n", "a".repeat(40));
         assert!(!super::super::owner_is_automatic(&base));
         let automatic = format!("{base}automatic\n");
         assert!(super::super::owner_is_automatic(&automatic));
@@ -459,11 +452,23 @@ mod tests {
     fn automatic_isolation_triggers_by_policy_and_explicit_choices_are_kept() {
         use AutoIsolation::{Always, Conflict, Off};
         // Off never isolates on its own, whatever contention was seen.
-        assert_eq!(isolation_reason(Off, None, true, false, Some("repeated_conflict")), None);
+        assert_eq!(
+            isolation_reason(Off, None, true, false, Some("repeated_conflict")),
+            None
+        );
         // Always isolates every writer, unless it says to keep the current checkout.
-        assert_eq!(isolation_reason(Always, None, true, false, None), Some("always"));
-        assert_eq!(isolation_reason(Always, Some(false), true, false, None), None);
-        assert_eq!(isolation_reason(Always, Some(true), true, false, None), Some("explicit"));
+        assert_eq!(
+            isolation_reason(Always, None, true, false, None),
+            Some("always")
+        );
+        assert_eq!(
+            isolation_reason(Always, Some(false), true, false, None),
+            None
+        );
+        assert_eq!(
+            isolation_reason(Always, Some(true), true, false, None),
+            Some("explicit")
+        );
         // Conflict isolates only when a prospective-writer signal saw contention.
         assert_eq!(isolation_reason(Conflict, None, true, false, None), None);
         assert_eq!(
@@ -473,7 +478,10 @@ mod tests {
         // Read-only tasks and tasks already inside a worktree never get another.
         assert_eq!(isolation_reason(Always, None, false, false, None), None);
         assert_eq!(isolation_reason(Always, None, true, true, None), None);
-        assert_eq!(isolation_reason(Conflict, None, false, false, Some("active_write")), None);
+        assert_eq!(
+            isolation_reason(Conflict, None, false, false, Some("active_write")),
+            None
+        );
     }
 
     #[test]

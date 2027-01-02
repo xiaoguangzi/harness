@@ -1,13 +1,10 @@
 //! What replaces the history: the user's own recent messages, the summary,
-//! and what the next step needs at hand. Everything but the summary and the
-//! todo list shares one budget, so a compaction always frees space.
+//! and what the next step needs at hand. Everything but the summary shares one budget, so a compaction always frees space.
 
 use serde_json::{Value, json};
 
 use super::super::fold::output_name;
-use super::super::{
-    ADVISOR_START, Agent, GIT_STATUS_START, INTERRUPTED, TIMESTAMP_START, deferred,
-};
+use super::super::{Agent, GIT_STATUS_START, INTERRUPTED, TIMESTAMP_START, deferred};
 use super::{has_tool_results, size};
 use crate::llm::{Message, ToolDef};
 
@@ -16,8 +13,6 @@ use crate::llm::{Message, ToolDef};
 const SUMMARY_PREFIX: &str = "This conversation was compacted to fit the context window. The summary below was \
 written by the model that did the work so far, and replaces the earlier turns; the user's messages from them are \
 above. Build on the work already done and avoid repeating it.";
-/// Starts the todo list a compaction carries over.
-const TODO_PREFIX: &str = "Your todo list before the compaction (keep it current with todo_write):";
 /// Starts the count of the tool calls the summary replaces.
 const TOOLS_PREFIX: &str = "Tool calls made before the compaction:";
 const SKILLS_PREFIX: &str = "Skills loaded before the compaction, whose instructions are gone:";
@@ -31,8 +26,9 @@ summary, without starting over, asking whether to go on or commenting on the com
 /// handoff carries at most, however large the window.
 const MAX_USER: u64 = 20_000;
 const MAX_RECENT: u64 = 3_000;
-const MAX_FILES_PERCENT: u64 = 10;
-const MAX_FILES_DEEPSEEK: u64 = 16_000;
+fn file_budget(window: u64, remaining: u64) -> u64 {
+    remaining.min(window / 10)
+}
 /// One file is cut to this many bytes, and none is attached for less.
 const FILE_BYTES: u64 = 20_000;
 const MIN_FILE_TOKENS: u64 = 250;
@@ -43,7 +39,7 @@ const MAX_IMAGES: usize = 4;
 /// How the text blocks of user messages start that are not the user's own:
 /// attachments, reports from subagents and background commands, hooks'
 /// feedback, and what the harness adds.
-const NOT_TYPED: [&str; 21] = [
+const NOT_TYPED: [&str; 20] = [
     "<harness-progress>",
     super::super::steer::START,
     RECENT_PREFIX,
@@ -57,14 +53,13 @@ const NOT_TYPED: [&str; 21] = [
     "<permission-mode>",
     "[Stopped by a hook",
     "The files read most recently",
-    TODO_PREFIX,
+    "Your todo list before the compaction (", // Legacy generated handoff text.
     TOOLS_PREFIX,
     SKILLS_PREFIX,
     CONTINUE,
     deferred::NOTICE_START,
     TIMESTAMP_START,
     GIT_STATUS_START,
-    ADVISOR_START,
 ];
 
 /// Whether `message` is the one a compaction left in place of the history.
@@ -97,6 +92,9 @@ impl Agent {
         let mut fixed = vec![text(format!(
             "{SUMMARY_PREFIX}\n\n<summary>\n{summary}\n</summary>"
         ))];
+        if pending.len() > self.pending() {
+            fixed.push(text("This checkpoint describes the earlier history only. The following original messages supersede it. Continue from the latest message, including any later corrections and tool results."));
+        }
         if let Some(calls) = tool_counts(history) {
             fixed.push(text(format!("{TOOLS_PREFIX} {calls}.")));
         }
@@ -104,9 +102,6 @@ impl Agent {
             fixed.push(text(format!(
                 "{SKILLS_PREFIX} {skills}. Load one again before relying on it."
             )));
-        }
-        if let Some(list) = latest_todos(history) {
-            fixed.push(text(format!("{TODO_PREFIX}\n{list}")));
         }
 
         // At most half of what is free, and half of what is replaced.
@@ -136,12 +131,7 @@ impl Agent {
 
         let recent = recent_work(history, (room / 2).min(MAX_RECENT)).map(text);
         let room = spend(recent.as_slice());
-        let window = self.context_window() / 100 * MAX_FILES_PERCENT;
-        let most = match crate::llm::config::is_deepseek(self.model()) {
-            true => window.min(MAX_FILES_DEEPSEEK),
-            false => window,
-        };
-        content.extend(self.recent_files(room.min(most)));
+        content.extend(self.recent_files(file_budget(self.context_window(), room)));
         content.extend(recent);
         if in_progress {
             content.push(text(CONTINUE));
@@ -224,23 +214,6 @@ fn loaded_skills(history: &[Message]) -> Option<String> {
         }
     }
     (!names.is_empty()).then(|| names.join(", "))
-}
-
-/// The latest todo list in `history`, as a checklist, or the one an earlier
-/// handoff carried; `None` if there is none, or it is empty.
-fn latest_todos(history: &[Message]) -> Option<String> {
-    history
-        .iter()
-        .rev()
-        .flat_map(|m| m.content.iter().rev())
-        .find_map(|b| {
-            if b["type"] == "tool_use" && b["name"] == "todo_write" {
-                return Some(crate::tools::todo::checklist(&b["input"]));
-            }
-            let list = b["text"].as_str()?.strip_prefix(TODO_PREFIX)?;
-            Some(list.trim().to_string())
-        })
-        .filter(|list| !list.is_empty())
 }
 
 /// Recent visible work as JSON lines that take at most `room` tokens. No
@@ -365,14 +338,21 @@ mod tests {
             text(format!(
                 "{SKILLS_PREFIX} review, deploy. Load one again before relying on it."
             )),
-            text(format!("{TODO_PREFIX}\n[ ] ship")),
+            text("Your todo list before the compaction (legacy):\n[ ] ship"),
             text(CONTINUE),
         ]);
         let history = [first];
         assert_eq!(user_messages(&history, 1_000), ["the goal"]);
         assert_eq!(loaded_skills(&history).unwrap(), "review, deploy");
-        assert_eq!(latest_todos(&history).unwrap(), "[ ] ship");
         assert_eq!(prompt_images(&history, 5_000).len(), 1);
         assert!(prompt_images(&history, 500).is_empty());
     }
+}
+
+#[test]
+fn files_share_the_remaining_window_budget() {
+    assert_eq!(file_budget(1_000_000, 200_000), 100_000);
+    assert_eq!(file_budget(1_000_000, 35_000), 35_000);
+    assert_eq!(file_budget(128_000, 35_000), 12_800);
+    assert_eq!(file_budget(1_000_000, 0), 0);
 }

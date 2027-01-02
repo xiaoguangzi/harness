@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -5,6 +6,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
+
+use std::path::Path;
 
 use super::glob::expand_braces;
 use super::{Tool, ToolOutput, parse_input, spill};
@@ -18,8 +21,8 @@ const SCRIPT_HEAD_LIMIT: usize = 500;
 const MAX_HEAD_LIMIT: usize = 5_000;
 const MAX_OUTPUT_BYTES: usize = 24_000;
 
-/// Searches file contents by shelling out to ugrep
-/// (https://github.com/Genivia/ugrep).
+/// Searches file contents by shelling out to ripgrep
+/// (https://github.com/BurntSushi/ripgrep).
 pub struct GrepTool;
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq)]
@@ -71,27 +74,39 @@ struct Input {
     offset: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Engine {
+    /// PCRE2, the default: Perl-compatible syntax.
+    Pcre,
+    /// ripgrep's own engine, when the build lacks PCRE2.
+    Default,
+    /// Literal strings.
+    Fixed,
+}
+
 impl Input {
-    fn ugrep_args(&self, fixed: bool) -> Vec<String> {
+    fn rg_args(&self, engine: Engine) -> Vec<String> {
         let mut args: Vec<String> = [
-            "--recursive",
             "--with-filename",
-            "--ignore-files", // honour .gitignore
-            "--ignore-binary",
-            "--no-messages", // skip unreadable files silently
+            "--no-config", // the user's rg config cannot change the tool's semantics
+            "--no-require-git", // honour .gitignore outside a repository too
             "--color=never",
-            "--sort", // stable output order
+            "--sort=path", // stable output order for paging
         ]
         .map(String::from)
         .to_vec();
-        if fixed || self.fixed_strings {
-            args.push("--fixed-strings".into());
-        } else {
-            args.push("--perl-regexp".into());
+        match engine {
+            Engine::Fixed => args.push("--fixed-strings".into()),
+            Engine::Pcre => args.push("--pcre2".into()),
+            Engine::Default => {}
         }
         match self.output_mode {
             OutputMode::Content => {
                 args.push("--line-number".into());
+                if !spill::for_script() {
+                    // Locate the match even in minified files with ':' in the path.
+                    args.extend(["--null".into(), "--column".into()]);
+                }
                 if let Some(n) = self.context {
                     args.push(format!("--context={n}"));
                 }
@@ -102,15 +117,45 @@ impl Input {
         if self.case_insensitive {
             args.push("--ignore-case".into());
         }
-        // ugrep's globs have no `{a,b}`: one `--glob` for each alternative.
         for glob in self.glob.iter().flat_map(|g| expand_braces(g)) {
-            args.push(format!("--glob={glob}"));
+            for glob in anchored_globs(&glob, self.path.as_deref()) {
+                args.push(format!("--glob={glob}"));
+            }
         }
         args.push("-e".into());
         args.push(self.pattern.clone());
         args.push("--".into());
         args.push(self.path.clone().unwrap_or_else(|| ".".into()));
         args
+    }
+}
+
+/// `pattern` as `--glob` arguments that match relative to the search `path`,
+/// not to the path as ripgrep prints it (which starts with `path`). A pattern
+/// without `/` matches a file name at any depth either way.
+pub(super) fn anchored_globs(pattern: &str, path: Option<&str>) -> Vec<String> {
+    if !pattern.contains('/') || pattern.starts_with("**/") {
+        return vec![pattern.to_string()];
+    }
+    let root = path
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty() && *p != ".");
+    match root {
+        Some(root) if Path::new(root).is_absolute() => {
+            // ripgrep matches the path it prints, which starts with the
+            // absolute root without its leading `/`: anchor at that path.
+            vec![format!(
+                "**/{}/{}",
+                root.trim_start_matches('/'),
+                pattern.trim_start_matches('/')
+            )]
+        }
+        Some(root) => vec![format!(
+            "{}/{}",
+            super::glob::escape(root),
+            pattern.trim_start_matches('/')
+        )],
+        None => vec![pattern.to_string()],
     }
 }
 
@@ -125,14 +170,14 @@ impl Tool for GrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search file contents with a Perl-compatible regular expression (powered by ugrep). \
+        "Search file contents with a Perl-compatible regular expression (powered by ripgrep). \
          Searches recursively, honours .gitignore and skips binary files. \
          `output_mode` is `files_with_matches` (default: matching file paths), `content` \
          (matching lines as path:line:text, with optional `context` lines) or `count` \
          (matches per file). Output is limited to `head_limit` lines (default 120; 500 inside \
          code scripts; at most 5000), starting at 1-based `offset`. When it is truncated, pass \
          the `offset` the footer gives to see the next lines. Use it for content search, not \
-         for finding files by name (use `glob`). Prefer this over running grep through `bash`."
+         for finding files by name (use `glob`). Direct content results preview long lines near the first match. Prefer this over running grep through `bash`."
     }
 
     fn input_schema(&self) -> Value {
@@ -207,6 +252,13 @@ impl Tool for GrepTool {
         input.remove("-n");
     }
 
+    async fn run_admitted(&self, input: Value, _guard: super::scheduling::Guard) -> ToolOutput {
+        if let Err(reason) = super::snapshot::wait_admitted().await {
+            return ToolOutput::error(reason);
+        }
+        self.run(input).await
+    }
+
     async fn run(&self, input: Value) -> ToolOutput {
         let mut input: Input = parse_input!(input);
         if super::workdir::current().is_some() {
@@ -216,14 +268,30 @@ impl Tool for GrepTool {
         }
 
         let mut retried_fixed = false;
-        let stdout = match ugrep(input.ugrep_args(false)).await {
+        let engine = if input.fixed_strings {
+            Engine::Fixed
+        } else {
+            Engine::Pcre
+        };
+        let stdout = match rg(input.rg_args(engine)).await {
             Ok(Some(stdout)) => stdout,
             Ok(None) => {
                 return ToolOutput::ok("No matches found").with_value(input.output_mode.value(&[]));
             }
-            Err(e) if !input.fixed_strings && e.content.contains("error at position") => {
+            // A ripgrep built without PCRE2: use its own engine instead.
+            Err(e) if engine == Engine::Pcre && !pcre2_available(&e.content) => {
+                match rg(input.rg_args(Engine::Default)).await {
+                    Ok(Some(stdout)) => stdout,
+                    Ok(None) => {
+                        return ToolOutput::ok("No matches found")
+                            .with_value(input.output_mode.value(&[]));
+                    }
+                    Err(err) => return err,
+                }
+            }
+            Err(e) if engine == Engine::Pcre && invalid_regex(&e.content) => {
                 retried_fixed = true;
-                match ugrep(input.ugrep_args(true)).await {
+                match rg(input.rg_args(Engine::Fixed)).await {
                     Ok(Some(stdout)) => stdout,
                     Ok(None) => {
                         return ToolOutput::ok(
@@ -236,6 +304,7 @@ impl Tool for GrepTool {
             }
             Err(e) => return e,
         };
+        let stdout = strip_current(&stdout);
         // A script gets more lines by default, but still a bounded amount.
         let limit = match (input.head_limit, spill::for_script()) {
             (Some(n), _) => n.clamp(1, MAX_HEAD_LIMIT),
@@ -248,6 +317,16 @@ impl Tool for GrepTool {
             return ToolOutput::error(format!("offset {offset} is past the end ({total} lines)"));
         }
         let lines: Vec<&str> = stdout.lines().skip(offset - 1).take(limit).collect();
+        let previews;
+        let lines = if !spill::for_script() && input.output_mode == OutputMode::Content {
+            previews = lines
+                .iter()
+                .map(|line| preview_line(line))
+                .collect::<Vec<_>>();
+            previews.iter().map(String::as_str).collect()
+        } else {
+            lines
+        };
         let mut text = lines.join("\n");
         let last = offset.saturating_sub(1) + lines.len();
         // A script gets the lines alone, and may count them.
@@ -274,15 +353,104 @@ impl Tool for GrepTool {
     }
 }
 
-/// Runs ugrep with `args`, in the sandbox when it is on: what it printed,
+/// Direct content searches use rg's byte column. Preserve the normal
+/// path:line:text and path-line-text formats, including context separators.
+fn preview_line(line: &str) -> String {
+    const WIDTH: usize = 2000;
+    let Some((path, rest)) = line.split_once('\0') else {
+        return line.to_owned();
+    };
+    let (prefix, body, position) = match rest.split_once([':', '-']) {
+        Some((number, tail)) if rest.as_bytes()[number.len()] == b':' => {
+            let Some((col, body)) = tail.split_once(':') else {
+                return format!("{path}:{rest}");
+            };
+            let position = col.parse::<usize>().unwrap_or(1).saturating_sub(1);
+            (format!("{path}:{number}:"), body, position)
+        }
+        Some((number, body)) => (format!("{path}-{number}-"), body, 0),
+        None => return format!("{path}:{rest}"),
+    };
+    if body.len() <= WIDTH {
+        return format!("{prefix}{body}");
+    }
+    let start =
+        body.floor_char_boundary(position.saturating_sub(WIDTH / 2).min(body.len() - WIDTH));
+    let end = body.floor_char_boundary(start + WIDTH);
+    let left = if start > 0 { "…" } else { "" };
+    let right = if end < body.len() { "…" } else { "" };
+    format!(
+        "{prefix}{left}{}{right} [preview of {} bytes]",
+        &body[start..end],
+        body.len()
+    )
+}
+
+/// Where `rg` is looked for after the login shell's `PATH`: the usual
+/// per-user prefixes, for when the snapshot is off or failed and the harness
+/// was started without them (the desktop app, for one).
+const FALLBACK_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+fn rg_program() -> Option<PathBuf> {
+    let path = super::snapshot::path();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    dirs.extend(FALLBACK_DIRS.iter().map(PathBuf::from));
+    find_program_in(&dirs, "rg")
+}
+
+fn find_program_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    dirs.iter().map(|dir| dir.join(name)).find(|p| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+const NOT_INSTALLED: &str = "rg (ripgrep) is not installed. Install it (e.g. `apt install ripgrep` or \
+     `brew install ripgrep`) to enable the grep and glob tools.";
+
+/// Whether ripgrep was built without PCRE2 (its `--pcre2` then fails before
+/// looking at any pattern).
+fn pcre2_available(error: &str) -> bool {
+    !error.contains("PCRE2 is not available") && !error.contains("pcre2 feature")
+}
+
+/// Whether ripgrep's error is about the pattern itself (so retrying it as a
+/// literal string may still find something).
+fn invalid_regex(error: &str) -> bool {
+    [
+        "PCRE2: error compiling pattern",
+        "regex parse error",
+        "error parsing pattern",
+        "error compiling pattern",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
+/// Ripgrep prints paths as given, so the default `.` path prefixes every hit
+/// with `./`; drop it to keep `path:line:text` as before.
+pub(super) fn strip_current(output: &str) -> String {
+    output
+        .lines()
+        .map(|line| line.strip_prefix("./").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Runs ripgrep with `args`, in the sandbox when it is on: what it printed,
 /// `None` if it found nothing, or the error for the model.
-pub(super) async fn ugrep(args: Vec<String>) -> Result<Option<String>, ToolOutput> {
+pub(super) async fn rg(args: Vec<String>) -> Result<Option<String>, ToolOutput> {
+    let Some(program) = rg_program() else {
+        return Err(ToolOutput::error(NOT_INSTALLED));
+    };
+    let program = program.to_string_lossy().into_owned();
     let command = match sandbox::active() {
         Some(sandbox) => sandbox
-            .command("ugrep", args)
+            .command(&program, args)
             .map(|(c, guard)| (c, Some(guard))),
         None => {
-            let mut command = Command::new("ugrep");
+            let mut command = Command::new(&program);
             command.args(args);
             Ok((command, None))
         }
@@ -299,16 +467,13 @@ pub(super) async fn ugrep(args: Vec<String>) -> Result<Option<String>, ToolOutpu
     let (child, _sandboxed) = match spawned {
         Ok(spawned) => spawned,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ToolOutput::error(
-                "ugrep is not installed. Install it (e.g. `apt install ugrep` or \
-                 `brew install ugrep`) to enable the grep and glob tools.",
-            ));
+            return Err(ToolOutput::error(NOT_INSTALLED));
         }
-        Err(e) => return Err(ToolOutput::error(format!("Failed to run ugrep: {e}"))),
+        Err(e) => return Err(ToolOutput::error(format!("Failed to run rg: {e}"))),
     };
     let output = match tokio::time::timeout(TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(ToolOutput::error(format!("Failed to run ugrep: {e}"))),
+        Ok(Err(e)) => return Err(ToolOutput::error(format!("Failed to run rg: {e}"))),
         Err(_) => {
             return Err(ToolOutput::error(
                 "Search timed out; narrow `path` or `glob`",
@@ -316,30 +481,48 @@ pub(super) async fn ugrep(args: Vec<String>) -> Result<Option<String>, ToolOutpu
         }
     };
 
-    // ugrep exits 0 on matches, 1 on no matches, 2 on errors. Files it
-    // cannot read (such as those the sandbox hides) are skipped quietly
-    // but still make it exit 2.
-    let quiet = output.stderr.is_empty();
+    // ripgrep exits 0 on matches, 1 on no matches, 2 on errors. Files it
+    // cannot read (such as those the sandbox hides) still leave results on
+    // stdout with a non-zero status, which are kept.
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     match output.status.code() {
-        Some(0) => {}
-        Some(2) if quiet && !output.stdout.is_empty() => {}
-        Some(1) => return Ok(None),
-        Some(2) if quiet => return Ok(None),
+        Some(0) => Ok(Some(stdout)),
+        Some(1) => Ok(None),
+        Some(2) if !stdout.is_empty() => Ok(Some(stdout)),
         _ => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ToolOutput::error(format!(
-                "ugrep failed: {}",
-                stderr.trim()
-            )));
+            let message = stderr.trim();
+            Err(ToolOutput::error(if message.is_empty() {
+                "rg failed".into()
+            } else {
+                format!("rg failed: {message}")
+            }))
         }
     }
-    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn only_direct_content_previews_long_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.js");
+        let body = format!("{}NEEDLE{}", "界".repeat(100_000), "x".repeat(9000));
+        std::fs::write(&path, format!("before\n{body}\nafter")).unwrap();
+        let input = json!({"path":path,"pattern":"NEEDLE","output_mode":"content","context":1});
+        let direct = GrepTool.run(input.clone()).await;
+        assert!(direct.content.contains("NEEDLE"), "{}", direct.content);
+        assert!(direct.content.contains("-1-before"));
+        assert!(direct.content.contains(":2:…"));
+        assert!(direct.content.contains("-3-after"));
+        assert!(direct.content.len() < 4096);
+        let script = spill::whole(GrepTool.run(input)).await;
+        assert!(script.content.contains(&body));
+        assert!(script.value.unwrap().as_str().unwrap().contains(&body));
+    }
 
     #[tokio::test]
     async fn offset_continues_a_truncated_search() {
@@ -416,5 +599,108 @@ mod tests {
         let schema = GrepTool.input_schema();
         assert_eq!(schema["properties"]["offset"]["type"], json!("integer"));
         assert!(schema["additionalProperties"] == false);
+    }
+
+    #[test]
+    fn finds_rg_beyond_the_inherited_path() {
+        // The desktop app inherits a bare `/usr/bin:/bin` PATH; rg lives in a
+        // per-user prefix (Homebrew, `/usr/local/bin`), so it is still found.
+        let dirs: Vec<std::path::PathBuf> =
+            ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+                .map(std::path::PathBuf::from)
+                .to_vec();
+        if let Some(found) = find_program_in(&dirs, "rg") {
+            assert!(found.is_absolute());
+        }
+    }
+
+    #[test]
+    fn globs_are_anchored_to_the_search_path() {
+        assert_eq!(anchored_globs("*.rs", Some("src")), vec!["*.rs"]);
+        assert_eq!(
+            anchored_globs("deep/*.rs", Some("src")),
+            vec!["src/deep/*.rs"]
+        );
+        assert_eq!(anchored_globs("src/**/*.rs", None), vec!["src/**/*.rs"]);
+        assert_eq!(
+            anchored_globs("src/*.rs", Some("/tmp/repo")),
+            vec!["**/tmp/repo/src/*.rs"]
+        );
+    }
+
+    #[test]
+    fn strip_current_drops_leading_dot_slash() {
+        assert_eq!(strip_current("./a.rs\n./b/c.rs"), "a.rs\nb/c.rs");
+        assert_eq!(strip_current("/abs/a.rs\n./x:1:y"), "/abs/a.rs\nx:1:y");
+    }
+
+    #[tokio::test]
+    async fn rg_finds_and_pages_results() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "needle\n").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "nothing\n").unwrap();
+        std::fs::write(dir.path().join("ignore.txt"), "needle\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignore.txt\n").unwrap();
+        let tool = GrepTool;
+        let root = dir.path().to_string_lossy().to_string();
+        let found = tool
+            .run(json!({"pattern": "needle", "path": root, "glob": "*.rs"}))
+            .await;
+        assert!(!found.is_error, "{}", found.content);
+        assert!(found.content.contains("a.rs"), "{}", found.content);
+        assert!(!found.content.contains("b.rs"), "{}", found.content);
+        let content = tool
+            .run(json!({
+                "pattern": "needle",
+                "path": root,
+                "output_mode": "content",
+                "case_insensitive": true
+            }))
+            .await;
+        assert!(!content.is_error, "{}", content.content);
+        assert!(
+            content.content.contains("a.rs:1:needle"),
+            "{}",
+            content.content
+        );
+        // .gitignore is honoured outside a git repository too.
+        assert!(
+            !content.content.contains("ignore.txt"),
+            "{}",
+            content.content
+        );
+        let counts = tool
+            .run(json!({"pattern": "needle", "path": root, "output_mode": "count"}))
+            .await;
+        assert!(!counts.is_error, "{}", counts.content);
+        let counts = counts.value.unwrap();
+        let object = counts.as_object().unwrap();
+        let a = object
+            .iter()
+            .find(|(key, _)| key.ends_with("a.rs"))
+            .map(|(_, n)| n.clone());
+        assert_eq!(a, Some(json!(1)), "{counts}");
+        assert!(!object.keys().any(|key| key.ends_with("b.rs")), "{counts}");
+    }
+
+    #[tokio::test]
+    async fn invalid_regex_retries_as_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "const [changing, set]\n").unwrap();
+        let tool = GrepTool;
+        let out = tool
+            .run(json!({
+                "pattern": "const [changing",
+                "path": dir.path().to_string_lossy(),
+                "output_mode": "content"
+            }))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("a.txt:1:"), "{}", out.content);
+        assert!(
+            out.content.contains("was not a valid regex"),
+            "{}",
+            out.content
+        );
     }
 }

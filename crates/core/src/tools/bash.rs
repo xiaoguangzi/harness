@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::RwLock;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -20,33 +19,20 @@ const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub(super) const MAX_TIMEOUT_MS: u64 = 600_000;
 // The agent scopes this state to one turn, including concurrent Code Mode
 // calls. Direct user commands and independent agents never share it.
-#[derive(Default)]
-pub(crate) struct CommandWatch {
-    failures: std::collections::HashMap<(PathBuf, String), (u32, std::time::Instant)>,
-    round: CommandStats,
-}
-
 #[derive(Default, serde::Serialize)]
 pub(crate) struct CommandStats {
-    pub slow: u32,
     pub timeouts: u32,
-    pub skipped: u32,
+    pub errors: u32,
     pub longest_ms: u64,
 }
 
 tokio::task_local! {
-    pub(crate) static COMMAND_WATCH: std::cell::RefCell<CommandWatch>;
+    pub(crate) static COMMAND_STATS: std::cell::RefCell<CommandStats>;
 }
 
-pub(crate) fn round_stats(reset: bool) -> CommandStats {
-    COMMAND_WATCH
-        .try_with(|state| {
-            let mut state = state.borrow_mut();
-            if reset {
-                state.failures.clear();
-            }
-            std::mem::take(&mut state.round)
-        })
+pub(crate) fn take_round_stats() -> CommandStats {
+    COMMAND_STATS
+        .try_with(|stats| stats.take())
         .unwrap_or_default()
 }
 
@@ -56,28 +42,9 @@ async fn monitored(
     yield_ms: Option<u64>,
     execution: super::scheduling::Guard,
 ) -> ToolOutput {
-    let key = (super::workdir::get(), command.trim().to_owned());
-    let skip = COMMAND_WATCH
-        .try_with(|state| {
-            let mut state = state.borrow_mut();
-            let blocked = state
-                .failures
-                .get(&key)
-                .is_some_and(|(count, at)| *count >= 2 && at.elapsed() < Duration::from_secs(300));
-            if blocked {
-                state.round.skipped += 1;
-            }
-            blocked
-        })
-        .unwrap_or(false);
-    if skip {
-        return ToolOutput::error(
-            "Skipped: this foreground command already timed out twice. Inspect logs or locks, isolate the failing case, or report the blocker. Do not retry with a longer timeout.",
-        );
-    }
     let start = std::time::Instant::now();
     let mut timed_out = false;
-    let mut result = run_command(
+    let result = run_command(
         command,
         limit,
         &mut timed_out,
@@ -87,23 +54,12 @@ async fn monitored(
     )
     .await;
     let elapsed = start.elapsed().as_millis() as u64;
-    let _ = COMMAND_WATCH.try_with(|state| {
-        let mut state = state.borrow_mut();
-        state.round.longest_ms = state.round.longest_ms.max(elapsed);
-        if elapsed >= 30_000 {
-            state.round.slow += 1;
-        }
-        if timed_out {
-            state.round.timeouts += 1;
-            let entry = state.failures.entry(key).or_insert((0, start));
-            *entry = (entry.0 + 1, std::time::Instant::now());
-        } else {
-            state.failures.remove(&key);
-        }
+    let _ = COMMAND_STATS.try_with(|stats| {
+        let mut stats = stats.borrow_mut();
+        stats.longest_ms = stats.longest_ms.max(elapsed);
+        stats.timeouts += u32::from(timed_out);
+        stats.errors += u32::from(result.is_error);
     });
-    if timed_out {
-        result.content.push_str("\nInspect the last progress line and any lock contention. Narrow the command before retrying; avoid hiding live output behind a tail pipeline.");
-    }
     result
 }
 
@@ -264,7 +220,7 @@ async fn execute(input: Value, guard: super::scheduling::Guard) -> ToolOutput {
             Ok(id) => ToolOutput::ok(format!(
                 "Started in the background as {id}. Read its output with bash_output, and stop it with \
                  kill_shell. Continue independent work; use wait_tasks when you need its result. \
-                 Otherwise you will be told when it exits. Don't poll it in a loop."
+                 Otherwise you will be told when it exits."
             )),
             Err(e) => ToolOutput::error(e),
         };
@@ -536,7 +492,7 @@ const FILE_INSPECTION: &[&str] = &[
 
 /// The first non-`cd` command of `command` if it is a shell file read,
 /// search or listing command, or `git grep`/`git ls-files`. Used only for
-/// efficiency feedback, never to refuse a command. Pipelines starting with a program (`cargo test |
+/// activity tracking, never to refuse a command. Pipelines starting with a program (`./run-tests |
 /// grep failed`) are left alone, as is anything the shell parser cannot
 /// split.
 pub(crate) fn inspects_files(command: &str) -> Option<&'static str> {
@@ -589,7 +545,7 @@ mod tests {
             "grep -rn foo .",
             "cd /repo && grep -rn foo .",
             "cd /repo && sed -n '1,120p' src/main.rs",
-            "cat Cargo.toml | head -20",
+            "cat README.md | head -20",
             "ls -la",
             "find src -name '*.rs'",
             "rg foo src",
@@ -603,9 +559,9 @@ mod tests {
     #[test]
     fn leaves_commands_that_do_real_work_alone() {
         for command in [
-            "cargo test",
-            "cargo test 2>&1 | grep failed",
-            "cd /repo && cargo build",
+            "./run-tests",
+            "./run-tests 2>&1 | grep failed",
+            "cd /repo && ./build",
             "git status --short | head -5",
             "echo foo | grep foo",
             "python3 - <<'EOF'\nprint('grep')\nEOF",

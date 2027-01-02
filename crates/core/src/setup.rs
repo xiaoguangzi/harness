@@ -326,6 +326,7 @@ impl Env {
     /// subagents choose from.
     pub fn base_tools(&self) -> ToolRegistry {
         let mut registry = ToolRegistry::with_defaults(self.files.clone());
+        registry.register(crate::agent::AdvisorTool);
         let skill_tool = SkillTool::new(&self.ext.skills, self.forks.clone());
         if !skill_tool.is_empty() {
             registry.register(skill_tool);

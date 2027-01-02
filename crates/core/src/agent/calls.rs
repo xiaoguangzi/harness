@@ -16,8 +16,7 @@ use crate::runtime::{self, Phase};
 use crate::security::permissions::{self, Decision, Permissions, Request};
 use crate::tools::{ToolOutput, ToolRegistry};
 
-/// Count work inside scripts as well as top-level calls. These are hints
-/// for the next model request only, never permission or execution rules.
+/// Track lookups and cache invalidation across scripts and top-level calls.
 #[derive(Default)]
 pub(super) struct Activity {
     pub read_cache_hits: usize,
@@ -319,6 +318,11 @@ type Shown = tokio::sync::mpsc::UnboundedSender<CallEvent>;
 /// A call a `code` script made, for the frontend: it started, a hook has a
 /// notice about it, or it ended.
 enum CallEvent {
+    Consult(
+        tokio::sync::oneshot::Sender<anyhow::Result<(crate::llm::Client, Arc<super::UsageLog>)>>,
+    ),
+    Advice(crate::llm::advisor::Outcome),
+    AdvisorRefused(String),
     Start {
         id: String,
         name: String,
@@ -350,6 +354,15 @@ enum CallEvent {
 impl CallEvent {
     fn handle(self, agent: &Agent, observer: &mut dyn Observer, activity: &mut Activity) {
         match self {
+            Self::Consult(tx) => {
+                let client = agent.client.advisor_client();
+                if let Ok(c) = &client {
+                    observer.on_advisor_start(c.spec());
+                }
+                let _ = tx.send(client.map(|c| (c, agent.usage.clone())));
+            }
+            Self::Advice(outcome) => observer.on_advisor_result(&outcome),
+            Self::AdvisorRefused(reason) => observer.on_advisor_refused(&reason),
             Self::Start {
                 id,
                 name,
@@ -624,6 +637,9 @@ tokio::task_local! {
     static NESTED: Nested;
 }
 
+mod consultation;
+pub(crate) use consultation::AdvisorTool;
+
 /// An exact edit can check a snippet against the file itself only when
 /// the equivalent Read needs no permission or hook handling. This applies
 /// to top-level calls and `code` script calls in a conversation alike, as
@@ -831,6 +847,42 @@ mod tests {
 
     async fn run_under(nested: Nested, tools: &ToolRegistry, input: Value) -> ToolOutput {
         NESTED.scope(nested, tools.run("edit", input)).await
+    }
+
+    #[tokio::test]
+    async fn large_search_stays_in_js_even_when_a_script_throws() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.js");
+        std::fs::write(
+            &path,
+            format!("NEEDLE{}END", "private_payload".repeat(25_000)),
+        )
+        .unwrap();
+        use crate::tools::{GrepTool, Tool, code::CodeTool};
+        let mut registry = ToolRegistry::new();
+        registry.register(GrepTool);
+        let tool = CodeTool::new(&registry);
+        let run = |input| {
+            NESTED.scope(
+                nested(default_permissions(), empty_hooks()),
+                tool.run(input),
+            )
+        };
+        let search = format!("search('NEEDLE', {}, 0, 1)", json!(path));
+        let ok = run(json!({"code":format!("const hits = await {search}; [hits.length > 360000, hits.endsWith('END')]")})).await;
+        assert!(
+            !ok.is_error && ok.content.matches("true").count() == 2,
+            "{}",
+            ok.content
+        );
+        let failed = run(json!({"code":format!("await Promise.all([{search}.nothrow()])")})).await;
+        assert!(
+            failed.is_error && failed.content.contains("TypeError"),
+            "{}",
+            failed.content
+        );
+        assert!(!failed.content.contains("private_payload"));
+        assert!(failed.content.len() < 4096);
     }
 
     #[tokio::test]

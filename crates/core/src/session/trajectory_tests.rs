@@ -86,7 +86,6 @@ fn trajectory_is_removed_with_the_session() {
             system: None,
             tools: None,
             effort: None,
-            tool_mode: None,
             browser_mode: None,
             project_id: None,
             orchestrator: false,

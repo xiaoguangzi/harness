@@ -49,6 +49,8 @@ async fn gateway(replies: Vec<(Value, &'static str)>) -> (String, Arc<Mutex<Vec<
             let mut events = Vec::new();
             if block["type"] == "text" {
                 start["text"] = json!("");
+            } else if block["type"] == "tool_use" {
+                start["input"] = json!({});
             }
             events
                 .push(json!({"type": "message_start", "message": {"usage": {"input_tokens": 50}}}));
@@ -56,6 +58,10 @@ async fn gateway(replies: Vec<(Value, &'static str)>) -> (String, Arc<Mutex<Vec<
             if block["type"] == "text" {
                 events.push(json!({"type": "content_block_delta", "index": 0,
                     "delta": {"type": "text_delta", "text": block["text"]}}));
+            }
+            if block["type"] == "tool_use" && block["input"] != json!({}) {
+                events.push(json!({"type":"content_block_delta", "index":0,
+                    "delta":{"type":"input_json_delta", "partial_json":block["input"].to_string()}}));
             }
             events.push(json!({"type": "content_block_stop", "index": 0}));
             events.push(json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}));
@@ -319,36 +325,435 @@ async fn a_handoff_fits_a_small_window_and_frees_space() {
 }
 
 #[test]
-fn deepseek_compacts_early_only_on_measured_input_and_later_with_a_warm_cache() {
+fn compaction_follows_the_window_for_all_models() {
+    for model in ["deepseek-v4.1-flash", "custom"] {
+        let mut agent = Agent::new(
+            client(model, "http://127.0.0.1:9"),
+            ToolRegistry::new(),
+            "system",
+        );
+        agent.messages.resize(13, Message::user(vec![]));
+        let limit = agent.context_limit();
+        assert_eq!(limit, 886_000);
+        assert_eq!(agent.compaction_due(500_000), None);
+        assert_eq!(agent.compaction_due(limit - 1), None);
+        assert_eq!(agent.compaction_due(limit), Some(Due::Window));
+    }
+}
+
+#[test]
+fn deepseek_defaults_to_high_and_respects_session_overrides() {
+    use crate::llm::Effort;
+    let mut client = client("deepseek-v4.1-flash", "http://127.0.0.1:9");
+    assert_eq!(client.effort(), Effort::High);
+    client.set_effort(Some(Effort::Medium));
+    assert_eq!(client.effort(), Effort::Medium);
+    client.set_effort(None);
+    assert_eq!(client.effort(), Effort::High);
+}
+
+#[tokio::test]
+async fn deepseek_high_summary_extends_the_main_request() {
+    let (url, bodies) = gateway(vec![reply("done"), reply("summary")]).await;
     let mut agent = Agent::new(
-        client("deepseek-v4.1-flash", "http://127.0.0.1:9"),
+        client("deepseek-v4.1-flash", &url),
         ToolRegistry::new(),
         "system",
     );
-    agent.messages.resize(13, Message::user(vec![]));
-    agent.context = Some((13, 172_247));
-    let mut due = |input_tokens: u64, cache_read_tokens, state: &TurnState| {
-        agent.last_request = Some(super::super::LastRequest {
-            prefix: agent.request_prefix(&agent.initial_tools().0),
-            head: None,
-            usage: Some(Usage {
-                input_tokens,
-                cache_read_tokens,
-                ..Usage::default()
-            }),
-        });
-        agent.compaction_due(state, input_tokens.max(172_247), &mut json!({}))
+    let mut seen = Seen::default();
+    agent
+        .run_turn(vec![text("first")], &mut seen)
+        .await
+        .unwrap();
+    agent.compact(None, &mut seen).await.unwrap();
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies[0]["output_config"]["effort"], "high");
+    assert_extends(&bodies[0], &bodies[1]);
+}
+
+#[tokio::test]
+async fn incremental_checkpoint_reuses_prefix_and_reloads_the_verbatim_suffix() {
+    let (url, bodies) = gateway(vec![reply("done"), reply("checkpoint")]).await;
+    let mut agent = Agent::new(
+        client("deepseek-v4.1-flash", &url),
+        ToolRegistry::new(),
+        "system",
+    );
+    let mut seen = Seen::default();
+    for i in 0..9 {
+        agent.messages.push(Message::user(vec![text(&format!(
+            "task {i} {}",
+            "x".repeat(2048)
+        ))]));
+        agent.messages.push(assistant(vec![text("done")]));
+    }
+    agent
+        .run_turn(vec![text(&"y".repeat(2048))], &mut seen)
+        .await
+        .unwrap();
+    agent.context = Some((20, 500_000));
+    let prefix = agent.request_prefix(&agent.initial_tools().0);
+    let plan = agent
+        .plan_compaction(Some(Due::Window), &prefix.tools)
+        .unwrap();
+    assert_eq!(plan.cut, 16);
+    let original = agent.messages[16..].to_vec();
+    agent.checkpoints = true;
+    agent.history.begin(0, "old".into());
+    agent.history.begin(16, "recent".into());
+    agent.turn_start = Some(16);
+    agent
+        .compact_history(Some(Due::Window), None, &prefix, &mut seen)
+        .await
+        .unwrap();
+    let bodies = bodies.lock().unwrap();
+    let mut main = bodies[0].clone();
+    main["messages"].as_array_mut().unwrap().truncate(16);
+    assert_extends(&main, &bodies[1]);
+    assert_eq!(bodies[1]["messages"].as_array().unwrap().len(), 17);
+    assert_eq!(agent.turn_start, Some(1));
+    assert_eq!(agent.history.checkpoints()[0].message, 1);
+    assert_eq!(agent.archived_messages.len(), 16);
+    for _ in 0..2 {
+        assert_eq!(agent.messages.len(), 5);
+        for (m, expected) in agent.messages[1..].iter().zip(&original) {
+            assert_eq!(m.content, expected.content);
+            assert_eq!(m.role, expected.role);
+            assert_eq!(m.source, expected.source);
+            assert_eq!(m.at, expected.at);
+        }
+        agent.reload(agent.conversation());
+    }
+}
+
+#[tokio::test]
+async fn handoff_uses_edited_lines_and_translates_earlier_reads() {
+    use crate::tools::{EditTool, Tool};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.txt");
+    let src = (1..=3000)
+        .map(|n| format!("record {n}\n"))
+        .collect::<String>();
+    std::fs::write(&path, src).unwrap();
+    let files = FileTracker::default();
+    let read = ReadTool::new(files.clone())
+        .run(json!({"path":path,"offset":2700,"limit":3}))
+        .await;
+    assert!(!read.is_error, "{}", read.content);
+    let edit = EditTool::new(files.clone())
+        .run(json!({"path":path,"old_string":"record 1500\n","new_string":"changed\ninserted\n"}))
+        .await;
+    assert!(!edit.is_error, "{}", edit.content);
+    let block = crate::mentions::reattach(&path, 1000, &files).unwrap();
+    let body = block["text"].as_str().unwrap();
+    assert!(
+        body.contains("1500\tchanged") && body.contains("2701\trecord 2700"),
+        "{body}"
+    );
+    assert!(!body.contains("1\trecord 1\n"));
+    assert!(files.check_writable_whole(&path).is_err());
+}
+
+#[tokio::test]
+async fn repeated_incremental_compaction_preserves_pending_input_and_saved_results() {
+    let (url, bodies) = gateway(vec![reply("first checkpoint"), reply("second checkpoint")]).await;
+    let mut agent = Agent::new(
+        client("deepseek-v4.1-flash", &url),
+        ToolRegistry::new(),
+        "system",
+    );
+    let prefix = agent.request_prefix(&agent.initial_tools().0);
+    let mut seen = Seen::default();
+    agent
+        .messages
+        .push(Message::user(vec![text("initial task")]));
+    for round in 0..2 {
+        for n in 0..10 {
+            let id = format!("{round}-{n}");
+            agent.messages.push(assistant(vec![
+                json!({"type":"tool_use","name":"read","id":id,"input":{}}),
+            ]));
+            agent.messages.push(Message::user(vec![json!({"type":"tool_result","tool_use_id":id,"content":format!("{id} {}", "z".repeat(4000))})]));
+        }
+        let last = agent.messages.len() - 1;
+        agent
+            .full_results
+            .insert((last, 0), json!(format!("original {round}")));
+        agent.messages.push(assistant(vec![text("done")]));
+        agent.context = Some((agent.messages.len(), 500_000));
+        let pending = format!("pending request {round}");
+        agent.messages.push(Message::user(vec![text(&pending)]));
+        let total = agent.conversation_len();
+        agent
+            .compact_history(Some(Due::Window), None, &prefix, &mut seen)
+            .await
+            .unwrap();
+        assert_eq!(agent.conversation_len(), total + 1);
+        assert!(!bodies.lock().unwrap()[round].to_string().contains(&pending));
+        assert_eq!(agent.messages.last().unwrap().content[0]["text"], pending);
+        let saved = agent.conversation();
+        assert_eq!(
+            saved[saved.len() - 3].content[0]["content"],
+            format!("original {round}")
+        );
+        assert_eq!(saved.iter().filter(|m| is_compacted(m)).count(), round + 1);
+        agent.reload(saved);
+        assert_eq!(agent.messages.iter().filter(|m| is_compacted(m)).count(), 1);
+        assert_eq!(agent.messages.last().unwrap().content[0]["text"], pending);
+    }
+}
+
+#[tokio::test]
+async fn window_compaction_reuses_cached_prefix_and_continues_with_original_tail() {
+    for model in ["deepseek-v4.1-flash", "custom"] {
+        let (url, bodies) = gateway(vec![
+            reply("latest answer"),
+            reply("older history"),
+            reply("continued"),
+        ])
+        .await;
+        let mut tools = ToolRegistry::new();
+        tools.register(GrepTool);
+        tools.register(GlobTool);
+        let mut agent = Agent::new(client(model, &url), tools, "system");
+        let mut seen = Seen::default();
+        for i in 0..12 {
+            agent.messages.push(Message::user(vec![text(&format!(
+                "message {i} {}",
+                "x".repeat(2048)
+            ))]));
+            agent.messages.push(assistant(vec![text("done")]));
+        }
+        agent
+            .run_turn(vec![text(&"y".repeat(2048))], &mut seen)
+            .await
+            .unwrap();
+        agent.context = Some((agent.messages.len(), agent.context_limit()));
+        agent
+            .run_turn(vec![text("new prompt")], &mut seen)
+            .await
+            .unwrap();
+        let requests = bodies.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let [main, summary, next] = requests.as_slice() else {
+            unreachable!()
+        };
+        let cut = summary["messages"].as_array().unwrap().len() - 1;
+        let previous = main["messages"].as_array().unwrap();
+        assert!(cut > 0 && cut < previous.len());
+        let mut prefix = main.clone();
+        prefix["messages"].as_array_mut().unwrap().truncate(cut);
+        assert_extends(&prefix, summary);
+        assert_eq!(main["cache_control"], summary["cache_control"]);
+        assert!(!summary["messages"].to_string().contains("new prompt"));
+        let messages = next["messages"].as_array().unwrap();
+        assert!(messages[0].to_string().contains("older history"));
+        assert_eq!(messages[1..1 + previous.len() - cut], previous[cut..]);
+        assert!(
+            messages[messages.len() - 2]
+                .to_string()
+                .contains("latest answer")
+        );
+        assert!(messages.last().unwrap().to_string().contains("new prompt"));
+    }
+}
+
+#[tokio::test]
+async fn compact_preserves_cached_image_prefix_after_reload() {
+    let (url, bodies) = gateway(vec![reply("first"), reply("second"), reply("summary")]).await;
+    let mut agent = Agent::new(client("custom", &url), ToolRegistry::new(), "system");
+    let mut seen = Seen::default();
+    let image =
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}});
+    agent
+        .run_turn(vec![text("inspect"), image], &mut seen)
+        .await
+        .unwrap();
+    agent.reload(agent.conversation());
+    agent
+        .run_turn(vec![text("continue")], &mut seen)
+        .await
+        .unwrap();
+    agent.compact(None, &mut seen).await.unwrap();
+    let bodies = bodies.lock().unwrap();
+    assert!(bodies[0]["messages"].to_string().contains("YWJj"));
+    assert_extends(&bodies[0], &bodies[1]);
+    assert_extends(&bodies[1], &bodies[2]);
+}
+
+#[tokio::test]
+async fn instructions_next_request_refreshes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("CLAUDE.md");
+    std::fs::write(&path, "fallback-sentinel").unwrap();
+    let (url, bodies) = gateway(vec![reply("preview"), reply("done"), reply("again")]).await;
+    crate::tools::workdir::scope(Some(dir.path().to_owned()), async {
+        let tools = ToolRegistry::with_defaults(FileTracker::default());
+        let system = crate::prompt::main(&tools);
+        let mut agent = Agent::new(client("model", &url), tools, system);
+        let mut seen = Seen::default();
+        agent
+            .run_turn(vec![text("first")], &mut seen)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "preferred-sentinel").unwrap();
+        for _ in 0..2 {
+            agent.run_turn(vec![text("next")], &mut seen).await.unwrap();
+        }
+    })
+    .await;
+    let requests = bodies.lock().unwrap();
+    assert!(
+        requests[0]["system"]
+            .to_string()
+            .contains("fallback-sentinel")
+    );
+    assert!(
+        requests[1]["system"]
+            .to_string()
+            .contains("preferred-sentinel")
+    );
+    assert!(
+        !requests[1]["system"]
+            .to_string()
+            .contains("fallback-sentinel")
+    );
+    assert_eq!(requests[1]["system"], requests[2]["system"]);
+}
+
+#[tokio::test]
+async fn instructions_init_write_refreshes_before_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("AGENTS.md");
+    let call = json!({"type":"tool_use","id":"w1","name":"write","input":{"path":path,"content":"written-sentinel"}});
+    let (url, _) = gateway(vec![(call, "tool_use"), reply("done")]).await;
+    crate::tools::workdir::scope(Some(dir.path().to_owned()), async {
+        let tools = ToolRegistry::with_defaults(FileTracker::default());
+        let system = crate::prompt::main(&tools);
+        let mut agent = Agent::new(client("model", &url), tools, system);
+        agent.permissions().set_mode(Mode::BypassPermissions);
+        agent.set_prompt_label("/init");
+        agent
+            .run_turn(
+                vec![text(&crate::prompt::init("").unwrap())],
+                &mut Seen::default(),
+            )
+            .await
+            .unwrap();
+        assert!(path.is_file(), "{:?}", agent.messages());
+        assert!(agent.system().contains("written-sentinel"));
+        assert!(crate::prompt::orchestrator(agent.tools()).contains("written-sentinel"));
+        assert!(
+            crate::prompt::subagent(&crate::subagent::explore(), agent.tools())
+                .contains("written-sentinel")
+        );
+    })
+    .await;
+}
+
+/// `/init` explores with the file tools offered directly, while a normal turn
+/// in code mode keeps them in scripts.
+#[tokio::test]
+async fn init_turn_offers_the_file_tools_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, bodies) = gateway(vec![reply("done"), reply("done")]).await;
+    let names = |body: &Value| -> Vec<String> {
+        body["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
     };
-    let state = TurnState::default();
-    assert_eq!(due(148_479, 142_848, &state), None);
-    assert_eq!(due(155_000, 0, &state), None);
-    assert_eq!(due(200_000, 160_000, &state), None);
-    assert_eq!(due(240_000, 235_000, &state), Some(Due::Early));
-    assert_eq!(due(200_000, 0, &state), Some(Due::Early));
-    let stopped = TurnState {
-        no_early: true,
-        ..TurnState::default()
-    };
-    assert_eq!(due(280_000, 0, &stopped), None);
-    assert_eq!(due(980_000, 0, &stopped), Some(Due::Window));
+    crate::tools::workdir::scope(Some(dir.path().to_owned()), async {
+        let mut tools = ToolRegistry::with_defaults(FileTracker::default());
+        let base = tools.clone();
+        let reporter: crate::subagent::Reporter = Arc::new(|_: &Value| {});
+        tools.register_arc(Arc::new(crate::subagent::AgentTool::new(
+            Arc::new(vec![crate::subagent::explore()]),
+            base,
+            client("model", &url),
+            reporter,
+        )));
+        let code = crate::tools::code::CodeTool::new(&tools);
+        tools.register(code);
+        let system = crate::prompt::main(&tools);
+        let mut agent = Agent::new(client("model", &url), tools, system);
+        agent.permissions().set_mode(Mode::BypassPermissions);
+        agent.set_prompt_label("/init");
+        agent
+            .run_turn(
+                vec![text(&crate::prompt::init("").unwrap())],
+                &mut Seen::default(),
+            )
+            .await
+            .unwrap();
+        agent.set_prompt_label("next");
+        agent
+            .run_turn(vec![text("next")], &mut Seen::default())
+            .await
+            .unwrap();
+        let requests = bodies.lock().unwrap();
+        let init = names(&requests[0]);
+        for expected in ["read", "grep", "glob", "code", "agent"] {
+            assert!(init.contains(&expected.to_string()), "{init:?}");
+        }
+        let next = names(&requests[1]);
+        assert!(!next.contains(&"read".to_string()), "{next:?}");
+        assert!(next.contains(&"code".to_string()), "{next:?}");
+        assert!(next.contains(&"agent".to_string()), "{next:?}");
+    })
+    .await;
+}
+
+/// `/init` may hand read-only exploration to a subagent: the `agent` tool is
+/// offered on its turn and the report returns to the turn that writes.
+#[tokio::test]
+async fn init_turn_can_start_a_subagent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, bodies) = gateway(vec![
+        (
+            json!({"type": "tool_use", "id": "s1", "name": "agent", "input": {
+                "agent_type": "explore", "description": "locate main", "prompt": "Where is main?"
+            }}),
+            "tool_use",
+        ),
+        reply("main is in src/main.rs:1"),
+        reply("done"),
+    ])
+    .await;
+    crate::tools::workdir::scope(Some(dir.path().to_owned()), async {
+        let mut tools = ToolRegistry::with_defaults(FileTracker::default());
+        let base = tools.clone();
+        let reporter: crate::subagent::Reporter = Arc::new(|_: &Value| {});
+        tools.register_arc(Arc::new(crate::subagent::AgentTool::new(
+            Arc::new(vec![crate::subagent::explore()]),
+            base,
+            client("model", &url),
+            reporter,
+        )));
+        let system = crate::prompt::main(&tools);
+        let mut agent = Agent::new(client("model", &url), tools, system);
+        agent.permissions().set_mode(Mode::BypassPermissions);
+        agent.set_prompt_label("/init");
+        agent
+            .run_turn(
+                vec![text(&crate::prompt::init("").unwrap())],
+                &mut Seen::default(),
+            )
+            .await
+            .unwrap();
+        let requests = bodies.lock().unwrap();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(
+            requests[1].to_string().contains("You find things out"),
+            "{}",
+            requests[1]["system"]
+        );
+        assert!(requests[2].to_string().contains("main is in src/main.rs:1"));
+    })
+    .await;
 }

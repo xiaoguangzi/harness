@@ -411,12 +411,24 @@ impl Permissions {
         let network = matches!(
             name,
             crate::tools::web_fetch::NAME
+                | "advisor"
                 | "deepseek_search"
                 | "deepseek_fetch"
                 | "chrome_navigate"
                 | "install_skill"
         );
-        let reads = tool.is_some_and(|t| t.read_only()) && !network;
+        let reads =
+            (tool.is_some_and(|t| t.read_only()) || self.bash_reads(name, input)) && !network;
+        // Plan mode refuses every call that changes things before any rule,
+        // hook or MCP approval can allow it: only reads run, and a network
+        // tool asks unless a rule allows it.
+        if self.mode() == Mode::Plan && !reads && !network {
+            return Decision::Deny(
+                "Plan mode is on: only tools and commands that only read run. Finish researching and present your plan; the user \
+                 turns plan mode off to have you carry it out."
+                    .into(),
+            );
+        }
         let approval = tool.map(|t| t.approval()).unwrap_or_default();
         if approval == Approval::Prompt || (approval == Approval::Writes && !reads) {
             return Decision::Ask("the MCP server's approval policy asks for it".into());
@@ -440,7 +452,6 @@ impl Permissions {
             Mode::BypassPermissions => Decision::Allow,
             _ if reads => Decision::Allow,
             // Research, which plan mode is for; these can send data out, so they ask.
-            Mode::Plan if network => Decision::Ask("it reaches the network".into()),
             _ if network => Decision::Ask("it reaches the network".into()),
             Mode::Plan => Decision::Deny(
                 "Plan mode is on: only tools and commands that only read run. Finish researching and present your plan; the user \
@@ -520,6 +531,18 @@ impl Permissions {
                 .find(|r| r.matches(tool, &input))
                 .map(|r| r.text.clone())
         })
+    }
+
+    /// Whether a `bash` call runs only commands that change nothing.
+    fn bash_reads(&self, name: &str, input: &Value) -> bool {
+        name == "bash"
+            && input["command"]
+                .as_str()
+                .and_then(commands)
+                .is_some_and(|commands| {
+                    let reads = self.reading(&commands);
+                    !commands.is_empty() && commands.iter().all(|c| reads(c))
+                })
     }
 
     /// Which commands of a compound `bash` one (`commands`) only read, and
@@ -767,4 +790,110 @@ fn command_rule(name: &str, command: &str) -> Option<String> {
         .ok()
         .filter(|r| r.matches_command(command))
         .map(|_| rule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{Tool, ToolOutput, bash::BashTool};
+    use serde_json::json;
+
+    struct Fake {
+        name: &'static str,
+        read_only: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for Fake {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "fake"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn read_only(&self) -> bool {
+            self.read_only
+        }
+
+        async fn run(&self, _input: Value) -> ToolOutput {
+            unreachable!()
+        }
+    }
+
+    fn plan(settings: Value) -> Permissions {
+        Permissions::with_config(Arc::new(serde_json::from_value(settings).unwrap()))
+    }
+
+    #[test]
+    fn plan_mode_refuses_changes_even_when_a_rule_allows_them() {
+        let permissions = plan(json!({
+            "defaultMode": "plan",
+            "allow": ["Edit", "Write", "Bash"],
+        }));
+        for name in ["edit", "write"] {
+            let tool = Fake {
+                name,
+                read_only: false,
+            };
+            assert!(matches!(
+                permissions.decide(name, Some(&tool), &json!({"path": "src/main.rs"}), None),
+                Decision::Deny(_)
+            ));
+        }
+        let read = Fake {
+            name: "read",
+            read_only: true,
+        };
+        assert_eq!(
+            permissions.decide("read", Some(&read), &json!({"path": "src/main.rs"}), None),
+            Decision::Allow
+        );
+        let bash = BashTool;
+        assert_eq!(
+            permissions.decide(
+                "bash",
+                Some(&bash),
+                &json!({"command": "cat README.md"}),
+                None
+            ),
+            Decision::Allow
+        );
+        assert!(matches!(
+            permissions.decide(
+                "bash",
+                Some(&bash),
+                &json!({"command": "npm run build"}),
+                None
+            ),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn plan_mode_asks_before_network_tools_unless_a_rule_allows_them() {
+        let fetch = Fake {
+            name: crate::tools::web_fetch::NAME,
+            read_only: false,
+        };
+        let input = json!({"url": "https://example.com"});
+        assert_eq!(
+            plan(json!({"defaultMode": "plan"})).decide("web_fetch", Some(&fetch), &input, None),
+            Decision::Ask("it reaches the network".into())
+        );
+        assert_eq!(
+            plan(json!({"defaultMode": "plan", "allow": ["WebFetch"]})).decide(
+                "web_fetch",
+                Some(&fetch),
+                &input,
+                None
+            ),
+            Decision::Allow
+        );
+    }
 }
