@@ -1986,12 +1986,6 @@ async fn set_session_project(
 const TITLE_MAX_CHARS: usize = 20;
 const PROJECT_TITLE_MAX_CHARS: usize = 40;
 
-/// Validates and normalizes a session title: trimmed, non-empty and at most
-/// `TITLE_MAX_CHARS` characters.
-fn clean_session_title(title: &str) -> Result<String, String> {
-    clean_title(title, TITLE_MAX_CHARS)
-}
-
 fn clean_title(title: &str, limit: usize) -> Result<String, String> {
     clean_title_within(title, Some(limit))
 }
@@ -3835,23 +3829,32 @@ mod title_tests {
 
     #[test]
     fn title_validation_trims_and_limits_unicode_chars() {
-        assert_eq!(clean_session_title("  修复登录  ").unwrap(), "修复登录");
         assert_eq!(
-            clean_session_title("一二三四五六七八九十一二三四五六七八九十").unwrap(),
+            clean_title("  修复登录  ", TITLE_MAX_CHARS).unwrap(),
+            "修复登录"
+        );
+        assert_eq!(
+            clean_title("一二三四五六七八九十一二三四五六七八九十", TITLE_MAX_CHARS).unwrap(),
             "一二三四五六七八九十一二三四五六七八九十"
         );
-        assert!(clean_session_title("").is_err());
-        assert!(clean_session_title("   ").is_err());
+        assert!(clean_title("", TITLE_MAX_CHARS).is_err());
+        assert!(clean_title("   ", TITLE_MAX_CHARS).is_err());
         // 21 Unicode characters, even though 21 chars are 21 chars not 3
         // bytes-per-char: the limit counts characters, not bytes.
-        assert!(clean_session_title("一二三四五六七八九十一二三四五六七八九十一").is_err());
-        assert!(clean_session_title("abcdefghijklmnopqrstu").is_err());
+        assert!(
+            clean_title(
+                "一二三四五六七八九十一二三四五六七八九十一",
+                TITLE_MAX_CHARS
+            )
+            .is_err()
+        );
+        assert!(clean_title("abcdefghijklmnopqrstu", TITLE_MAX_CHARS).is_err());
         // 20 English characters are allowed, as are 20 CJK characters.
         assert_eq!(
-            clean_session_title("abcdefghijklmnopqrst").unwrap(),
+            clean_title("abcdefghijklmnopqrst", TITLE_MAX_CHARS).unwrap(),
             "abcdefghijklmnopqrst"
         );
-        assert!(clean_session_title("ab\ncd").is_err());
+        assert!(clean_title("ab\ncd", TITLE_MAX_CHARS).is_err());
     }
 
     #[test]
