@@ -1,11 +1,12 @@
-//! Reclaim stale Harness test directories left under the system temp dir.
+//! Reclaim stale Harness temporary entries left under the system temp dir.
 //!
-//! The rules mirror `scripts/temp-gc.mjs`: only direct children with known
-//! Harness test prefixes (or entries inside the dedicated `harness-test/`
-//! namespace) older than the TTL and not owned by a live process are removed.
-//! Never touches `~/.harness`, `harness-runtime.*` backups, `harness-<uid>`
-//! runtime files (they have their own 7-day sweep), source checkouts, or
-//! arbitrary `.tmp*` directories.
+//! The rules mirror `scripts/temp-gc.mjs`: project tests and scripts keep
+//! their scratch directories inside the dedicated `harness-test/` namespace,
+//! whose children (any name) are removed once older than the TTL and not owned
+//! by a live process. At the top level only the few product-owned prefixes
+//! below and MCP/LSP logs are considered. Never touches `~/.harness`,
+//! `harness-runtime.*` backups, `harness-<uid>` runtime files (they have their
+//! own 7-day sweep), source checkouts, or arbitrary `.tmp*` directories.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,22 +14,11 @@ use std::time::{Duration, SystemTime};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(24 * 3600);
 const TEST_ROOT: &str = "harness-test";
+/// Product-owned temp names still created directly in the system temp dir.
+/// Tests and scripts create their scratch dirs inside [`TEST_ROOT`], so they
+/// need no entry here.
 const PREFIXES: &[&str] = &[
-    "harness-steering-",
-    "harness-agent-documents-config-",
-    "harness-orchestrator-config-",
-    "harness-session-tools-config-",
-    "harness-office-edit-",
-    "harness-projects-",
-    "harness-ws-",
-    "harness-forkdbg-",
-    "harness-code-",
-    "harness-live-runtime-",
-    "harness-chat-",
-    "harness app-",
     "harness-artifact-",
-    "harness-office-cli-",
-    "harness-office-mcp-",
     "harness-office-render-",
     "harness-office-qa-",
     "harness-office-py-",
@@ -320,8 +310,8 @@ mod tests {
             age_recursively(&path, old);
             path
         };
-        let old_test = make("harness-steering-old");
-        let new_test = make("harness-steering-new");
+        let old_test = make("harness-artifact-old");
+        let new_test = make("harness-artifact-new");
         age_recursively(&new_test, now);
         let backup = make("harness-runtime.eJpgES4b");
         let runtime = make(&format!("harness-{}", 501));

@@ -1,9 +1,11 @@
-// Reclaim stale Harness development/test temporary directories and optional
-// Cargo scratch caches. Safe by construction:
-//   - only direct children of the temp directory with known Harness test
-//     prefixes (or children of the dedicated `harness-test/` namespace) are
-//     considered; `harness-runtime.*` backups, `harness-<uid>` runtime data,
-//     `~/.harness`, repositories and arbitrary `.tmp*` dirs are never touched;
+// Reclaim stale Harness temporary directories and optional Cargo scratch caches.
+// Safe by construction:
+//   - project tests and scripts keep their scratch directories in the
+//     dedicated `harness-test/` namespace, whose children (any name) are
+//     reclaimed by TTL and owner pid; at the top level only the product-owned
+//     prefixes below and MCP/LSP logs are considered;
+//   - `harness-runtime.*` backups, `harness-<uid>` runtime data, `~/.harness`,
+//     repositories and arbitrary `.tmp*` dirs are never touched;
 //   - entries newer than the TTL, or owned by a live process, are kept;
 //   - a cross-process lock serializes concurrent sweeps;
 //   - `--dry-run` only reports.
@@ -15,22 +17,11 @@ import { basename, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
 export const TEST_TEMP_ROOT_NAME = "harness-test"
-export const TEST_TEMP_PREFIXES = [
-  "harness-steering-",
-  "harness-agent-documents-config-",
-  "harness-orchestrator-config-",
-  "harness-session-tools-config-",
-  "harness-office-edit-",
-  "harness-projects-",
-  "harness-ws-",
-  "harness-forkdbg-",
-  "harness-code-",
-  "harness-live-runtime-",
-  "harness-chat-",
-  "harness app-",
+// Product-owned temp names still created directly in the system temp dir.
+// Tests and scripts create their scratch dirs inside TEST_TEMP_ROOT_NAME, so
+// they need no entry here.
+export const PRODUCT_TEMP_PREFIXES = [
   "harness-artifact-",
-  "harness-office-cli-",
-  "harness-office-mcp-",
   "harness-office-render-",
   "harness-office-qa-",
   "harness-office-py-",
@@ -42,8 +33,8 @@ const LOCK_STALE_MS = 10 * 60 * 1000
 const DEFAULT_TTL_HOURS = 24
 const DEFAULT_TARGET_TTL_HOURS = 7 * 24
 
-export function isKnownTestTempName(name) {
-  return TEST_TEMP_PREFIXES.some(prefix => name.startsWith(prefix)) ||
+export function isKnownTempName(name) {
+  return PRODUCT_TEMP_PREFIXES.some(prefix => name.startsWith(prefix)) ||
     LOG_PATTERNS.some(pattern => pattern.test(name))
 }
 
@@ -141,7 +132,7 @@ function listKnown(root) {
   try { entries = readdirSync(root) } catch { return units }
   for (const name of entries) {
     if (name === TEST_TEMP_ROOT_NAME) continue
-    if (!isKnownTestTempName(name)) continue
+    if (!isKnownTempName(name)) continue
     const path = join(root, name)
     let meta
     try { meta = lstatSync(path) } catch { continue }
@@ -389,9 +380,12 @@ function parseArgs(argv) {
 
 const USAGE = `Usage: node scripts/temp-gc.mjs [options]
 
-Reclaim stale Harness test temporary directories under the system temp dir.
-Never touches ~/.harness, harness-runtime.* backups, harness-<uid> runtime
-files, repositories, or arbitrary temp directories.
+Reclaim stale Harness temporary entries under the system temp dir.
+Project tests and scripts keep their scratch dirs in the harness-test/
+namespace (swept by TTL and owner pid); at the top level only product-owned
+prefixes and MCP/LSP logs are considered. Never touches ~/.harness,
+harness-runtime.* backups, harness-<uid> runtime files, repositories, or
+arbitrary temp directories.
 
 Options:
   --dry-run              Report what would be removed

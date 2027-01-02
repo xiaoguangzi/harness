@@ -6,6 +6,7 @@ import { createRequire } from "node:module"
 import { join } from "node:path"
 import test from "node:test"
 import { desktop } from "./support/desktop.mjs"
+import { makeTempDir, removeTempDir } from "./support/temp.mjs"
 
 const digest = bytes => createHash("sha256").update(bytes).digest("hex")
 
@@ -664,14 +665,12 @@ print(json.dumps(out))
   assert.equal(slide.split("<a:p>").length - 1 + slide.split("<a:p ").length - 1, 2, slide)
 })
 
-test("P1 controlled document transactions over HTTP and restricted GenOffice engine", { timeout: 120000 }, async () => {
+test("P1 controlled document transactions over HTTP and restricted GenOffice engine", { timeout: 120000 }, async (t) => {
   const { spawn } = await import("node:child_process")
   const { createInterface } = await import("node:readline")
-  const { mkdtemp, rm } = await import("node:fs/promises")
-  const { tmpdir } = await import("node:os")
   const { resolve } = await import("node:path")
   const slides = createRequire(import.meta.url)("../crates/core/src/tools/office_author/kit/harness_office/slides.cjs")
-  const home = await mkdtemp(join(tmpdir(), "harness-p1-txn-"))
+  const home = await makeTempDir(t, "p1-txn-")
   const project = join(home, "project")
   await mkdir(project)
   const title = (text, y = 60) => ({
@@ -821,7 +820,7 @@ test("P1 controlled document transactions over HTTP and restricted GenOffice eng
   } finally {
     child.kill("SIGINT")
     await exited
-    await rm(home, { recursive: true, force: true }).catch(() => {})
+    await removeTempDir(home).catch(() => {})
   }
 })
 

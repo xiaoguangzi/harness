@@ -1,15 +1,14 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
 import { WalWatcher } from "../scripts/perf/wal.mjs"
 import { summarize } from "../scripts/perf/stats.mjs"
 import { markdownChunks, MULTIAGENT, STREAMING } from "../scripts/perf/workloads.mjs"
+import { makeTempDirSync, removeTempDirSync } from "./support/temp.mjs"
 
-test("WAL watcher counts committed transactions and page writes across a checkpoint reset", () => {
-  const dir = mkdtempSync(join(tmpdir(), "perf-wal-"))
+test("WAL watcher counts committed transactions and page writes across a checkpoint reset", (t) => {
+  const dir = makeTempDirSync(t, "perf-wal-")
   const path = join(dir, "data.db")
   const db = new DatabaseSync(path)
   try {
@@ -41,7 +40,7 @@ test("WAL watcher counts committed transactions and page writes across a checkpo
     assert.equal(second.read_errors, 0)
   } finally {
     db.close()
-    rmSync(dir, { recursive: true, force: true })
+    removeTempDirSync(dir)
   }
 })
 

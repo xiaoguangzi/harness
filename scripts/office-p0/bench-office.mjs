@@ -12,8 +12,8 @@
 
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { makeTempDir, removeTempDir } from "../temp-dir.mjs"
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, extname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -240,7 +240,7 @@ async function runIteration(base, token, workspaceId, spec, iteration, workRoot)
 
 async function main() {
   if (!existsSync(BIN)) throw new Error(`harness binary not found at ${BIN}; run cargo build -p harness first`)
-  const workRoot = mkdtempSync(join(tmpdir(), "harness-office-p0-bench-"))
+  const workRoot = await makeTempDir("office-p0-bench-")
   const home = join(workRoot, "home")
   const project = join(workRoot, "project")
   mkdirSync(home)
@@ -310,7 +310,7 @@ async function main() {
   }
   child.kill("SIGTERM")
   try { await new Promise(r => { const t = setTimeout(r, 3000); child.once("exit", () => { clearTimeout(t); r() }) }) } catch { /* ignore */ }
-  rmSync(workRoot, { recursive: true, force: true })
+  await removeTempDir(workRoot)
   mkdirSync(dirname(OUT), { recursive: true })
   writeFileSync(OUT, JSON.stringify(report, null, 2) + "\n")
   const summary = Object.fromEntries(Object.entries(report.cases).map(([id, c]) => [id, {

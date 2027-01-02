@@ -4,13 +4,13 @@
 // version-bound diagnosis. No real Microsoft Office or live model is involved.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { mkdtemp, mkdir, readFile, rm, copyFile } from "node:fs/promises"
+import { mkdir, readFile, copyFile } from "node:fs/promises"
 import { createInterface } from "node:readline"
-import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
 import { createRequire } from "node:module"
 import { desktop } from "./support/desktop.mjs"
+import { makeTempDir, makeTempDirSync, removeTempDir, removeTempDirSync } from "./support/temp.mjs"
 
 const require = createRequire(import.meta.url)
 const slides = require("../crates/core/src/tools/office_author/kit/harness_office/slides.cjs")
@@ -18,7 +18,7 @@ const BASELINE = resolve("tests/fixtures/office-p0/baseline/青禾图书馆延�
 const TITLE_CID = "{C99A0914-B80A-462E-9E99-2E53640C9E66}"
 
 async function server(t) {
-  const home = await mkdtemp(join(tmpdir(), "harness-p2-"))
+  const home = await makeTempDir(t, "p2-")
   const project = join(home, "project")
   await mkdir(project)
   await copyFile(BASELINE, join(project, "deck.pptx"))
@@ -29,7 +29,7 @@ async function server(t) {
   t.after(async () => {
     child.kill("SIGINT")
     await exited
-    await rm(home, { recursive: true, force: true }).catch(() => {})
+    await removeTempDir(home).catch(() => {})
   })
   const line = await new Promise(done => createInterface({ input: child.stdout }).once("line", done))
   const { url, token, workspace_id } = JSON.parse(line)
@@ -383,11 +383,12 @@ function partDiff(a, b) {
   // Compare by decompressed content via slides.cjs preview is expensive; use
   // python's zipfile through execFileSync for a byte-level part comparison.
   const { execFileSync } = require("node:child_process")
-  const { writeFileSync, mkdtempSync } = require("node:fs")
-  const dir = mkdtempSync(join(tmpdir(), "p2-diff-"))
-  writeFileSync(join(dir, "a.pptx"), a)
-  writeFileSync(join(dir, "b.pptx"), b)
-  const out = execFileSync("python3", ["-c", `
+  const { writeFileSync } = require("node:fs")
+  const dir = makeTempDirSync(null, "p2-diff-")
+  try {
+    writeFileSync(join(dir, "a.pptx"), a)
+    writeFileSync(join(dir, "b.pptx"), b)
+    const out = execFileSync("python3", ["-c", `
 import zipfile, hashlib, json, sys
 a, b = sys.argv[1], sys.argv[2]
 za, zb = zipfile.ZipFile(a), zipfile.ZipFile(b)
@@ -396,6 +397,9 @@ changed = [n for n in sorted(na & nb) if hashlib.sha256(za.read(n)).digest() != 
 changed += sorted(na ^ nb)
 print(json.dumps(changed))
 `, join(dir, "a.pptx"), join(dir, "b.pptx")]).toString()
-  void list
-  return JSON.parse(out)
+    void list
+    return JSON.parse(out)
+  } finally {
+    removeTempDirSync(dir)
+  }
 }

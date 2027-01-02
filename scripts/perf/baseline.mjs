@@ -19,7 +19,8 @@
 import { spawn } from "node:child_process"
 import { execFile, execFileSync } from "node:child_process"
 import { createRequire } from "node:module"
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { makeTempDir } from "../temp-dir.mjs"
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { existsSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -379,8 +380,8 @@ function workspaceSettings(baseUrl) {
   })
 }
 
-async function prepareIsolated(prefix) {
-  const dir = await mkdtemp(join(tmpdir(), prefix))
+async function prepareIsolated(prefix, { cleanup = true } = {}) {
+  const dir = await makeTempDir(prefix, { cleanup })
   const home = join(dir, "home")
   const cwd = join(dir, "workspace")
   await mkdir(home, { recursive: true })
@@ -390,7 +391,7 @@ async function prepareIsolated(prefix) {
 }
 
 async function measureServerIteration({ iteration, keep }) {
-  const { dir, home, cwd } = await prepareIsolated("harness-perf-server-")
+  const { dir, home, cwd } = await prepareIsolated("perf-server-", { cleanup: !keep })
   const cleanup = []
   const state = {}
   const cache = new Map()
@@ -592,7 +593,7 @@ async function collectCpuSeries(app, pids, cpuCount) {
 }
 
 async function measureUiIteration({ iteration, keep, idleMs }) {
-  const { dir, home, cwd } = await prepareIsolated("harness-perf-ui-")
+  const { dir, home, cwd } = await prepareIsolated("perf-ui-", { cleanup: !keep })
   const state = {}
   let gateway = null
   let app = null

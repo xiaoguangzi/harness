@@ -14,8 +14,8 @@
 
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { makeTempDir, removeTempDir } from "../temp-dir.mjs"
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -137,7 +137,7 @@ async function main() {
   if (!existsSync(BIN)) throw new Error(`missing harness binary: ${BIN}`)
   const manifest = JSON.parse(readFileSync(join(FIXTURES, "manifest.json"), "utf8"))
   const selected = manifest.files.filter(f => !ONLY || f.category === ONLY || f.path.startsWith(ONLY + "/"))
-  const work = mkdtempSync(join(tmpdir(), "harness-office-p0-probe-"))
+  const work = await makeTempDir("office-p0-probe-")
   const home = join(work, "home"), project = join(work, "project")
   mkdirSync(home); mkdirSync(project)
   const { child, handshake } = await startHarness(project, home)
@@ -148,7 +148,7 @@ async function main() {
   }
   child.kill("SIGTERM")
   await new Promise(r => { const t = setTimeout(r, 2000); child.once("exit", () => { clearTimeout(t); r() }) })
-  rmSync(work, { recursive: true, force: true })
+  await removeTempDir(work)
   const report = {
     schema: "harness-office-p0-behavior/1",
     generated_by: "node scripts/office-p0/probe-behavior.mjs",
